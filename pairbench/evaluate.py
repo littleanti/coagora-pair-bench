@@ -7,6 +7,7 @@ tests could not run at all today".
 
 from __future__ import annotations
 
+import threading
 import time
 
 from pairbench import containers, upstream
@@ -32,18 +33,40 @@ class Backend:
         self.timed_out = False
 
     def create_sandbox(self, image: str, timeout: int = 600, workdir: str = "/workspace"):
-        from cooperbench.eval.backends.docker import DockerSandbox
+        from cooperbench.eval.backends.docker import DockerExecResult, DockerSandbox
 
         backend = self
 
-        class Watched(DockerSandbox):
-            def exec(self, *args: str):
-                result = super().exec(*args)
-                backend.timed_out |= result.returncode == -1
-                return result
+        class Limited(DockerSandbox):
+            """CooperBench's own waits for the command even after its time limit."""
 
-        container = containers.start(self.client, self.images[image], self.settings, "evaluation", workdir, network="bridge")
-        sandbox = Watched(container, workdir, timeout)
+            def exec(self, *args: str):
+                expired, restarted = threading.Event(), threading.Event()
+
+                def stop() -> None:  # ends every process of the command; the files stay
+                    expired.set()
+                    self._container.restart(timeout=0)
+                    restarted.set()
+
+                timer = threading.Timer(self._timeout, stop)
+                timer.start()
+                try:
+                    code, output = self._container.exec_run(list(args), workdir=self._workdir)
+                except containers.DOCKER_TROUBLE:
+                    if not expired.is_set():
+                        raise
+                    code, output = -1, b""
+                finally:
+                    timer.cancel()
+                if expired.is_set():
+                    restarted.wait(120)
+                    backend.timed_out = True
+                    return DockerExecResult(-1, (output or b"") + b"\ntime limit reached")
+                return DockerExecResult(code, output or b"")
+
+        client = containers.connect(self.settings.eval_timeout_s + 120)  # tests may be silent for long
+        container = containers.start(client, self.images[image], self.settings, "evaluation", workdir, network="bridge")
+        sandbox = Limited(container, workdir, timeout)
         sandbox.exec("mkdir", "-p", "/patches")
         return sandbox
 

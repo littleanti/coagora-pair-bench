@@ -80,6 +80,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         state["streams"] += 1
         sent, cut = 0, state["cut"]
+        self.push("worker_state", {"busy": False})  # a room says first how it stands
         self.push("identity", {"conn_id": f"c{state['streams']}"})
         while state["cut"] == cut:
             with changed:

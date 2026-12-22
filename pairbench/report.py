@@ -112,7 +112,9 @@ def _left_out(tried: dict) -> list[str]:
     return [f"Tasks left out because their image holds a solution or a hidden test: {', '.join(tasks)}."]
 
 
-def build(config: dict, pairs: list[tuple], rows: list[dict], pilot: list[str], tried: dict) -> str:
+def build(
+    config: dict, pairs: list[tuple], rows: list[dict], pilot: list[str], tried: dict, begun: dict[str, int]
+) -> str:  # fmt: skip
     done = usable(rows)
     repetitions = config["repetitions"]
     plan = schedule(pairs, repetitions)
@@ -133,7 +135,7 @@ def build(config: dict, pairs: list[tuple], rows: list[dict], pilot: list[str], 
         f"Pairs: {tried['pairs_tried']} tried (of {tried['pairs_offered']} candidates), {tried['pairs_left']} left "
         f"with both features solvable alone, {_added(tried)}{len(pairs)} kept. Runs: {len(plan) - len(left)} of {len(plan)} done, "
         f"{len(whole)} of {repetitions} repetitions complete.",
-        f"Harness errors (repeated, not counted): {len(errors)}.",
+        f"Harness errors (repeated, not counted): {len(errors)}, see below.",
         *_left_out(tried),
         "",
         LEGEND,
@@ -215,6 +217,22 @@ def build(config: dict, pairs: list[tuple], rows: list[dict], pilot: list[str], 
         ],
     )  # fmt: skip
     lines += ["", "Without overlap A was finished before B sent: such a run is a normal run, but says nothing about sharing."]
+    lines += ["", "### Attempts that do not count", ""]
+    lines += _table(
+        ["condition", "attempts", "harness errors", "interrupted", "reasons of the harness errors", "tests stopped at their time limit"],
+        [
+            [c, begun.get(c, 0), len(mine := [e for e in errors if e["condition"] == c]),
+             begun.get(c, 0) - sum(r["condition"] == c for r in rows),
+             _count([e["harness_error"].replace("|", "/")[:120] for e in mine]),
+             sum(x["evaluation"]["timed_out"] for x in by.get(c, []))]
+            for c in CONDITIONS
+        ],
+    )  # fmt: skip
+    lines += [
+        "",
+        "A harness error says nothing about the tool, so the run is done again. If one condition has many more of "
+        "them than the others, its results come from the runs that went well: look at the reasons.",
+    ]
     unfinished = sum(r["passed"] and r["both_finished_s"] is None for r in done.values())
     if unfinished:
         lines += ["", f"{unfinished} run(s) passed although not everything was finished."]

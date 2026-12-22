@@ -146,3 +146,21 @@ def test_blind_overwrite_of_the_other_persons_file_is_counted(tmp_path):
     access = model_server({"alder": [shell("echo alder > shared.txt")], "birch": [write]})
     drive(tmp_path, job_for(tmp_path, None, PARALLEL, tool=TOOL, delay=2), access)
     assert sum(collect.concurrency(tmp_path / "out")["refused_writes"].values()) == 1
+
+
+@pytest.mark.parametrize("condition", [SERIAL, PARALLEL])
+def test_a_room_in_the_wrong_mode_is_a_harness_error(tmp_path, condition):
+    job = job_for(tmp_path, None, condition, tool=TOOL)
+    at = [i for i, arg in enumerate(job["room_cmd"]) if arg == "--concurrency-contract"]
+    if condition == PARALLEL:
+        del job["room_cmd"][at[0] : at[0] + 2]
+    else:
+        job["room_cmd"] += ["--concurrency-contract", "parallel"]
+    result = drive(tmp_path, job, model_server({"alder": [], "birch": []}))
+    assert result["failure"].startswith("the room works ") and not result["people"], result
+
+
+@pytest.mark.parametrize("condition", [SERIAL, PARALLEL])
+def test_a_room_reports_its_own_mode(tmp_path, condition):
+    result = drive(tmp_path, job_for(tmp_path, None, condition, tool=TOOL), model_server({"alder": [], "birch": []}))
+    assert result["parallel"] is (condition == PARALLEL) and result["failure"] == ""

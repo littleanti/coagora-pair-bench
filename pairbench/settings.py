@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from dataclasses import asdict, dataclass, field
+from urllib.parse import urlsplit
 
 SEPARATE, SERIAL, PARALLEL = "separate", "serial", "parallel"
 CONDITIONS = (SEPARATE, SERIAL, PARALLEL)
@@ -37,10 +38,11 @@ ACCESS_VARIABLES = {
     "api_key": "AGENT_CLI_API_KEY",
     "model": "AGENT_CLI_MODEL",
 }
-#: Options the harness sets itself or that would carry an address, a key or a model name.
+#: Options the harness sets itself, that would carry an address, a key or a model name, or that
+#: change only one of the conditions.
 _RESERVED = {
     "--api-key", "--base-url", "--concurrency-contract", "--concurrency-metrics", "--endpoint",
-    "--host", "--idle-timeout", "--max-turns", "--model", "--port", "--provider", "--resume",
+    "--host", "--idle-timeout", "--lock-scope", "--max-concurrent-turns", "--max-turns", "--model", "--port", "--provider", "--resume",
     "--token", "-m", "-n", "-p",
 }  # fmt: skip
 
@@ -100,6 +102,12 @@ def read_access(environ=os.environ) -> dict:
         raise UsageError(f"set {' and '.join(missing)} in the environment")
     if not access["base_url"].startswith(("http://", "https://")):
         raise UsageError("AGENT_CLI_BASE_URL must start with http:// or https://")
+    try:
+        usable = bool(urlsplit(access["base_url"]).hostname) and urlsplit(access["base_url"]).port != 0
+    except ValueError:
+        usable = False
+    if not usable:
+        raise UsageError("AGENT_CLI_BASE_URL has no valid host and port")
     return access
 
 
@@ -107,10 +115,11 @@ def check_label(label: str, access: dict) -> None:
     """The label is written into every result, so it must not be one of the private values."""
     if not label or not all(c.isalnum() or c in "._-" for c in label):
         raise UsageError("--model-label: letters, digits, '.', '_' and '-' only")
-    if label in access.values():
+    private = [v for value in access.values() for v in (value, *value.split("/")) if v]
+    if label in private or any(v in label for v in private if len(v) >= 8):
         raise UsageError(
-            "--model-label equals the value of an AGENT_CLI_* variable, which is never written to a "
-            "file; choose another label"
+            "--model-label contains the value of an AGENT_CLI_* variable or a part of it, which is "
+            "never written to a file; choose another label"
         )
 
 

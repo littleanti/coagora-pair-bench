@@ -15,18 +15,23 @@ import socket
 import ssl
 import threading
 import time
+from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
-#: An upstream answer with one of these is the server's trouble, not the tool's.
-_OUTAGE = {401, 403, 404, 408, 429}
+from pairbench.inroom.driver import SERVER_TROUBLE
 
 
 class RelayError(Exception):
     """The model server cannot be used; says nothing about the tool."""
 
 
-def secret_strings(access: dict) -> list[tuple[str, str]]:
+def is_word(value: str) -> bool:
+    """A value such as ``EMPTY`` or ``default``, which local servers use, stands in much code."""
+    return len(value) < 8 or value.isalpha()
+
+
+def secret_strings(access: dict, words: bool = True) -> list[tuple[str, str]]:
     """``(value, replacement)`` pairs to remove from any text, longest first."""
     pairs = []
     base = access.get("base_url") or ""
@@ -41,13 +46,15 @@ def secret_strings(access: dict) -> list[tuple[str, str]]:
         (access.get("api_key") or "", "key"),
         (access.get("model") or "", "model"),
     ):
-        if len(value) >= 4:
+        if len(value) >= 4 and (words or not is_word(value)):
             pairs.append((value, f"[redacted-{name}]"))
     return sorted(set(pairs), key=lambda p: -len(p[0]))
 
 
-def scrub(text: str, access: dict) -> str:
-    for value, replacement in secret_strings(access):
+def scrub(text: str, access: dict, words: bool = True) -> str:
+    """Without ``words`` everyday words stay: for what comes out of a room, where no value ever
+    was. There a word is only a word, and taking it out would spoil the record."""
+    for value, replacement in secret_strings(access, words):
         text = text.replace(value, replacement)
     return text
 
@@ -82,9 +89,7 @@ class Relay:
         self.access = access
         self.label = label
         self.usage = {"calls": 0, "input": 0, "cached": 0, "output": 0, "unreported": 0}
-        self.last_ok = 0.0
-        self.last_failure = 0.0
-        self.failures: list[str] = []
+        self.failures: list[tuple[float, str]] = []
         self._lock = threading.Lock()
         relay = self
 
@@ -96,8 +101,8 @@ class Relay:
                 pass
 
             def do_GET(self) -> None:
-                if self.path == "/outage":  # asked by the driver
-                    self._json(relay.outage())
+                if self.path.startswith("/outage?"):  # asked by the driver
+                    self._json(relay.outage(float(parse_qs(urlsplit(self.path).query)["seconds"][0])))
                 elif self.path.rstrip("/").endswith("/models"):
                     # Checked against the real server in preflight(); the tool only sees the label.
                     self._json({"object": "list", "data": [{"id": relay.label, "object": "model"}]})
@@ -123,7 +128,7 @@ class Relay:
 
     def counts(self) -> dict:
         with self._lock:
-            return {"tokens": dict(self.usage), "model_failures": self.failures[-20:]}
+            return {"tokens": dict(self.usage), "model_failures": [what for _, what in self.failures[-20:]]}
 
     # -- upstream ----------------------------------------------------------
 
@@ -172,13 +177,14 @@ class Relay:
 
     def _failed(self, what: str) -> None:
         with self._lock:
-            self.last_failure = time.monotonic()
-            self.failures.append(what)
+            self.failures.append((time.monotonic(), what))
 
-    def outage(self) -> str:
-        """Why the last model call failed for reasons outside the tool, or ``""``."""
+    def outage(self, seconds: float) -> str:
+        """The latest connection to the model server that failed in the last seconds, or ``""``."""
+        since = time.monotonic() - seconds
         with self._lock:
-            return self.failures[-1] if self.last_failure > self.last_ok else ""
+            broken = [what for t, what in self.failures if t >= since and not what.startswith("HTTP ")]
+        return broken[-1] if broken else ""
 
     def forward(self, handler: BaseHTTPRequestHandler) -> None:
         raw = handler.rfile.read(int(handler.headers.get("Content-Length") or 0))
@@ -228,22 +234,20 @@ class Relay:
         if answer.status != 200:
             text = answer.read().decode("utf-8", "replace")
             handler.wfile.write(scrub(text, self.access).encode())
-            if answer.status in _OUTAGE or answer.status >= 500:
+            if answer.status in SERVER_TROUBLE or answer.status >= 500:
                 self._failed(f"HTTP {answer.status}")
             return
         real = re.compile(rb'("model"\s*:\s*)' + re.escape(json.dumps(self.access["model"]).encode()))
         label = json.dumps(self.label).encode()
+        for line in self._lines(answer):
+            if b'"usage"' in line:
+                read_usage(line, seen)
+            handler.wfile.write(real.sub(lambda m: m.group(1) + label, line))
+            handler.wfile.flush()
+
+    def _lines(self, answer) -> Iterator[bytes]:
+        """The server's answer; what goes wrong here is the server's trouble, not the tool hanging up."""
         try:
-            for line in answer:
-                if b'"usage"' in line:
-                    read_usage(line, seen)
-                handler.wfile.write(real.sub(lambda m: m.group(1) + label, line))
-                handler.wfile.flush()
-        except (http.client.HTTPException, TimeoutError) as e:
+            yield from answer
+        except (http.client.HTTPException, OSError) as e:
             self._failed(f"answer broke off ({type(e).__name__})")
-            return
-        with self._lock:
-            self.last_ok = time.monotonic()
-
-
-# --------------------------------------------------------------------------- watching the room

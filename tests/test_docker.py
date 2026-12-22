@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import time
 from pathlib import Path
 
 import pytest
@@ -50,6 +51,21 @@ def run_pairs(work: Path, mock: str, pairs: list[tuple[int, int]], *more: str, d
 
 def stops(rows: dict) -> set[str]:
     return {p["stop_reason"] for r in rows.values() for p in r["people"].values()}
+
+
+def test_a_hanging_test_ends_at_the_time_limit(work):
+    prepared, task = cli._prepared(work), upstream.Task(work / "cooperbench/dataset", TASK)
+    settings = Settings(model_profile=cli.MOCK_PROFILE, work_id=cli.work_id(work))
+    backend = evaluate.Backend(None, {task.image: prepared["images"][task.image]["id"]}, settings)
+    sandbox = backend.create_sandbox(task.image, 3, containers.REPO)
+    try:
+        started = time.monotonic()
+        result = sandbox.exec("sh", "-c", "echo begun > /tmp/x; echo begun; sleep 60 & sleep 60")
+        assert time.monotonic() - started < 20 and backend.timed_out
+        assert result.returncode == -1
+        assert sandbox.exec("cat", "/tmp/x").returncode == 0  # the next feature can still be tested
+    finally:
+        sandbox.terminate()
 
 
 def test_answers_are_in_the_history_and_gone_from_a_room(work):

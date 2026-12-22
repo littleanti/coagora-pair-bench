@@ -32,6 +32,7 @@ def result(key: tuple, passed: bool, seconds: float | None = 100.0, error: str =
         "overlap": a == 1, "b_joined_a_turn": condition == "serial", "confirmations": [],
         "questions": [], "config": digest(CONFIG), "harness": "h",
         "merge": merge if separate else None, "resolution": person if separate else None,
+        "evaluation": {"timed_out": condition == "parallel" and a == 1},
         "tokens": {"input": 1000, "output": 10, "unreported": 0},
         "concurrency": {"refused_writes": {"changed": 1}, "lock_waits": 2, "lock_wait_ms": 1500.0},
     }  # fmt: skip
@@ -49,7 +50,8 @@ WINS = {"separate": [2, 3, 2, 3, 2], "serial": [4, 4, 5, 4, 4], "parallel": [3, 
 
 
 def build(data: list[dict], config=CONFIG, pairs=PAIRS) -> str:
-    return report.build(config, pairs, data, ["## Pilot section"], TRIED)
+    begun = {c: sum(r["condition"] == c for r in data) + (c == "serial") for c in CONDITIONS}
+    return report.build(config, pairs, data, ["## Pilot section"], TRIED, begun)
 
 
 def test_verdict_sentences():
@@ -70,7 +72,7 @@ def test_no_verdict_while_runs_are_missing_or_only_harness_errors_exist():
     data = rows(WINS)
     data[-1]["harness_error"] = "docker: gone"
     text = build(data)
-    assert "No verdict yet:** 1 runs are missing" in text and "Harness errors (repeated, not counted): 1." in text
+    assert "No verdict yet:** 1 runs are missing" in text and "Harness errors (repeated, not counted): 1, see below." in text
     assert "4 of 5 repetitions complete" in text and "distinguishable" not in text
 
 
@@ -130,3 +132,12 @@ def test_mixing_is_refused():
 def test_mock_results_carry_a_banner():
     assert "SCRIPTED MOCK MODEL" in build(rows(WINS), {**CONFIG, "mock": "reference"})
     assert "MOCK" not in build(rows(WINS)) and set(WINS) == set(CONDITIONS)
+
+
+def test_attempts_that_do_not_count_are_told_per_condition():
+    data = rows(WINS)
+    failed = [result(tuple(r["key"][1:]), False, error="container out of memory") for r in data[:9]]
+    failed = [r for r in failed if r["condition"] == "parallel"]
+    text = build(data + failed)
+    assert f"| parallel | {30 + len(failed)} | {len(failed)} | 0 | container out of memory {len(failed)} |" in text
+    assert "| serial | 31 | 0 | 1 | none | 0 |" in text  # one attempt was interrupted

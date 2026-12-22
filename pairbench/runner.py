@@ -27,6 +27,8 @@ MOCK_ACCESS = {
 MOCKS = ("reference", "stubborn", "nothing", "hang", "crash")
 #: So many harness errors in a row mean that something is wrong with this machine.
 GIVE_UP_AFTER = 3
+#: How far the time between the two requests may be off.
+DELAY_TOLERANCE_S = 1.0
 
 
 def _shell(command: str) -> dict:
@@ -149,7 +151,7 @@ class Lab:
                 self.client, image["id"], volume, self.settings, jobs, access, keep,
                 evaluate.as_scored if condition == SEPARATE else None,
             )  # fmt: skip
-        describe(row, folder, features, done)
+        describe(row, folder, features, done, delays[1])
         if row["harness_error"]:
             return
         images = {name: entry["id"] for name, entry in self.prepared["images"].items()}
@@ -222,7 +224,9 @@ class Lab:
         return count, complete
 
 
-def describe(row: dict, folder: Path, features: list[int], done: containers.Outcome) -> None:
+def describe(
+    row: dict, folder: Path, features: list[int], done: containers.Outcome, b_delay_s: float = 0.0
+) -> None:  # fmt: skip
     """The part of a result row that comes from the rooms.
 
     Times are in seconds. A request is over when the last turn that handled it ends. Both finish
@@ -241,8 +245,13 @@ def describe(row: dict, folder: Path, features: list[int], done: containers.Outc
     row["tokens"] = {k: sum(r["tokens"][k] for r in results) for k in results[0]["tokens"]}
     row["concurrency"] = collect.concurrency(folder)
     row["patch_bytes"] = [len(p.encode()) for p in done.patches]
-    row["patch_is_utf8"] = all(r["patch_is_utf8"] for r in results)
+    for name in ("patch_is_utf8", "patch_saved_as_is"):
+        row[name] = all(r[name] for r in results)
+    row["parallel_seen"] = [r["parallel"] for r in results]
 
+    sent = {role: p["sent_s"] for role, p in people.items() if p["sent_s"] is not None}
+    if len(sent) == 2 and abs(sent["B"] - sent["A"] - b_delay_s) > DELAY_TOLERANCE_S:
+        trouble.append(f"B's request came {sent['B'] - sent['A']:.1f} s after A's, not {b_delay_s:g} s")
     further = results[-1]["further"].get("B")
     trouble += [further["detail"]] if further and further["stop_reason"] == HARNESS_ERROR else []
     row["harness_error"] = "; ".join(dict.fromkeys(t for t in trouble if t))

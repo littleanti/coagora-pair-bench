@@ -48,7 +48,7 @@ def work(tmp_path, monkeypatch):
         (folder / "feature.patch").write_text("patch")
     (tmp_path / "cooperbench/dataset/lib_task/task1/combined.patch").write_text("patch")
     (tmp_path / "prepared.json").write_text(json.dumps(PREPARED))
-    state = types.SimpleNamespace(path=tmp_path, errors=[], jobs=[], passed=True, merge="clean", scored="clean")
+    state = types.SimpleNamespace(path=tmp_path, errors=[], jobs=[], passed=True, merge="clean", scored="clean", late=1)
 
     def session(client, image, volume, settings, jobs, access, keep, as_scored):
         state.jobs.append(jobs)
@@ -57,12 +57,12 @@ def work(tmp_path, monkeypatch):
         results = []
         for job in jobs:
             people = {
-                p["role"]: {"stop_reason": "finished", "detail": "named", "sent_s": p["delay_s"], "turn": "turn-1",
+                p["role"]: {"stop_reason": "finished", "detail": "named", "sent_s": p["delay_s"] * state.late, "turn": "turn-1",
                             "ended_s": p["delay_s"] + 10, "named_s": 1, "stream_drops": 0}
                 for p in job["people"]
             }  # fmt: skip
             tokens = {"calls": 2, "input": 100, "cached": 0, "output": 5, "unreported": 0}
-            results.append({"failure": "", "patch_is_utf8": True, "people": people, "further": {}, "confirmations": [],
+            results.append({"failure": "", "patch_is_utf8": True, "patch_saved_as_is": True, "parallel": False, "people": people, "further": {}, "confirmations": [],
                             "questions": [], "tokens": tokens, "model_failures": []})  # fmt: skip
         merge = resolved = None
         if as_scored:
@@ -159,6 +159,26 @@ def test_resolving_counts_for_both_but_not_for_a(work):
     assert row["both_finished_s"] == 23 and row["a_finished_s"] == 10
     assert row["passed"] and not row["merge"]["passed_as_merged"]
     assert row["resolution"]["seconds"] == 7
+
+
+def test_a_request_of_b_that_is_off_its_time_is_a_harness_error(work):
+    call(work, "pilot")
+    call(work, "select")
+    work.late = 0.5  # 2 s instead of 4 s
+    assert call(work, "run", "--allow-few-pairs") == 2
+    assert rows(work, "run")[0]["harness_error"] == "B's request came 2.0 s after A's, not 4 s"
+
+
+def test_the_change_is_tested_as_it_is_and_saved_without_private_values(tmp_path, monkeypatch):
+    room = object.__new__(containers.RoomContainer)
+    room.container, room.before, room.patch_is_utf8, room.patch_saved_as_is = None, "tree", True, True
+    room.access = {"base_url": "https://gpu7.example.net/v1", "api_key": "EMPTY", "model": "default"}
+    change = "+def f(default=EMPTY):\n+    return 'gpu7.example.net'\n"
+    monkeypatch.setattr(containers, "sh", lambda *a: "tree2")
+    monkeypatch.setattr(containers, "sh_bytes", lambda *a: change.encode())
+    assert room.patch(tmp_path, "patch.diff") == change
+    assert (tmp_path / "patch.diff").read_text() == change.replace("gpu7.example.net", "[redacted-address]")
+    assert room.patch_saved_as_is is False
 
 
 def test_two_merges_that_disagree_are_a_harness_error(work):
@@ -285,8 +305,21 @@ def test_access_comes_from_the_environment_only():
     assert "abcd" not in str(e.value)
 
 
+@pytest.mark.parametrize("label", ["secret-model", "org", "my-secret-model-id"])
+def test_a_label_must_not_hold_a_part_of_a_private_value(label):
+    with pytest.raises(UsageError, match="never written"):
+        check_label(label, {"model": "org/secret-model", "api_key": "secret-model-id"})
+    check_label("my-model", {"model": "m", "api_key": ""})
+
+
+def test_an_address_that_cannot_be_used_is_refused_without_naming_it():
+    for address in ("http://host:99x99/v1", "http://:80/v1"):
+        with pytest.raises(UsageError, match="no valid host and port$"):
+            read_access({**ENV, "AGENT_CLI_BASE_URL": address})
+
+
 def test_options_of_the_harness_cannot_be_overridden():
-    for arg in ("--model=x", "--api-key", "-m"):
+    for arg in ("--model=x", "--api-key", "-m", "--max-concurrent-turns=1", "--lock-scope=off"):
         with pytest.raises(UsageError, match="set by the harness"):
             Settings(tool_args=(arg,), model_profile=PROFILE)
 

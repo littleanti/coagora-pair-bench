@@ -5,11 +5,9 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections import Counter
 from pathlib import Path
 from statistics import median
-
-import docker
-import requests
 
 from pairbench import __version__, containers, hiding, plan, report, runner, store, toolbundle, upstream
 from pairbench.settings import Settings, UsageError, check_label, digest, read_access
@@ -286,7 +284,9 @@ def make_report(args) -> None:
         if config["pair_list"] != frozen["sha256"]:
             raise UsageError("the results belong to another pair list; refusing to mix them")
     tried = _candidates(pilot_config["pairs"], frozen["tried"]["pairs_tried"])
-    text = report.build(config, pairs, rows, report.pilot_section(tried, pilot_rows), frozen["tried"])
+    # The folder of an attempt is made before it starts, its row is written when it has ended.
+    begun = Counter(p.parent.name.split("_")[-2] for p in (folder / "run" / "raw").glob("*/attempt-*"))
+    text = report.build(config, pairs, rows, report.pilot_section(tried, pilot_rows), frozen["tried"], begun)
     if args.output:
         args.output.write_text(text, encoding="utf-8")
         print(f"written to {args.output}")
@@ -356,8 +356,9 @@ def main(argv: list[str] | None = None) -> int:
     except (UsageError, containers.RoomError) as e:
         print(f"pairbench: {e}", file=sys.stderr)
         return 2
-    except (docker.errors.DockerException, requests.exceptions.RequestException) as e:
-        print(f"pairbench: {containers.trouble(e)}; the same command goes on from here", file=sys.stderr)
+    except containers.DOCKER_TROUBLE as e:  # also a full disk
+        what = containers.trouble(e) if type(e).__module__ != "builtins" else f"{type(e).__name__}: {e}"
+        print(f"pairbench: {what}; the same command goes on from here", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
         print("\nstopped; the same command goes on from here", file=sys.stderr)

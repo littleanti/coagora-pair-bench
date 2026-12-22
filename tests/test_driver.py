@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 
 import pytest
 from local import ACCESS, FAKE_ROOM, drive, job_for, model_server
@@ -126,12 +127,9 @@ def test_a_job_that_outlives_the_answer_is_not_waited_for_long():
     assert not w.over(60, HOLD) and w.over(64, HOLD) and reasons(w) == {"alder": ("finished", 4.0)}
 
 
-@pytest.mark.parametrize(
-    "event, outage, reason",
-    [(STEPS, "", "step_limit"), (FAILED, "", "tool_error"), (FAILED, "HTTP 503", "harness_error")],
-)
-def test_turn_that_ends_in_an_error(event, outage, reason):
-    w = Watcher(["alder"], parallel=False, outage=lambda: outage)
+@pytest.mark.parametrize("event, reason", [(STEPS, "step_limit"), (FAILED, "tool_error")])
+def test_turn_that_ends_in_an_error(event, reason):
+    w = Watcher(["alder"], parallel=False)
     feed(w, BUSY, A_IN, event, IDLE)
     assert reasons(w) == {"alder": (reason, 3.0)}
 
@@ -173,3 +171,53 @@ def test_scrub_removes_every_form_of_the_private_values():
     assert cleaned == "[redacted-address] [redacted-address] [redacted-key] [redacted-model]"
     private = scrub("see gpu7.example.net", {"base_url": "https://gpu7.example.net/v1"})
     assert private == "see [redacted-address]"
+
+
+def test_the_room_itself_must_say_that_it_is_parallel(tmp_path):
+    job = job_for(tmp_path, [sys.executable, str(FAKE_ROOM), "answer", "{port}"], people=1)
+    result = drive(tmp_path, {**job, "parallel": True}, model_server({}))
+    assert result["failure"] == "the room works one turn at a time, not in parallel" and not result["people"]
+
+
+@pytest.mark.parametrize(
+    "error, broken, reason, detail",
+    [
+        ("LLM call failed (iter=1): 503 Server Error: x for url: y", "", "harness_error", "model server: HTTP 503"),
+        ("LLM call failed (iter=1): 401 Client Error: x for url: y", "", "harness_error", "model server: HTTP 401"),
+        ("LLM call failed (iter=1): 400 Client Error: too long", "lost", "tool_error", "LLM call failed"),
+        ("LLM call failed (iter=1): ConnectionError: closed", "lost", "harness_error", "model server: lost"),
+        ("LLM call failed (iter=1): ConnectionError: closed", "", "tool_error", "LLM call failed"),
+        ("something else went wrong", "lost", "tool_error", "something else"),
+    ],
+)
+def test_whose_trouble_a_failed_turn_is_follows_from_its_own_error(error, broken, reason, detail):
+    """In a shared room the other person's calls go on, well or badly, and must not decide."""
+    asked = []
+    watcher = Watcher(["alder", "birch"], True, lambda since: asked.append(since) or broken)
+    for turn, name, t in (("t-1", "alder", 1.0), ("t-2", "birch", 2.0)):
+        start = {"kind": "turn", "task_id": turn, "agent": f"main · {turn} · {name}"}
+        watcher.feed("scope_start", json.dumps(start), t)
+    watcher.feed("turn_error", json.dumps({"turn_id": "t-1", "content": error}), 5.0)
+    answer = {"turn_id": "t-2", "final": "ok", "requests": [{"id": "u-2", "author": "birch"}]}
+    watcher.feed("assistant_turn", json.dumps(answer), 6.0)
+    watcher.feed("scope_end", json.dumps({"kind": "turn", "task_id": "t-1"}), 7.0)
+    assert watcher.verdicts["alder"]["stop_reason"] == reason
+    assert watcher.verdicts["alder"]["detail"].startswith(detail)
+    assert asked in ([], [1.0])  # since this turn began
+
+
+def test_the_relay_remembers_broken_connections_for_as_long_as_asked():
+    relay = Relay(model_server({}), "label")
+    relay._failed("connection failed (X)")
+    relay._failed("HTTP 503")  # the tool's own error text says this one
+    assert relay.outage(5) == "connection failed (X)"
+    time.sleep(0.05)
+    assert relay.outage(0.01) == ""
+    assert relay.counts()["model_failures"] == ["connection failed (X)", "HTTP 503"]
+
+
+def test_everyday_words_stay_in_what_comes_out_of_a_room():
+    access = {"base_url": "https://gpu7.example.net/v1", "api_key": "EMPTY", "model": "default"}
+    text = "def f(default=EMPTY): 'gpu7.example.net'"
+    assert scrub(text, access, words=False) == "def f(default=EMPTY): '[redacted-address]'"
+    assert "EMPTY" not in scrub(text, access) and "default" not in scrub(text, access)

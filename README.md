@@ -11,7 +11,8 @@ agent one task each at nearly the same time, in the same repository:
 
 The people are scripted. The tasks and the scoring come from
 [CooperBench](https://github.com/cooperbench/CooperBench) at commit
-`5dc92519f5970f441063af6370fd46c52fc7cb6f` (MIT licence). They are fetched by `pairbench prepare`;
+`5dc92519f5970f441063af6370fd46c52fc7cb6f` ([paper](https://arxiv.org/abs/2601.13295); its README states
+the MIT licence). They are fetched by `pairbench prepare`;
 nothing of them is stored in this repository. The tool under test is `agent-cli`, opened as a room
 with its `web` command.
 
@@ -23,7 +24,7 @@ with its `web` command.
 - network access while preparing and while testing (CooperBench's test scripts install packages)
 
 ```sh
-python -m venv .venv && .venv/bin/pip install .
+python -m venv .venv && . .venv/bin/activate && pip install .
 ```
 
 ## Measuring
@@ -161,6 +162,8 @@ appended to. `work/*/raw/` keeps each attempt's patch, test output, room log and
 | `confirmations`, `questions` | what was asked and what was answered |
 | `concurrency` | refused writes, lock waits (the tool records them only in `parallel`) |
 | `evaluation` | how long scoring took and how many tries it needed |
+| `parallel_seen` | per room: what the room itself reported; a room that works otherwise than its condition says is a harness error |
+| `patch_saved_as_is` | `false`: the saved copy of the change was cleaned of a private value; the tested one never is |
 | `patch_is_utf8` | `false`: the change had other bytes, which CooperBench's evaluator cannot take; look at it by hand |
 | `harness_error` | why this attempt says nothing; it is not counted and is run again |
 
@@ -170,13 +173,14 @@ appended to. `work/*/raw/` keeps each attempt's patch, test output, room log and
 | `time_limit` | not finished in time. `detail` names confirmations nobody answered |
 | `step_limit` | the turn used up its model calls |
 | `tool_error` | the tool crashed, gave up, or ended without an answer |
-| `harness_error` | Docker, memory limit, model server or connection trouble |
+| `harness_error` | Docker, memory limit, model server or connection trouble; a wrong mode of the room; B's request more than 1 s off its time |
 
 ## The address and the key
 
 They never enter a container. The tool gets a loopback address, a dummy key and the public label as
 model name; a relay in the harness puts in the real values. Everything collected from a container is
-searched for the values and cleaned as a second line of defence.
+searched for the values and cleaned as a second line of defence, except for everyday words and values
+shorter than 8 characters (`EMPTY`, `default`). The code that is tested is never changed.
 
 ## Limits
 

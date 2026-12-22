@@ -97,9 +97,10 @@ def trouble(error: Exception) -> str:
     return f"docker: {type(error).__name__}: {str(error)[:300]}"
 
 
-def connect():
+def connect(timeout: int = 120):
+    """``timeout``: how long docker may be silent, also while a command in a container is."""
     try:
-        client = docker.from_env(timeout=120)
+        client = docker.from_env(timeout=timeout)
         client.ping()
     except DOCKER_TROUBLE as e:
         raise RoomError(trouble(e)) from None
@@ -225,7 +226,7 @@ class RoomContainer:
         self.client, self.job, self.access = client, job, access
         self.relay = Relay(access, job["model_label"])
         self.container = start(client, image, settings, "room", REPO, {volume: {"bind": TOOL_DIR, "mode": "ro"}})
-        self.patch_is_utf8 = True
+        self.patch_is_utf8 = self.patch_saved_as_is = True
         self._processes: list[Process] = []
         self._done = False
 
@@ -275,9 +276,11 @@ class RoomContainer:
         # The evaluator takes patches as text. Bytes that are not UTF-8 are lost there, so say it.
         patch = raw.decode("utf-8", "replace")
         self.patch_is_utf8 &= patch.encode() == raw
-        patch = scrub(patch, self.access)
+        # Tested as it is. No private value was in the room; the saved copy is cleaned all the same.
+        saved = scrub(patch, self.access, words=False)
+        self.patch_saved_as_is &= saved == patch
         keep.mkdir(parents=True, exist_ok=True)
-        (keep / name).write_text(patch, encoding="utf-8", newline="\n")
+        (keep / name).write_text(saved, encoding="utf-8", newline="\n")
         return patch
 
     def merge(self, theirs: str, mine: str) -> dict:
@@ -300,7 +303,7 @@ class RoomContainer:
                     continue
                 source = tar.extractfile(member)
                 content = source.read() if source else b""
-                text = scrub(content.decode("utf-8", "surrogateescape"), self.access)
+                text = scrub(content.decode("utf-8", "surrogateescape"), self.access, words=False)
                 target = keep / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(text.encode("utf-8", "surrogateescape"))
@@ -308,7 +311,8 @@ class RoomContainer:
                     result = json.loads(text)
         if not result:
             raise RoomError("the driver left no result")
-        return {**result, **self.relay.counts(), "patch_is_utf8": self.patch_is_utf8}
+        kept = {"patch_is_utf8": self.patch_is_utf8, "patch_saved_as_is": self.patch_saved_as_is}
+        return {**result, **self.relay.counts(), **kept}
 
     def remove(self) -> None:
         try:
@@ -333,6 +337,8 @@ def session(client, image: str, volume: str, settings: Settings, jobs: list[dict
             rooms.append(RoomContainer(client, image, volume, settings, job, access))
         _each(rooms, RoomContainer.begin)
         ready = [r.read_line(300) for r in rooms]
+        for room in rooms:  # running by now; the agent need not find who is who and what is measured
+            sh(room.container, f"rm -f {IN_DIR}/*")
         if all(line.startswith("READY ") for line in ready):
             begin = max(float(line.split()[1]) for line in ready) + 1.0
             for room in rooms:

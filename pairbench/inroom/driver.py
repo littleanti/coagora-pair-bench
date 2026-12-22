@@ -23,6 +23,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
 import secrets as _secrets
 import signal
 import socket
@@ -39,6 +40,8 @@ STEP_LIMIT = "step_limit"
 TOOL_ERROR = "tool_error"
 HARNESS_ERROR = "harness_error"
 
+#: An answer of the model server with one of these, or from 500 up, is the server's trouble.
+SERVER_TROUBLE = {401, 403, 404, 408, 429}
 RELAY_KEY = "relay"  # what the tool has for a key; the relay puts the real one in its place
 
 
@@ -57,9 +60,11 @@ class Watcher:
     room is only taken to be at rest after :meth:`over` has given such a turn time to open.
     """
 
-    def __init__(self, names: list[str], parallel: bool, outage=lambda: "") -> None:
+    def __init__(self, names: list[str], parallel: bool, outage=lambda since: "") -> None:
         self.parallel = parallel
         self.outage = outage
+        #: What the room itself says: only a parallel one counts its turns. None: nothing yet.
+        self.is_parallel: bool | None = None
         self.confirms: dict[str, dict] = {}
         self.questions: dict[str, dict] = {}
         self.owners: dict[str, str] = {}  # parallel: turn -> person
@@ -68,6 +73,7 @@ class Watcher:
         self.quiet_since = 0.0
         self._count = 0  # serial: turns so far
         self._people: dict[str, list[str]] = {}  # running turn -> people it works for
+        self._began: dict[str, float] = {}
         self._last_people: list[str] = []
         self._final: set[str] = set()
         self._error: dict[str, str] = {}
@@ -110,6 +116,7 @@ class Watcher:
     # ------------------------------------------------------------------ events
 
     def _on_worker_state(self, data: dict, t: float) -> None:
+        self.is_parallel = "active_turns" in data
         was, self.busy = self.busy, bool(data.get("busy"))
         if was == self.busy:
             return
@@ -119,12 +126,14 @@ class Watcher:
         if self.busy:
             self._count += 1
             self._people[self._turn({})] = []
+            self._began[self._turn({})] = t
         else:
             self._ended(self._turn({}), t)
 
     def _on_scope_start(self, data: dict, t: float) -> None:
         if self.parallel and data.get("kind") == "turn":
             turn = str(data.get("task_id"))
+            self._began[turn] = t
             self.owners[turn] = str(data.get("agent") or "").rsplit(" · ", 1)[-1]
             self._handles(turn, self.owners[turn])
 
@@ -183,13 +192,13 @@ class Watcher:
         # A serial turn that nobody's message is in goes on with the work of the turn before.
         people = self._people.pop(turn, []) or ([] if self.parallel else self._last_people)
         self._last_people = people
-        final, error = turn in self._final, self._error.pop(turn, None)
+        final, error, began = turn in self._final, self._error.pop(turn, None), self._began.pop(turn, t)
         for name in people:
             if name in self.named:
                 self._judge(name, FINISHED, t, "named")
             elif error is not None and error.startswith("Max turns ("):
                 self._judge(name, STEP_LIMIT, t, error)
-            elif error is not None and (outage := self.outage()):
+            elif error is not None and (outage := self._outage(error, began)):
                 self._judge(name, HARNESS_ERROR, t, f"model server: {outage}")
             elif error is not None:
                 self._judge(name, TOOL_ERROR, t, error[:500])
@@ -197,6 +206,16 @@ class Watcher:
                 self._judge(name, FINISHED, t, "turn_end")
             else:
                 self._judge(name, TOOL_ERROR, t, "the turn ended without an answer", waiting=True)
+
+    def _outage(self, error: str, began: float) -> str:
+        """Why a turn failed for reasons outside the tool, going by the turn's own error: the calls
+        of another person's turn, good or bad, say nothing about this one."""
+        if not error.startswith("LLM call failed"):
+            return ""
+        if answer := re.search(r"\b([45]\d\d) (Client|Server) Error", error):
+            status = int(answer[1])
+            return f"HTTP {status}" if status in SERVER_TROUBLE or status >= 500 else ""
+        return self.outage(began)
 
     def _judge(self, name: str, reason: str, t: float, detail: str, waiting: bool = False) -> None:
         if name in self.names and not self._closed:
@@ -445,12 +464,18 @@ class Session:
             self.people.append(person)
             if not person.joined.wait(30):
                 raise HarnessError(f"{person.role} could not join the room")
+        with self.changed:
+            self.changed.wait_for(lambda: self.watcher.is_parallel is not None, 10)
+            found, wanted = self.watcher.is_parallel, self.job["parallel"]
+        if found is not wanted:  # the condition is taken from the room, not from the option passed
+            modes = {True: "in parallel", False: "one turn at a time", None: "in an unknown way"}
+            raise HarnessError(f"the room works {modes[found]}, not {modes[wanted]}")
 
-    def _outage(self) -> str:
-        """Why the last model call failed for reasons outside the tool, or ``""``; the relay knows."""
+    def _outage(self, since: float) -> str:
+        """The connection to the model server that failed since then, or ``""``; the relay knows."""
         conn = http.client.HTTPConnection("127.0.0.1", self.model_port, timeout=20)
         try:
-            conn.request("GET", "/outage")
+            conn.request("GET", f"/outage?seconds={time.monotonic() - since:.3f}")
             return json.loads(conn.getresponse().read())
         except (OSError, http.client.HTTPException, ValueError) as e:
             return f"the way to it is broken ({type(e).__name__})"
@@ -588,6 +613,7 @@ class Session:
 
         return {
             "failure": failure,
+            "parallel": w.is_parallel,
             "people": self.rounds[0]["people"] if self.rounds else {},
             "further": self.rounds[1]["people"] if len(self.rounds) > 1 else {},
             "confirmations": tray(w.confirms, "command"),
