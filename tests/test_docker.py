@@ -8,6 +8,7 @@ The reference solutions of features 1 and 4 of the task fit together, those of 1
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 from pathlib import Path
@@ -49,6 +50,29 @@ def run_pairs(work: Path, mock: str, pairs: list[tuple[int, int]], *more: str, d
 
 def stops(rows: dict) -> set[str]:
     return {p["stop_reason"] for r in rows.values() for p in r["people"].values()}
+
+
+def test_our_merge_agrees_with_the_conflicts_that_cooperbench_records(work):
+    """All 45 pairs of the task: the merge in B's copy against ``gold_conflict_report.json``."""
+    dataset = work / "cooperbench/dataset"
+    prepared, task = cli._prepared(work), upstream.Task(dataset, TASK)
+    report = json.loads((dataset / "gold_conflict_report.json").read_text(encoding="utf-8"))["all_results"]
+    known = {(r["f1"], r["f2"]): r["has_conflict"] for r in report if f"{r['repo']}/task{r['task_id']}" == TASK}
+    settings = Settings(model_profile=cli.MOCK_PROFILE, work_id=cli.work_id(work))
+    box = containers.start(containers.connect(), prepared["images"][task.image]["id"], settings, "test", containers.REPO)
+    try:
+        base = containers.sh(box, f"cd {containers.REPO} && git rev-parse HEAD").strip()
+        script = containers.merge_script(containers.REPO, "/tmp", base)
+        found = {}
+        for a, b in known:
+            theirs, mine = (evaluate.as_scored(task.reference(f)).encode() for f in (a, b))
+            containers.put(box, "/tmp", {"a.patch": theirs, "b.patch": mine})
+            clean = f"cd {containers.REPO} && git reset -q --hard {base} && git clean -fdq && git apply /tmp/b.patch"
+            containers.sh(box, clean)
+            found[a, b] = containers.sh(box, script).split()[-2] == "conflicts"
+    finally:
+        box.remove(force=True, v=True)
+    assert len(known) == 45 and sum(known.values()) == 8 and found == known
 
 
 def test_the_scoring_trap_is_real_and_avoided(work):
