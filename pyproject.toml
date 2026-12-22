@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=62.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "coagora-pair-bench"
+description = "Two people, one coding agent: a paired-task harness on top of CooperBench"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+dynamic = ["version"]
+# docker: containers. rich: imported by the CooperBench evaluator we load.
+dependencies = ["docker>=7.0", "rich>=13.0"]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+
+[project.scripts]
+pairbench = "pairbench.cli:main"
+
+[tool.setuptools]
+packages = ["pairbench", "pairbench.inroom"]
+
+[tool.setuptools.dynamic]
+version = {attr = "pairbench.__version__"}
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["docker: needs a Docker daemon and prepared images (set PAIRBENCH_DOCKER_TESTS=1)"]

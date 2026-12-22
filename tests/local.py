@@ -1,0 +1,81 @@
+"""Run the in-container driver on this machine, against a fake or a real room (no Docker)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+from pairbench.inroom import driver, mock_model
+from pairbench.settings import PARALLEL, SERIAL, Settings, make_job
+
+ACCESS = {
+    "base_url": "http://127.0.0.1:18099/v1",
+    "api_key": "sk-fake-3f9a1c77d2",
+    "model": "vendor/secret-model-id",
+}
+PROFILE = {
+    "provider": "openai",
+    "context_window": 131072,
+    "max_output_tokens": 8192,
+    "supports_thinking": False,
+    "dialect": "json_fc",
+}
+FAKE_ROOM = Path(__file__).with_name("fake_room.py")
+
+
+def model_server(people: dict, access: dict = ACCESS) -> dict:
+    """Start the scripted model in this process; returns the access values that reach it."""
+    script = {
+        "key_sha256": hashlib.sha256(access["api_key"].encode()).hexdigest(),
+        "model": access["model"],
+        "people": people,
+    }
+    server = mock_model.serve(script, 0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return {**access, "base_url": f"http://127.0.0.1:{server.server_address[1]}/v1"}
+
+
+def job_for(tmp: Path, room_cmd: list[str] | None, condition=SERIAL, people=2, delay=0.3, **over) -> dict:
+    settings = Settings(b_delay_s=delay, time_limit_s=over.pop("time_limit_s", 30), model_profile=PROFILE)
+    requests = [("A", "**Title**: feature one", 0.0), ("B", "**Title**: feature two", delay)][:people]
+    job = make_job(settings, "test-model", requests, condition)
+    (tmp / "repo").mkdir(exist_ok=True)
+    job.update(cwd=str(tmp / "repo"), out=str(tmp / "out"), rest_s=5, connect_grace_s=2)
+    job["env"].update(HOME=str(tmp / "home"), AGENT_CLI_SESSIONS_DIR=str(tmp / "out" / "sessions"))
+    job["answers"]["delay_s"] = 0.1
+    if room_cmd is not None:
+        job["room_cmd"] = room_cmd
+    else:
+        job["room_cmd"][0] = over.pop("tool")
+    job.update(over)
+    return job
+
+
+def drive(tmp: Path, job: dict, access: dict) -> dict:
+    """The host's half of the protocol; returns ``driver.json``."""
+    path = tmp / "job.json"
+    path.write_text(json.dumps(job), encoding="utf-8")
+    process = subprocess.Popen(
+        [sys.executable, driver.__file__, str(path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    process.stdin.write(json.dumps(access) + "\n")
+    process.stdin.flush()
+    line = process.stdout.readline()
+    if line.startswith("READY"):
+        process.stdin.write(f"GO {time.time() + 0.2}\n")
+        process.stdin.flush()
+        line = process.stdout.readline()
+    assert line.strip() == "DONE", line
+    assert process.wait(30) == 0
+    return json.loads((Path(job["out"]) / "driver.json").read_text(encoding="utf-8"))
+
+
+__all__ = ["ACCESS", "FAKE_ROOM", "PARALLEL", "SERIAL", "drive", "job_for", "model_server"]

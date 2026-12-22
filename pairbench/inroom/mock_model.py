@@ -1,0 +1,168 @@
+"""A scripted model server (OpenAI-compatible) - for checking the harness, never for results.
+
+Standard library only; runs inside the task container next to the room. The script says what each
+person's request makes the "model" do::
+
+    {"key_sha256": "...", "model": "...", "people": {"alder": [step, ...], "birch": [...]}}
+
+A step is ``{"op": {...}}`` (one tool call), ``{"hang_s": n}`` (no answer for n seconds) or
+``{"break": true}`` (the connection closes without an answer). After its last step a request is
+answered with ``complete``.
+
+**Telling turns apart.** All turns of a room share one conversation, so neither "the last request"
+nor "the number of tool results so far" says whose turn a model call belongs to. Two facts do:
+
+1. *Whose turn?* Every call ends with the tool's own list of what this turn still has to close
+   (``## Open Items``, lines such as ``[u-2] (birch) "..."``). The list belongs to the calling turn
+   and is not kept in the conversation, so the last such block in the call names the request. If a
+   turn carries several requests (serial room), the first open one is worked on first.
+2. *How far?* Each step's text carries a mark that no other step has (``pairbench-step birch/3``).
+   A step is done when its mark stands in an assistant message. Marks of different requests differ,
+   so the other turn's progress is never counted, and a call that is sent again gets the same step.
+
+The server therefore keeps no state between calls.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import sys
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+OPEN_ITEMS = "## Open Items"
+_REQUEST = re.compile(r"\[(u-\d+)\] \(([^)\n]+)\)")
+MARK = "pairbench-step {name}/{index}."
+
+
+def text_of(message: dict) -> str:
+    content = message.get("content")
+    if isinstance(content, list):
+        return "\n".join(str(p.get("text") or "") for p in content if isinstance(p, dict))
+    return str(content or "")
+
+
+def open_requests(messages: list[dict]) -> list[tuple[str, str]]:
+    """``[(request id, person), ...]`` of the turn that makes this call, oldest first."""
+    for message in reversed(messages):
+        _, found, block = text_of(message).rpartition(OPEN_ITEMS)
+        if found:
+            return list(dict.fromkeys(_REQUEST.findall(block)))
+    return []
+
+
+def next_step(script: dict, messages: list[dict]) -> tuple[str, dict]:
+    """``(text before the tool call, step)`` for this call."""
+    said = "\n".join(text_of(m) for m in messages if m.get("role") == "assistant")
+    requests = open_requests(messages)
+    for request_id, name in requests[:1]:
+        steps = script["people"].get(name, [])
+        for index, step in enumerate(steps):
+            mark = MARK.format(name=name, index=index)
+            if mark not in said:
+                return mark, step
+        return f"All steps of {request_id} are done.", {
+            "op": {"action": "complete", "result": "The change is in place.", "answers": [request_id]}
+        }
+    return "Nothing is open.", {"op": {"action": "complete", "result": "Done.", "answers": []}}
+
+
+def is_summary(messages: list[dict]) -> bool:
+    return any(k in text_of(messages[-1]) for k in ("Transcript to summarise", "Running summary of earlier"))
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+    script: dict = {}
+
+    def log_message(self, *args) -> None:
+        pass
+
+    def _allowed(self) -> bool:
+        key = (self.headers.get("Authorization") or "").removeprefix("Bearer ")
+        if hashlib.sha256(key.encode()).hexdigest() == self.script["key_sha256"]:
+            return True
+        self.send_error(401)
+        return False
+
+    def _json(self, value: dict) -> None:
+        body = json.dumps(value).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:
+        if self._allowed():
+            self._json({"object": "list", "data": [{"id": self.script["model"], "object": "model"}]})
+
+    def do_POST(self) -> None:
+        if not self._allowed():
+            return
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+        if body.get("model") != self.script["model"]:
+            self.send_error(404)
+            return
+        messages = body.get("messages") or [{}]
+        if is_summary(messages):
+            text = "Summary of the work so far."
+        else:
+            thought, step = next_step(self.script, messages)
+            if "hang_s" in step:
+                time.sleep(step["hang_s"])
+            if step.get("break"):
+                self.close_connection = True
+                return
+            op = step.get("op") or {"action": "shell", "command": "true"}
+            text = f"{thought}\n{json.dumps([op], ensure_ascii=False)}"
+        usage = {
+            "prompt_tokens": sum(len(text_of(m)) for m in messages) // 4,
+            "completion_tokens": max(1, len(text) // 4),
+        }
+        try:
+            if body.get("stream"):
+                self._stream(text, usage)
+            else:
+                message = {"role": "assistant", "content": text}
+                choice = {"index": 0, "message": message, "finish_reason": "stop"}
+                self._json({"model": self.script["model"], "choices": [choice], "usage": usage})
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _stream(self, text: str, usage: dict) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        half = len(text) // 2
+        for delta, reason, extra in (
+            ({"role": "assistant", "content": text[:half]}, None, {}),
+            ({"content": text[half:]}, None, {}),
+            ({}, "stop", {"usage": usage}),
+        ):
+            choice = {"index": 0, "delta": delta, "finish_reason": reason}
+            chunk = {"id": "mock", "object": "chat.completion.chunk", "model": self.script["model"]}
+            line = json.dumps({**chunk, "choices": [choice], **extra})
+            self.wfile.write(b"data: " + line.encode() + b"\n\n")
+            self.wfile.flush()
+        self.wfile.write(b"data: [DONE]\n\n")
+
+
+def serve(script: dict, port: int) -> ThreadingHTTPServer:
+    handler = type("ScriptedHandler", (Handler,), {"script": script})
+    server = ThreadingHTTPServer(("127.0.0.1", port), handler)
+    server.daemon_threads = True
+    return server
+
+
+def main() -> None:
+    server = serve(json.loads(Path(sys.argv[1]).read_text(encoding="utf-8")), int(sys.argv[2]))
+    print("LISTENING", flush=True)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
