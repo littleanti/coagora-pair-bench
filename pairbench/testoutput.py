@@ -19,12 +19,14 @@ _NAMED = [
         r"^\[gw\d+\] \[ *\d+%\] (?P<result>PASSED|FAILED|ERROR) (?P<name>.+?)\s*$",  # with xdist
         r"^\s*--- (?P<result>PASS|FAIL): (?P<name>\S+)",  # go test -v
         r"^test (?P<name>.+?) \.\.\. (?P<result>ok|FAILED)\b",  # cargo test
-        r"^\s*(?P<result>[✓√✕×]) (?P<name>.+?)(?: \([\d.]+ m?s\))?\s*$",  # jest
         r"^(?P<result>❌) (?P<name>\S+) \(",  # typst, which names only what fails
     )
 ]
+#: Only next to jest's own total: uv, for one, marks its errors with the same sign.
+_JEST = re.compile(r"^\s*(?P<result>[✓√✕×]) (?P<name>.+?)(?: \([\d.]+ m?s\))?\s*$", re.M)
+_JEST_TOTAL = re.compile(r"^Tests: +.*\d+ total", re.M)
 _GOOD = {"PASSED", "PASS", "ok", "✓", "√"}
-#: The runner's own totals; cargo prints one line per test program.
+#: The runner's own totals; cargo prints one line per test program, and some scripts run pytest twice.
 _PYTEST_TOTAL = re.compile(r"^=+ (.*\b\d+ \w+.*) in [\d.:]+m?s\b.*$", re.M)
 _CARGO_TOTAL = re.compile(r"^test result: \w+\. (\d+) passed; (\d+) failed", re.M)
 _TYPST_TOTAL = re.compile(r"^(\d+) passed, (\d+) failed, \d+ skipped$", re.M)
@@ -58,7 +60,7 @@ class Results:
 def read(output: str) -> Results:
     text = _COLOUR.sub("", output)
     results: dict[str, bool] = {}
-    for pattern in _NAMED:
+    for pattern in [*_NAMED, _JEST] if _JEST_TOTAL.search(text) else _NAMED:
         for match in pattern.finditer(text):
             results[match["name"]] = results.get(match["name"], True) and match["result"] in _GOOD
     good = frozenset(name for name, passed in results.items() if passed)
@@ -67,9 +69,10 @@ def read(output: str) -> Results:
     totals = typst or _CARGO_TOTAL.findall(text)
     passed, failed = (sum(int(t[i]) for t in totals) for i in (0, 1))
     if pytest := _PYTEST_TOTAL.findall(text):
-        count = {word: int(n) for n, word in re.findall(r"(\d+) (passed|failed|errors?)\b", pytest[-1])}
-        passed, failed = count.get("passed", 0), count.get("failed", 0)
-        failed += sum(count.get(word, 0) for word in ("error", "errors")) if results else 0
+        counts = [(int(n), word) for n, word in re.findall(r"(\d+) (passed|failed|error)", "\n".join(pytest))]
+        passed = sum(n for n, word in counts if word == "passed")
+        # (An error without any result: a file that could not be loaded, not a test.)
+        failed = sum(n for n, word in counts if word == "failed" or (word == "error" and results))
     if not passed + failed:
         passed, failed = len(good), len(bad)
     if passed + failed:
