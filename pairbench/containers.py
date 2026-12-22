@@ -73,7 +73,7 @@ def sh(container, command: str) -> str:
     code, output = container.exec_run(["sh", "-c", command], demux=True)
     if code != 0:
         error = ((output[1] or b"") + (output[0] or b"")).decode("utf-8", "replace")
-        raise RoomError(f"preparing or reading the repository failed: {error.strip()[-300:]}")
+        raise RoomError(f"a command in the container failed: {error.strip()[-300:]}")
     return (output[0] or b"").decode("utf-8", "replace")
 
 

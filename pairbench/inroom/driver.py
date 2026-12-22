@@ -83,13 +83,35 @@ def scrub(text: str, access: dict) -> str:
 # --------------------------------------------------------------------------- relay
 
 
+def read_usage(line: bytes, seen: dict[str, int]) -> None:
+    """Token counts of one line of an answer (OpenAI or Anthropic form, streamed or not).
+
+    ``input`` includes the cached part. Servers that repeat the counts while streaming send running
+    totals, so the largest value of a call is its count."""
+    try:
+        data = json.loads(line.strip().removeprefix(b"data:"))
+        usage = data.get("usage") or (data.get("message") or {}).get("usage") or {}
+        cached = usage.get("cache_read_input_tokens") or 0
+        read = {
+            "input": usage.get("prompt_tokens")
+            or (usage.get("input_tokens") or 0) + cached + (usage.get("cache_creation_input_tokens") or 0),
+            "cached": cached or (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0,
+            "output": usage.get("completion_tokens") or usage.get("output_tokens") or 0,
+        }
+    except (ValueError, AttributeError, TypeError):
+        return
+    for name, value in read.items():
+        if value:
+            seen[name] = max(seen.get(name, 0), value)
+
+
 class Relay:
     """Loopback server the tool talks to; forwards to the real model server."""
 
     def __init__(self, access: dict, label: str) -> None:
         self.access = access
         self.label = label
-        self.calls = 0
+        self.usage = {"calls": 0, "input": 0, "cached": 0, "output": 0, "unreported": 0}
         self.last_ok = 0.0
         self.last_failure = 0.0
         self.failures: list[str] = []
@@ -194,7 +216,7 @@ class Relay:
             if handler.headers.get(name):
                 headers[name] = handler.headers[name]
         with self._lock:
-            self.calls += 1
+            self.usage["calls"] += 1
         handler.close_connection = True
         try:
             conn = self._connect(None)
@@ -204,14 +226,23 @@ class Relay:
             # Close without an answer: the tool sees the same broken connection it would without us.
             self._failed(f"connection failed ({type(e).__name__})")
             return
+        seen: dict[str, int] = {}
         try:
-            self._answer(handler, answer)
+            self._answer(handler, answer, seen)
         except (BrokenPipeError, ConnectionResetError):
             pass  # the tool hung up (a stopped run)
         finally:
             conn.close()
+            if answer.status == 200:
+                self._count(seen)
 
-    def _answer(self, handler: BaseHTTPRequestHandler, answer) -> None:
+    def _count(self, seen: dict[str, int]) -> None:
+        with self._lock:
+            self.usage["unreported"] += not seen
+            for name, value in seen.items():
+                self.usage[name] += value
+
+    def _answer(self, handler: BaseHTTPRequestHandler, answer, seen: dict[str, int]) -> None:
         handler.send_response(answer.status)
         for name in ("Content-Type", "Retry-After"):
             if answer.getheader(name):
@@ -227,6 +258,8 @@ class Relay:
         label = json.dumps(self.label).encode()
         try:
             for line in answer:
+                if b'"usage"' in line:
+                    read_usage(line, seen)
                 handler.wfile.write(real.sub(lambda m: m.group(1) + label, line))
                 handler.wfile.flush()
         except (http.client.HTTPException, TimeoutError) as e:
@@ -556,6 +589,7 @@ class Session:
         self.room: Room | None = None
         self.people: list[Person] = []
         self.answers: dict[str, dict] = {}
+        self.start = 0.0
 
     def open(self) -> None:
         self.relay.preflight()
@@ -574,7 +608,7 @@ class Session:
                 self.changed.notify_all()
 
     def run(self, start_wall: float) -> None:
-        start = time.monotonic() + (start_wall - time.time())
+        start = self.start = time.monotonic() + (start_wall - time.time())
         deadline = start + self.job["time_limit_s"]
         waiting = list(self.people)
         while True:
@@ -652,6 +686,7 @@ class Session:
         self.room.close()
 
     def result(self, failure: str) -> dict:
+        """What ``driver.json`` holds. All times are seconds after the common start signal."""
         w = self.watcher
         people = {}
         for person in self.people:
@@ -662,8 +697,8 @@ class Session:
             people[person.role] = {
                 "stop_reason": settled["stop_reason"],
                 "detail": settled["detail"],
-                "sent_s": _since(self.people[0].sent, person.sent),
-                "answered_s": _since(self.people[0].sent, settled["at"]) if done else None,
+                "sent_s": _since(self.start, person.sent),
+                "answered_s": _since(self.start, settled["at"]) if done else None,
                 "stream_drops": person.drops,
             }
 
@@ -673,7 +708,7 @@ class Session:
                     "id": i,
                     "asker": c.get("asker"),
                     "text": str(c.get(text) or c.get("title") or "")[:500],
-                    "at_s": _since(self.people[0].sent, c["seen"]),
+                    "at_s": _since(self.start, c["seen"]),
                     **self.answers.get(i, {"answer": None, "by": None, "accepted": False}),
                 }
                 for i, c in items.items()
@@ -684,7 +719,7 @@ class Session:
             "people": people,
             "confirmations": tray(w.confirms, "command"),
             "questions": tray(w.questions, "text"),
-            "model_calls": self.relay.calls,
+            "tokens": dict(self.relay.usage),
             "model_failures": self.relay.failures[-20:],
         }
 

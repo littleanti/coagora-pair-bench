@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import json
 import os
 import subprocess
 
 import pytest
 from local import ACCESS, PARALLEL, SERIAL, drive, job_for, model_server
+
+from pairbench import collect, store
 
 TOOL = os.environ.get("PAIRBENCH_TOOL")
 pytestmark = pytest.mark.skipif(not TOOL, reason="set PAIRBENCH_TOOL to an agent-cli executable")
@@ -78,12 +79,19 @@ def test_step_limit(tmp_path):
     assert person["stop_reason"] == "step_limit", person
 
 
-def test_records_the_tool_writes(tmp_path):
-    """The two files collect.py reads have the fields it reads."""
+def test_tokens_and_the_tools_own_records(tmp_path):
     access = model_server({"alder": steps("alder"), "birch": steps("birch")})
-    drive(tmp_path, job_for(tmp_path, None, PARALLEL, tool=TOOL), access)
-    session = next((tmp_path / "out" / "sessions").glob("*/turns.jsonl")).parent
-    turns = [json.loads(line) for line in (session / "turns.jsonl").read_text().splitlines()]
-    assert sum(t.get("input_tokens", 0) for t in turns) > 0
-    locks = [json.loads(line) for line in (session / "concurrency.jsonl").read_text().splitlines()]
-    assert {"lock"} == {row["event"] for row in locks} and all("wait_ms" in row for row in locks)
+    result = drive(tmp_path, job_for(tmp_path, None, PARALLEL, tool=TOOL), access)
+    turns = [r for p in tmp_path.glob("out/sessions/**/turns.jsonl") for r in store.read(p)[0]]
+    assert result["tokens"]["calls"] == len(turns) == 8 and result["tokens"]["unreported"] == 0
+    assert result["tokens"]["input"] == sum(t["input_tokens"] for t in turns) > 0
+    assert result["tokens"]["output"] == sum(t["output_tokens"] for t in turns) > 0
+    seen = collect.concurrency(tmp_path / "out")
+    assert seen["locks"] >= 6 and seen["refused_writes"] == {}
+
+
+def test_blind_overwrite_of_the_other_persons_file_is_counted(tmp_path):
+    write = {"op": {"action": "write_file", "path": "shared.txt", "content": "birch"}}
+    access = model_server({"alder": [shell("echo alder > shared.txt")], "birch": [write]})
+    drive(tmp_path, job_for(tmp_path, None, PARALLEL, tool=TOOL, delay=2), access)
+    assert sum(collect.concurrency(tmp_path / "out")["refused_writes"].values()) == 1
