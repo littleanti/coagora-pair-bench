@@ -54,6 +54,12 @@ def search(folder) -> dict:
     return scan.search(texts, ((*x, False) for x in scan.git_objects(str(folder / ".git"))))["solution 1"]
 
 
+def test_a_git_folder_is_read_like_an_archive(repo):
+    places = [str(repo / ".git"), str(repo / "code.py")]
+    found = scan.search({"solution 1": ANSWER}, ((*x, False) for x in scan.contents(places)))["solution 1"]
+    assert found["share"] == 1 and "object" in found["place"]
+
+
 def test_only_the_starting_state_is_left(repo):
     before = git(repo, "status", "--short", "--ignored"), git(repo, "rev-parse", "HEAD^{tree}")
     assert search(repo)["share"] == 1  # the answer is in a later commit
@@ -64,6 +70,16 @@ def test_only_the_starting_state_is_left(repo):
     kinds = git(repo, "cat-file", "--batch-all-objects", "--batch-check=%(objecttype)").split()
     assert kinds.count("commit") == 1 and "tag" not in kinds
     assert search(repo)["share"] == 0 and git(repo, "fsck") == ""
+
+
+def tar_of(content: bytes, name: str, mode: str = "w:gz") -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode=mode) as tar:
+        for more in ("a.txt", name):
+            info = tarfile.TarInfo(more)
+            info.size = len(content)
+            tar.addfile(info, io.BytesIO(content if more == name else bytes(len(content))))
+    return buffer.getvalue()
 
 
 def packed(kind: str, content: str | bytes = CODE) -> bytes:
@@ -114,6 +130,16 @@ def test_a_module_at_the_root_of_its_repository_is_found_under_another_name(tmp_
 def test_archives_are_looked_into(kind):
     found = scan.search({"tests 1": ANSWER}, unpacked(packed(kind)))
     assert found == {"tests 1": {"share": 1.0, "place": "/cache/x"}}
+
+
+@pytest.mark.parametrize("mode", ["w", "w:gz", "w:xz"])
+@pytest.mark.parametrize("inner", ["zip", "tar.gz", "gz"])
+def test_archives_in_a_tar_file_are_looked_into(mode, inner):
+    outer = tar_of(packed(inner), f"lib.{inner}", mode)
+    assert scan.search({"solution 1": ANSWER}, unpacked(outer))["solution 1"]["share"] == 1
+    assert scan.search({"solution 1": ANSWER}, unpacked(tar_of(CODE.encode(), "code.py", mode)))["solution 1"]["share"] == 1
+    cut = outer[: len(outer) * 9 // 10]
+    list(scan.parts(io.BytesIO(cut)))  # a damaged one is no error
 
 
 def test_files_are_read_whole_or_in_pieces_that_overlap(tmp_path, monkeypatch):

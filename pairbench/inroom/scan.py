@@ -32,6 +32,7 @@ import re
 import stat
 import subprocess
 import sys
+import tarfile
 import zipfile
 from bisect import bisect_right
 from collections.abc import Iterator
@@ -40,6 +41,7 @@ from typing import IO
 
 _PACKED = ((b"\x1f\x8b", gzip), (b"BZh", bz2), (b"\xfd7zXZ\x00", lzma))
 _ARCHIVES = (b"PK\x03\x04", *(magic for magic, _ in _PACKED))
+_TAR = slice(257, 262)  # where a tar file says "ustar"
 #: Files are read in pieces of this size that overlap, to spare the memory.
 LARGE, OVERLAP = 1 << 25, 1 << 17
 #: No more than this is read of one file in an archive: some test data grows without end.
@@ -47,9 +49,9 @@ MOST = 1 << 30
 
 
 def parts(file: IO[bytes], depth: int = 2) -> Iterator[bytes]:
-    """What is in a file, in pieces: its content, or that of every file in it if it is an archive. (A
-    tar file holds its files as they are.)"""
-    magic = file.read(6)
+    """What is in a file, in pieces: its content, or that of every file in it if it is an archive,
+    also in archives in it. ``depth`` limits how often something is unpacked."""
+    magic = file.read(512)
     file.seek(0)
     if depth and magic.startswith(_ARCHIVES):
         try:
@@ -57,12 +59,32 @@ def parts(file: IO[bytes], depth: int = 2) -> Iterator[bytes]:
                 begin = member.read(LARGE)
                 if begin.startswith(_ARCHIVES):
                     yield from parts(io.BytesIO(begin + member.read(MOST)), depth - 1)
+                elif begin[_TAR] == b"ustar":
+                    member.seek(0)
+                    yield from parts(member, depth - 1)
                 else:
                     yield from _pieces(begin, member)
             return
         except Exception:  # damaged, encrypted or only looks like an archive
             file.seek(0)
+    if depth and magic[_TAR] == b"ustar":  # it holds its files as they are, but some can be archives
+        for content in _archives_in_tar(file):
+            yield from parts(io.BytesIO(content), depth)
+        file.seek(0)
     yield from _pieces(file.read(LARGE), file)
+
+
+def _archives_in_tar(file: IO[bytes]) -> Iterator[bytes]:
+    try:
+        with tarfile.open(fileobj=file, mode="r:") as tar:
+            for info in tar:
+                member = tar.extractfile(info) if info.isreg() else None
+                if member and (begin := member.read(6)).startswith(_ARCHIVES):
+                    yield begin + member.read(MOST)
+                if info.offset_data + info.size > MOST:
+                    return
+    except (tarfile.TarError, OSError, EOFError):  # damaged: what was read counts
+        return
 
 
 def _members(file: IO[bytes], magic: bytes) -> Iterator[IO[bytes]]:
