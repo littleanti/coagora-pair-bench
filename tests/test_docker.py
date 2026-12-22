@@ -14,7 +14,8 @@ from pathlib import Path
 
 import pytest
 
-from pairbench import cli, containers, evaluate, plan, runner, store
+from pairbench import cli, containers, evaluate, plan, runner, store, upstream
+from pairbench.settings import Settings
 
 pytestmark = pytest.mark.docker
 TASK = "pallets_jinja_task/task1559"
@@ -28,18 +29,19 @@ def work(tmp_path_factory):
     return folder
 
 
-def run_pairs(work: Path, mock: str, pairs: list[tuple[int, int]], *more: str) -> dict[tuple, dict]:
+def run_pairs(work: Path, mock: str, pairs: list[tuple[int, int]], *more: str, delay: float = 1, limit: int = 99) -> dict[tuple, dict]:
     """The chosen pairs once in every condition; ``{(a, b, condition): row}``."""
-    base = ["--work", str(work), "--mock", mock, "--b-delay", "2", *more]
+    base = ["--work", str(work), "--mock", mock, *more]
     assert cli.main(["pilot", *base, "--limit", "1"]) == 0
     folder = work / "mock" / mock
     config = runner.read_config(folder / "pilot")
     body = {
         "pairs": [{"task": TASK, "features": list(p)} for p in pairs],
-        "pilot": {k: v for k, v in config.items() if k != "features"},
+        "b_delay_s": delay,
+        "pilot": {k: v for k, v in config.items() if k != "pairs"},
     }
     store.write(folder / "pairs.json", plan.freeze(body))
-    assert cli.main(["run", *base, "--repetitions", "1", "--allow-few-pairs"]) == 0
+    assert cli.main(["run", *base, "--repetitions", "1", "--allow-few-pairs", "--limit", str(limit)]) == 0
     rows = store.read(folder / "run" / "results.jsonl")[0]
     assert [r["harness_error"] for r in rows] == [""] * len(rows)
     return {(*r["features"], r["condition"]): r for r in rows}
@@ -49,9 +51,24 @@ def stops(rows: dict) -> set[str]:
     return {p["stop_reason"] for r in rows.values() for p in r["people"].values()}
 
 
-def test_the_marks_of_the_combining_steps_are_in_the_pinned_evaluator(work):
-    source = (work / "cooperbench/src/cooperbench/eval/sandbox.py").read_text(encoding="utf-8")
-    assert all(mark in source for mark in evaluate.COMBINE_MARKS)
+def test_the_scoring_trap_is_real_and_avoided(work):
+    """A's change alone holds both features and conflicts with B's. The evaluator reports the pair
+    as passed; for us two changes that do not merge are not a pass."""
+    prepared = cli._prepared(work)
+    task = upstream.Task(work / "cooperbench/dataset", TASK)
+    images = {name: entry["id"] for name, entry in prepared["images"].items()}
+    settings = Settings(model_profile=cli.MOCK_PROFILE, work_id=cli.work_id(work))
+    patches = [task.solution(), task.reference(2)]
+    evaluator, seen = upstream.load_evaluator(), []
+    original = evaluator.test_merged
+    evaluator.test_merged = lambda *a, **k: seen.append(original(*a, **k)) or seen[-1]
+    try:
+        scored = evaluate.score(containers.connect(), images, settings, work / "cooperbench/dataset", task, [1, 2],
+                                "separate", patches)  # fmt: skip
+    finally:
+        evaluator.test_merged = original
+    assert seen[0]["merge"]["status"] == "conflicts" and seen[0]["both_passed"] is True
+    assert scored["merge"]["status"] == "conflicts" and scored["passed"] is False
 
 
 def test_reference_solutions(work, monkeypatch):
@@ -62,6 +79,8 @@ def test_reference_solutions(work, monkeypatch):
         self.container.reload()
         execs = [self.client.api.exec_inspect(e) for e in self.container.attrs["ExecIDs"] or []]
         seen.append(str(self.container.attrs) + str(execs))
+        # The copy has a settings folder of its own, and that is not part of the patch.
+        containers.sh(self.container, f"test -d {containers.REPO}/.agent-cli")
         remove(self)
 
     monkeypatch.setattr(containers.RoomContainer, "remove", inspect_and_remove)
@@ -71,12 +90,20 @@ def test_reference_solutions(work, monkeypatch):
         row = rows[1, 4, condition]
         assert row["passed"], row
         assert row["tokens"]["input"] > 0 and row["tokens"]["unreported"] == 0
-        assert row["people"]["B"]["sent_s"] == pytest.approx(2, abs=0.5)
-    assert rows[1, 4, "separate"]["combine"]["status"] == "clean"
-    assert rows[1, 4, "separate"]["combine"]["seconds"] > 0
-    assert rows[1, 4, "parallel"]["concurrency"]["locks"] > 0
-    collision = rows[1, 2, "separate"]
-    assert not collision["passed"] and collision["combine"]["status"] == "conflicts"
+        assert row["people"]["B"]["sent_s"] == pytest.approx(1, abs=0.5)
+        assert row["overlap"] and row["both_finished_s"] > row["a_finished_s"] - 0.01
+    assert rows[1, 4, "separate"]["merge"]["status"] == "clean" and rows[1, 4, "separate"]["resolution"] is None
+    assert rows[1, 4, "serial"]["b_joined_a_turn"]
+    assert rows[1, 4, "serial"]["both_finished_s"] == rows[1, 4, "serial"]["a_finished_s"]
+    assert not rows[1, 4, "parallel"]["b_joined_a_turn"] and rows[1, 4, "parallel"]["concurrency"]["locks"] > 0
+
+    collision = rows[1, 2, "separate"]  # B's agent was asked once and resolved it
+    assert collision["merge"]["status"] == "conflicts" and not collision["merge"]["passed_as_merged"]
+    assert collision["passed"] and collision["resolution"]["stop_reason"] == "finished", collision
+    ends = [p["ended_s"] for p in collision["people"].values()]
+    used = collision["merge"]["seconds"] + collision["resolution"]["seconds"]
+    assert collision["both_finished_s"] == pytest.approx(max(ends) + used - collision["people"]["A"]["sent_s"], abs=0.01)
+    assert not [p for p in work.rglob("*.diff") if ".agent-cli" in p.read_text(encoding="utf-8")]
 
     secret = [runner.MOCK_ACCESS["api_key"], runner.MOCK_ACCESS["model"], "pairbench-mock.invalid"]
     files = [p for p in work.rglob("*") if p.is_file() and "cooperbench" not in p.relative_to(work).parts[0]]
@@ -86,8 +113,16 @@ def test_reference_solutions(work, monkeypatch):
     assert len(seen) == 9 and not any(v in text for text in seen for v in secret[:2])
 
 
+def test_a_conflict_that_stays_unresolved_is_a_failed_pair(work):
+    (row,) = run_pairs(work, "stubborn", [(1, 2)], limit=1).values()
+    assert row["condition"] == "separate" and row["merge"]["status"] == "conflicts"
+    assert row["resolution"]["stop_reason"] == "finished" and not row["passed"]
+    assert row["harness_error"] == ""
+
+
 def test_a_model_that_does_nothing_fails_everywhere(work):
     rows = run_pairs(work, "nothing", [(1, 4)])
+    assert not any(r["overlap"] for r in rows.values())  # A was done long before B sent
     assert len(rows) == 3 and not any(r["passed"] for r in rows.values())
     assert stops(rows) == {"finished"}
 

@@ -5,8 +5,11 @@ speaks a small protocol over stdin and stdout::
 
     stdin  line 1   {"base_url": ..., "api_key": ..., "model": ...}     (never written anywhere)
     stdout          READY <wall clock>
-    stdin  line 2   GO <wall clock at which person A sends>
-    stdout          DONE
+    stdin           GO <wall clock at which person A sends>
+    stdout          SETTLED {...}            every request is over and the room is at rest
+    stdin           MORE {"text": ..., "limit_s": ...}   one further request, then SETTLED again
+    stdin           END
+    stdout          DONE                     also if something failed on the way
 
 Everything else goes to ``<out>/driver.json``. Three parts:
 
@@ -14,8 +17,8 @@ Everything else goes to ``<out>/driver.json``. Three parts:
   configured with the relay's address, a dummy key and the public model label, so neither the tool
   nor a command the agent runs (``env``, ``cat ~/.agent-cli/config.json``) can see the real address,
   key or model id.
-* :class:`Watcher` - turns the room's event stream into "who was answered when, and why not".
-* :class:`Person` - one scripted person: an event stream, one request, fixed answers.
+* :class:`Watcher` - turns the room's event stream into "whose request is over, when and how".
+* :class:`Person` - one scripted person: an event stream, requests, fixed answers.
 """
 
 from __future__ import annotations
@@ -276,24 +279,38 @@ class Relay:
 class Watcher:
     """What the room's events say about each person's request.
 
-    ``feed`` takes the events of one stream in order. A request is answered when a final answer
-    names it (``requests[].author``). If the model never names it, the end of the run that took
-    the request decides: an answer without a name counts as ``run_end``, an error does not count.
+    ``feed`` takes the events of one stream in order. **A request is over when the last turn that
+    handled it ends.** A turn handles a request if it took the message up or names the request in an
+    answer. In a serial room a message usually joins the running turn; both requests are then over
+    at the same moment. A turn may also end with work still running in the background (the tool's
+    ``wait``): the turn that the tool opens when that work ends goes on with the same requests, so a
+    room is only taken to be at rest after :meth:`over` has given such a turn time to open.
     """
 
     def __init__(self, names: list[str], parallel: bool, outage=lambda: "") -> None:
-        self.names = names
         self.parallel = parallel
         self.outage = outage
-        self.settled: dict[str, dict] = {}
-        self.absorbed: set[str] = set()
         self.confirms: dict[str, dict] = {}
         self.questions: dict[str, dict] = {}
-        self.turns: dict[str, str] = {}
+        self.owners: dict[str, str] = {}  # parallel: turn -> person
         self.busy = False
-        self._final: dict[str, float] = {}
+        self.jobs = 0
+        self.quiet_since = 0.0
+        self._count = 0  # serial: turns so far
+        self._people: dict[str, list[str]] = {}  # running turn -> people it works for
+        self._last_people: list[str] = []
+        self._final: set[str] = set()
         self._error: dict[str, str] = {}
         self._seen: set[tuple[str, str]] = set()
+        self.expect(names)
+
+    def expect(self, names: list[str]) -> None:
+        """Watch for the next request of these people; earlier ones are done with."""
+        self.names = names
+        self.verdicts: dict[str, dict] = {}
+        self.taken: dict[str, str] = {}  # person -> turn that took the request up
+        self.named: dict[str, float] = {}  # person -> when an answer named the request
+        self._closed = False
 
     def feed(self, event: str, raw: str, t: float) -> None:
         if event in ("assistant_turn", "turn_error", "user_message", "scope_start", "scope_end"):
@@ -309,40 +326,67 @@ class Watcher:
         if handler and isinstance(data, dict):
             handler(data, t)
 
-    # A run is one parallel turn (``t-N``) or, in a serial room, one busy stretch (``""``).
-    def _run(self, data: dict) -> str:
-        return str(data.get("turn_id") or "") if self.parallel else ""
+    def _turn(self, data: dict) -> str:
+        """The tool names parallel turns (``t-N``). A serial room has one at a time: from busy to
+        idle, which the tool reports between any two turns."""
+        return str(data.get("turn_id") or "") if self.parallel else f"turn-{self._count}"
 
-    def _on_assistant_turn(self, data: dict, t: float) -> None:
-        # ``task_id`` other than the turn itself is a helper agent or a skill, not the answer.
-        if "final" not in data or data.get("task_id", "") not in ("", self._run(data)):
-            return
-        self._final[self._run(data)] = t
-        for request in data.get("requests") or []:
-            self._settle(str(request.get("author") or ""), FINISHED, t, "claimed")
+    def _handles(self, turn: str, name: str) -> None:
+        people = self._people.setdefault(turn, [])
+        if name in self.names and name not in people:
+            people.append(name)
+            self.taken.setdefault(name, turn)
 
-    def _on_turn_error(self, data: dict, t: float) -> None:
-        if data.get("failed", True) and data.get("task_id", "") in ("", self._run(data)):
-            self._error[self._run(data)] = str(data.get("content") or "")
-
-    def _on_user_message(self, data: dict, t: float) -> None:
-        self.absorbed.add(str(data.get("author") or ""))
-
-    def _on_scope_start(self, data: dict, t: float) -> None:
-        if data.get("kind") == "turn":
-            self.turns[str(data.get("task_id"))] = str(data.get("agent") or "").rsplit(" · ", 1)[-1]
-
-    def _on_scope_end(self, data: dict, t: float) -> None:
-        if self.parallel and data.get("kind") == "turn":
-            run = str(data.get("task_id"))
-            self._run_ended(run, [self.turns.get(run, "")], t)
+    # ------------------------------------------------------------------ events
 
     def _on_worker_state(self, data: dict, t: float) -> None:
         was, self.busy = self.busy, bool(data.get("busy"))
-        if self.parallel or was == self.busy:
+        if was == self.busy:
             return
+        self.quiet_since = t
+        if self.parallel:
+            return
+        if self.busy:
+            self._count += 1
+            self._people[self._turn({})] = []
+        else:
+            self._ended(self._turn({}), t)
+
+    def _on_scope_start(self, data: dict, t: float) -> None:
+        if self.parallel and data.get("kind") == "turn":
+            turn = str(data.get("task_id"))
+            self.owners[turn] = str(data.get("agent") or "").rsplit(" · ", 1)[-1]
+            self._handles(turn, self.owners[turn])
+
+    def _on_scope_end(self, data: dict, t: float) -> None:
+        if self.parallel and data.get("kind") == "turn":
+            self._ended(str(data.get("task_id")), t)
+
+    def _on_user_message(self, data: dict, t: float) -> None:
+        if not self.parallel:
+            self._handles(self._turn({}), str(data.get("author") or ""))
+
+    def _on_assistant_turn(self, data: dict, t: float) -> None:
+        # ``task_id`` other than the turn itself is a helper agent or a skill, not the answer.
+        turn = self._turn(data)
+        if "final" not in data or data.get("task_id", "") not in ("", turn):
+            return
+        self._final.add(turn)
+        for request in data.get("requests") or []:
+            name = str(request.get("author") or "")
+            if name in self.names:
+                self._handles(turn, name)
+                self.named[name] = t
+
+    def _on_turn_error(self, data: dict, t: float) -> None:
+        turn = self._turn(data)
+        if data.get("failed", True) and data.get("task_id", "") in ("", turn):
+            self._error[turn] = str(data.get("content") or "")
+
+    def _on_jobs(self, data: dict, t: float) -> None:
+        self.jobs = int(data.get("count") or 0)
         if not self.busy:
-            self._run_ended("", [n for n in self.names if n in self.absorbed], t)
+            self.quiet_since = t  # the turn that a finished job opens is about to start
 
     def _on_open_confirms(self, data: dict, t: float) -> None:
         self._tray(self.confirms, data.get("confirms") or [], t)
@@ -355,38 +399,69 @@ class Watcher:
         for item in items:
             store.setdefault(str(item.get("id")), {**item, "seen": t})
 
+    # ------------------------------------------------------------------ conclusions
+
     def owner(self, item: dict) -> str:
         """Who answers a confirmation or question: the person whose turn asks, else the first
-        person still waiting for an answer."""
-        name = self.turns.get(str(item.get("asker") or ""), "")
+        person whose request is not over."""
+        name = self.owners.get(str(item.get("asker") or ""), "")
         if name in self.names:
             return name
-        return next((n for n in self.names if n not in self.settled), self.names[0])
+        return next((n for n in self.names if n not in self.verdicts), self.names[0])
 
-    def _run_ended(self, run: str, people: list[str], t: float) -> None:
-        final, error = self._final.pop(run, None), self._error.pop(run, None)
+    def _ended(self, turn: str, t: float) -> None:
+        # A serial turn that nobody's message is in goes on with the work of the turn before.
+        people = self._people.pop(turn, []) or ([] if self.parallel else self._last_people)
+        self._last_people = people
+        final, error = turn in self._final, self._error.pop(turn, None)
         for name in people:
-            if name in self.settled or name not in self.names:
-                continue
-            if error is not None:
-                if error.startswith("Max turns ("):
-                    self._settle(name, STEP_LIMIT, t, error)
-                elif self.outage():
-                    self._settle(name, HARNESS_ERROR, t, f"model server: {self.outage()}")
-                else:
-                    self._settle(name, TOOL_ERROR, t, error[:500])
-            elif final is not None:
-                self._settle(name, FINISHED, final, "run_end")
+            if name in self.named:
+                self._judge(name, FINISHED, t, "named")
+            elif error is not None and error.startswith("Max turns ("):
+                self._judge(name, STEP_LIMIT, t, error)
+            elif error is not None and self.outage():
+                self._judge(name, HARNESS_ERROR, t, f"model server: {self.outage()}")
+            elif error is not None:
+                self._judge(name, TOOL_ERROR, t, error[:500])
+            elif final:
+                self._judge(name, FINISHED, t, "turn_end")
             else:
-                self._settle(name, TOOL_ERROR, t, "the run ended without an answer")
+                self._judge(name, TOOL_ERROR, t, "the turn ended without an answer", waiting=True)
 
-    def _settle(self, name: str, reason: str, t: float, detail: str) -> None:
-        if name in self.names and name not in self.settled:
-            self.settled[name] = {"stop_reason": reason, "at": t, "detail": detail}
+    def _judge(self, name: str, reason: str, t: float, detail: str, waiting: bool = False) -> None:
+        if name in self.names and not self._closed:
+            verdict = {"stop_reason": reason, "at": t, "detail": detail, "waiting": waiting}
+            self.verdicts[name] = verdict
 
-    def settle_open(self, reason: str, t: float, detail: str) -> None:
+    def over(self, now: float, hold: dict) -> bool:
+        """Every request is over and no further turn is to be expected.
+
+        ``hold``: seconds of quiet to wait for one - ``always``; ``jobs``, if background work is
+        still running after an answer; ``unanswered``, if a turn ended without one."""
+        if self.busy or any(n not in self.verdicts for n in self.names):
+            return False
+        wait = hold["always"]
+        if self.jobs:
+            wait = hold["jobs"]
+        if any(v["waiting"] for v in self.verdicts.values()):
+            wait = hold["unanswered"]
+        return now - self.quiet_since >= wait
+
+    def cut(self, reason: str, t: float, detail: str) -> None:
+        """The room is ended from outside: whatever is not over ends now, for this reason. What
+        the room still reports while it stops changes nothing any more."""
+        running = {n for people in self._people.values() for n in people}
+        if self.busy and not running:
+            running = set(self._last_people)
         for name in self.names:
-            self._settle(name, reason, t, detail)
+            verdict = self.verdicts.get(name)
+            if verdict and not verdict["waiting"] and name not in running:
+                continue
+            if name in self.named:
+                self._judge(name, FINISHED, t, "named")
+            else:
+                self._judge(name, reason, t, detail)
+        self._closed = True
 
 
 # --------------------------------------------------------------------------- the room
@@ -401,6 +476,9 @@ class Room:
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             self.port = s.getsockname()[1]
+        # The tool's code index belongs to the nearest folder above that has a ``.agent-cli``. With
+        # one in the copy itself, the index can never spread to a folder around it.
+        (Path(job["cwd"]) / ".agent-cli").mkdir(exist_ok=True)
         home = Path(job["env"].get("HOME") or os.environ.get("HOME") or "/root")
         self._configure(home / ".agent-cli", relay_port)
         command = [
@@ -498,7 +576,7 @@ class Room:
 
 
 class Person:
-    """One scripted person: keeps an event stream open and sends one request."""
+    """One scripted person: keeps an event stream open and sends requests."""
 
     def __init__(self, spec: dict, room: Room, grace: float, on_event) -> None:
         self.role, self.name, self.text = spec["role"], spec["name"], spec["text"]
@@ -560,8 +638,8 @@ class Person:
             self.joined.set()
         self.on_event(self, event, raw, time.monotonic())
 
-    def send(self) -> None:
-        body = {"kind": "chat", "content": self.text, "conn_id": self.conn_id, "viewer": self.name}
+    def send(self, text: str) -> None:
+        body = {"kind": "chat", "content": text, "conn_id": self.conn_id, "viewer": self.name}
         self.sent = time.monotonic()
         try:
             status, answer = self.room.call("/api/input", body)
@@ -591,6 +669,7 @@ class Session:
         self.people: list[Person] = []
         self.answers: dict[str, dict] = {}
         self.start = 0.0
+        self.rounds: list[dict] = []  # state(): after the requests, after the further one
 
     def open(self) -> None:
         self.relay.preflight()
@@ -609,33 +688,49 @@ class Session:
                 self.changed.notify_all()
 
     def run(self, start_wall: float) -> None:
-        start = self.start = time.monotonic() + (start_wall - time.time())
-        deadline = start + self.job["time_limit_s"]
-        waiting = list(self.people)
+        """The people's requests, each at its time."""
+        self.start = time.monotonic() + (start_wall - time.time())
+        self._watch([(self.start + p.delay, p, p.text) for p in self.people], self.job["time_limit_s"])
+
+    def again(self, text: str, limit_s: float) -> None:
+        """One further request of the only person in this room."""
+        with self.lock:
+            self.watcher.expect([self.people[0].name])
+        self.people[0].sent = None
+        now = time.monotonic()
+        self._watch([(now, self.people[0], text)], now + limit_s - self.start)
+
+    def _watch(self, waiting: list[tuple[float, Person, str]], limit_s: float) -> None:
+        deadline = self.start + limit_s
         while True:
             now = time.monotonic()
-            for person in [p for p in waiting if now >= start + p.delay]:
-                waiting.remove(person)
-                person.send()
+            for item in [w for w in waiting if now >= w[0]]:
+                waiting.remove(item)
+                item[1].send(item[2])
             self._answer_trays(now)
             if self._over(now, deadline):
+                self.rounds.append(self.state())
                 return
             with self.changed:
                 self.changed.wait(0.1)
 
     def _over(self, now: float, deadline: float) -> bool:
         with self.lock:
-            if len(self.watcher.settled) == len(self.people):
+            if self.watcher.over(now, self.job["hold_s"]):
                 return True
             if not self.room.alive():
                 time.sleep(0.5)  # events already on their way
-                self.watcher.settle_open(*_with_time(self.room.exit_verdict(), now))
+                self.watcher.cut(*_with_time(self.room.exit_verdict(), now))
                 return True
             lost = next((p.lost for p in self.people if p.lost), "")
             if lost:
                 raise HarnessError(f"lost connection to the room: {lost}")
             if now >= deadline:
-                self.watcher.settle_open(TIME_LIMIT, deadline, self._open_trays())
+                self.watcher.cut(TIME_LIMIT, deadline, self._open_trays())
+                self.room.stop_all()  # at once: nobody gets more time than the others
+                rest = time.monotonic() + self.job["rest_s"]
+                while self.watcher.busy and self.room.alive() and time.monotonic() < rest:
+                    self.changed.wait(0.2)
                 return True
         return False
 
@@ -673,39 +768,35 @@ class Session:
             }
 
     def close(self) -> None:
-        """End the room; the files must not change afterwards. If everyone was answered, it may
-        first come to rest by itself; after a time limit or an error it is stopped at once."""
         if self.room is None:
             return
         if self.room.alive():
-            settled = self.watcher.settled.values()
-            if len(settled) < len(self.people) or any(s["stop_reason"] != FINISHED for s in settled):
-                self.room.stop_all()
-            deadline = time.monotonic() + self.job["rest_s"]
-            while self.watcher.busy and self.room.alive() and time.monotonic() < deadline:
-                with self.changed:
-                    self.changed.wait(0.2)
             self.room.stop_all()
         for person in self.people:
             person.leave()
         self.room.close()
 
-    def result(self, failure: str) -> dict:
-        """What ``driver.json`` holds. All times are seconds after the common start signal."""
-        w = self.watcher
+    def state(self) -> dict:
+        """Each person's latest request. All times are seconds after the common start signal."""
         people = {}
         for person in self.people:
-            settled = w.settled.get(person.name)
-            if failure or settled is None:
-                settled = {"stop_reason": HARNESS_ERROR, "at": None, "detail": failure}
-            done = settled["stop_reason"] == FINISHED and person.sent is not None
-            people[person.role] = {
-                "stop_reason": settled["stop_reason"],
-                "detail": settled["detail"],
-                "sent_s": _since(self.start, person.sent),
-                "answered_s": _since(self.start, settled["at"]) if done else None,
-                "stream_drops": person.drops,
-            }
+            verdict = self.watcher.verdicts.get(person.name)
+            if verdict:
+                named = self.watcher.named.get(person.name)
+                people[person.role] = {
+                    "stop_reason": verdict["stop_reason"],
+                    "detail": verdict["detail"],
+                    "sent_s": _since(self.start, person.sent),
+                    "ended_s": _since(self.start, verdict["at"]),
+                    "named_s": _since(self.start, named),
+                    "turn": self.watcher.taken.get(person.name),
+                    "stream_drops": person.drops,
+                }
+        return {"people": people, "room_alive": self.room.alive()}
+
+    def result(self, failure: str) -> dict:
+        """What ``driver.json`` holds."""
+        w = self.watcher
 
         def tray(items: dict, text: str) -> list[dict]:
             return [
@@ -721,7 +812,8 @@ class Session:
 
         return {
             "failure": failure,
-            "people": people,
+            "people": self.rounds[0]["people"] if self.rounds else {},
+            "further": self.rounds[1]["people"] if len(self.rounds) > 1 else {},
             "confirmations": tray(w.confirms, "command"),
             "questions": tray(w.questions, "text"),
             "tokens": dict(self.relay.usage),
@@ -750,6 +842,13 @@ def main() -> int:
         if word != "GO":
             raise HarnessError("no start signal")
         session.run(float(start))
+        while True:
+            state = json.dumps(session.rounds[-1], ensure_ascii=False)
+            print(f"SETTLED {scrub(state, access)}", flush=True)
+            word, _, rest = sys.stdin.readline().partition(" ")
+            if word != "MORE":
+                break
+            session.again(**json.loads(rest))
     except HarnessError as e:
         failure = str(e)
     except Exception as e:  # a bug here must not look like a failed task

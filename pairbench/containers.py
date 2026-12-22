@@ -7,12 +7,14 @@ import json
 import tarfile
 import threading
 import time
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 import docker
 
 from pairbench.inroom import driver
-from pairbench.settings import OUT_DIR, TOOL_DIR, Settings
+from pairbench.settings import OUT_DIR, RESOLVE, TOOL_DIR, Settings
 
 LABEL = "org.coagora.pair-bench"
 #: Second label: which work folder a container belongs to, so that two harnesses on one machine
@@ -29,6 +31,37 @@ _TREE = (
     f"cd {REPO} && cp .git/index /pairbench/index 2>/dev/null; "
     "GIT_INDEX_FILE=/pairbench/index git add -A && GIT_INDEX_FILE=/pairbench/index git write-tree"
 )
+
+#: A's change is merged into B's copy the way CooperBench's evaluator does it: each change becomes
+#: a commit on the starting commit, then ``git merge`` of A's into B's. B's own test files, which
+#: the evaluator leaves out, stay in the folder as uncommitted files. The last line printed is
+#: ``<outcome> <seconds that git took>``.
+_MERGE = r"""
+cd REPO && begin=$(cut -d' ' -f1 /proc/uptime) || exit 1
+export GIT_AUTHOR_NAME=dev GIT_AUTHOR_EMAIL=dev@localhost GIT_COMMITTER_NAME=dev GIT_COMMITTER_EMAIL=dev@localhost
+say() { echo "$1 $(cut -d' ' -f1 /proc/uptime) $begin" | awk '{printf "%s %.2f\n", $1, $2 - $3}'; exit 0; }
+commit() {
+  export GIT_INDEX_FILE=IN/merge-index; rm -f $GIT_INDEX_FILE
+  git read-tree BASE || exit 1
+  if [ -s $1 ]; then git apply --cached --whitespace=nowarn $1 >&2 || return 1; fi
+  git commit-tree -p BASE -m "$2" $(git write-tree)
+}
+theirs=$(commit IN/a.patch "Another change") || say missing_input
+mine=$(commit IN/b.patch "My change") || say missing_input
+dir=$(git rev-parse --git-dir)
+rm -f $dir/MERGE_HEAD $dir/MERGE_MSG $dir/MERGE_MODE $dir/CHERRY_PICK_HEAD $dir/REVERT_HEAD $dir/index.lock
+git update-ref HEAD $mine && git read-tree --reset $mine || exit 1
+git diff --name-only --diff-filter=d -z BASE $mine | xargs -0 -r git checkout -q $mine -- || exit 1
+git update-index -q --refresh >&2
+git -c core.hooksPath=/dev/null merge --no-commit --no-ff $theirs >&2 && say clean
+[ -n "$(git ls-files -u)" ] && say conflicts
+exit 1
+"""
+
+
+def merge_script(repo: str, folder: str, base: str) -> str:
+    """Merge ``folder/a.patch`` into ``repo``, whose own change is ``folder/b.patch``."""
+    return _MERGE.replace("BASE", base).replace("REPO", repo).replace("IN/", f"{folder}/")
 
 
 class RoomError(Exception):
@@ -85,17 +118,31 @@ def sh_bytes(container, command: str) -> bytes:
     return output[0] or b""
 
 
+@dataclass
+class Outcome:
+    """What a session leaves: per room the driver's result and the change as text."""
+
+    results: list[dict]
+    patches: list[str]
+    #: ``separate`` only: ``{"status", "seconds"}`` of the merge in B's copy, and B's whole change
+    #: after the further request if there was one.
+    merge: dict | None = None
+    resolved: str | None = None
+
+
 class RoomContainer:
-    """One container with one room; ``begin`` … ``go`` … ``finish``."""
+    """One container with one room."""
 
     def __init__(self, client, image, volume, settings: Settings, job: dict, access: dict, mock) -> None:
         self.client, self.job, self.access = client, job, access
         hosts = {"host.docker.internal": "host-gateway", **({mock["host"]: "127.0.0.1"} if mock else {})}
         mounts = {volume: {"bind": TOOL_DIR, "mode": "ro"}}
         self.container = start(client, image, settings, "room", REPO, mounts, hosts)
+        self.patch_is_utf8 = True
         self._socket = None
         self._buffer = b""
         self._mock = mock
+        self._done = False
 
     def begin(self) -> None:
         """Copy the driver in, remember the state of the repository, open the room."""
@@ -109,6 +156,7 @@ class RoomContainer:
             files["mock_model.py"] = (_INROOM / "mock_model.py").read_bytes()
             files["mock.json"] = json.dumps(self._mock["script"], ensure_ascii=False).encode()
         put(self.container, IN_DIR, files)
+        self.base = sh(self.container, f"cd {REPO} && git rev-parse HEAD").strip()
         self.before = sh(self.container, _TREE).strip()
         if self._mock:
             command = [python, "-I", f"{IN_DIR}/mock_model.py", f"{IN_DIR}/mock.json", str(self._mock["port"])]
@@ -163,13 +211,42 @@ class RoomContainer:
         self.container.reload()
         return " (container out of memory)" if self.container.attrs["State"].get("OOMKilled") else ""
 
-    def go(self, start_wall: float) -> None:
-        self._write(f"GO {start_wall:.3f}\n")
+    def say(self, text: str) -> None:
+        self._write(text + "\n")
 
-    def finish(self, keep: Path) -> tuple[dict, str]:
-        """``(driver result, patch)``; the room's files go to ``keep``, scrubbed."""
+    def settled(self, timeout: float) -> dict | None:
+        """The state of the requests once they are over; None if the driver gave up."""
+        word, _, rest = self.read_line(timeout).partition(" ")
+        self._done = word == "DONE"
+        return json.loads(rest) if word == "SETTLED" else None
+
+    def end(self) -> None:
+        if not self._done:
+            self.say("END")
+            self.read_line(GRACE_S)
+            self._done = True
+
+    def patch(self, keep: Path, name: str) -> str:
+        """All changes in the working folder since the start; also kept as a file."""
         after = sh(self.container, _TREE).strip()
-        raw_patch = sh_bytes(self.container, f"cd {REPO} && git diff --binary --no-color --no-ext-diff {self.before} {after}")
+        command = f"cd {REPO} && git diff --binary --no-color --no-ext-diff {self.before} {after}"
+        raw = sh_bytes(self.container, command)
+        # The evaluator takes patches as text. Bytes that are not UTF-8 are lost there, so say it.
+        patch = raw.decode("utf-8", "replace")
+        self.patch_is_utf8 &= patch.encode() == raw
+        patch = driver.scrub(patch, self.access)
+        keep.mkdir(parents=True, exist_ok=True)
+        (keep / name).write_text(patch, encoding="utf-8", newline="\n")
+        return patch
+
+    def merge(self, theirs: str, mine: str) -> dict:
+        """Merge another change into this copy; both patches as the evaluator would use them."""
+        put(self.container, IN_DIR, {"a.patch": theirs.encode(), "b.patch": mine.encode()})
+        status, seconds = sh(self.container, merge_script(REPO, IN_DIR, self.base)).split()[-2:]
+        return {"status": status, "seconds": float(seconds)}
+
+    def collect(self, keep: Path) -> dict:
+        """The driver's result; the room's files go to ``keep``, scrubbed."""
         stream, _ = self.container.get_archive(OUT_DIR)
         archive = io.BytesIO(b"".join(stream))
         result = {}
@@ -190,12 +267,7 @@ class RoomContainer:
                     result = json.loads(text)
         if not result:
             raise RoomError("the driver left no result")
-        # The evaluator takes patches as text. Bytes that are not UTF-8 are lost there, so say it.
-        patch = raw_patch.decode("utf-8", "replace")
-        result["patch_is_utf8"] = patch.encode() == raw_patch
-        patch = driver.scrub(patch, self.access)
-        (keep / "patch.diff").write_text(patch, encoding="utf-8", newline="\n")
-        return result, patch
+        return {**result, "patch_is_utf8": self.patch_is_utf8}
 
     def remove(self) -> None:
         try:
@@ -207,8 +279,13 @@ class RoomContainer:
 
 
 def session(client, image: str, volume: str, settings: Settings, jobs: list[dict], access: dict,
-            keep: list[Path], mocks: list | None = None) -> list[tuple[dict, str]]:  # fmt: skip
-    """Run one room per job at the same time; every room gets the same start signal."""
+            keep: list[Path], mocks: list | None = None,
+            as_scored: Callable[[str], str] | None = None) -> Outcome:  # fmt: skip
+    """Run one room per job at the same time; every room gets the same start signal.
+
+    With ``as_scored`` (``separate``) the first room's change is merged into the second room's copy
+    when both are done, and its person asks once more if there are conflicts. ``as_scored`` gives a
+    patch the form in which the evaluator merges it."""
     rooms: list[RoomContainer] = []
     try:
         for job, mock in zip(jobs, mocks or [None] * len(jobs), strict=True):
@@ -218,20 +295,43 @@ def session(client, image: str, volume: str, settings: Settings, jobs: list[dict
         if all(line.startswith("READY ") for line in ready):
             begin = max(float(line.split()[1]) for line in ready) + 1.0
             for room in rooms:
-                room.go(begin)
-            for room in rooms:
-                room.read_line(settings.time_limit_s + GRACE_S)
+                room.say(f"GO {begin:.3f}")
+            states = [r.settled(settings.time_limit_s + GRACE_S) for r in rooms]
         else:  # a room that could not open has already written why; let the others give up too
+            states = [None]
             for room, line in zip(rooms, ready, strict=True):
-                if line.startswith("READY "):
-                    room._write("STOP\n")
-                    room.read_line(GRACE_S)
-        return [room.finish(folder) for room, folder in zip(rooms, keep, strict=True)]
+                room._done = line == "DONE"
+        merge = resolved = None
+        whole = all(states)
+        patches = [r.patch(k, "patch.diff") for r, k in zip(rooms, keep, strict=True)] if whole else []
+        if whole and as_scored:
+            merge = rooms[1].merge(as_scored(patches[0]), as_scored(patches[1]))
+            if merge["status"] == "conflicts" and _ask_again(rooms[1], states, merge, settings):
+                resolved = rooms[1].patch(keep[1], "resolved.diff")
+        for room in rooms:
+            room.end()
+        results = [r.collect(k) for r, k in zip(rooms, keep, strict=True)]
+        return Outcome(results, patches, merge, resolved)
     except (docker.errors.DockerException, OSError) as e:
         raise RoomError(driver.scrub(f"docker: {type(e).__name__}: {str(e)[:300]}", access)) from None
     finally:
         for room in rooms:
             room.remove()
+
+
+def last_end(people: list[dict]) -> float:
+    return max(p["ended_s"] for p in people)
+
+
+def _ask_again(room: RoomContainer, states: list, merge: dict, settings: Settings) -> bool:
+    """B's one further request. The time limit covers the whole run: what the requests and the
+    merge have used is gone. The harness's own steps in between cost nobody time."""
+    people = [p for state in states for p in state["people"].values()]
+    left = settings.time_limit_s - last_end(people) - merge["seconds"]
+    if left <= 0 or not states[1]["room_alive"]:
+        return False
+    room.say("MORE " + json.dumps({"text": RESOLVE, "limit_s": left}))
+    return room.settled(left + GRACE_S) is not None
 
 
 def _each(items: list, action) -> None:

@@ -39,6 +39,19 @@ def on_input() -> None:
         emit("user_message", {"content": "x", "author": who})
         emit("assistant_turn", {"turn": 1, "final": "ok", "requests": [{"id": "u-1", "author": who}]})
         emit("worker_state", {"busy": False})
+    if SCENARIO == "background":  # the turn ends on "wait"; the end of the job opens another one
+        who = state["name"]
+        emit("worker_state", {"busy": True})
+        emit("user_message", {"content": "x", "author": who})
+        emit("jobs", {"count": 1, "list": [{}]})
+        emit("worker_state", {"busy": False})
+        time.sleep(2)
+        emit("jobs", {"count": 0, "list": []})
+        time.sleep(0.2)
+        emit("worker_state", {"busy": True})
+        emit("assistant_turn", {"turn": 9, "final": "ok", "requests": [{"id": "u-1", "author": who}]})
+        time.sleep(0.5)
+        emit("worker_state", {"busy": False})
 
 
 class Handler(BaseHTTPRequestHandler):

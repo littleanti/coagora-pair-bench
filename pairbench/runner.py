@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 
 from pairbench import collect, containers, evaluate, store
 from pairbench.inroom.driver import FINISHED, HARNESS_ERROR
-from pairbench.settings import SEPARATE, Settings, UsageError, digest, make_job
+from pairbench.settings import RESOLVE, SEPARATE, Settings, UsageError, digest, make_job
 from pairbench.upstream import Task
 
 MOCK_ACCESS = {
@@ -21,7 +21,8 @@ MOCK_ACCESS = {
     "api_key": "sk-pairbench-mock-7c1e55d0",
     "model": "pairbench-mock/scripted-model",
 }
-MOCKS = ("reference", "nothing", "hang", "crash")
+#: ``stubborn`` is ``reference`` that leaves merge conflicts as they are.
+MOCKS = ("reference", "stubborn", "nothing", "hang", "crash")
 #: So many harness errors in a row mean that something is wrong with this machine.
 GIVE_UP_AFTER = 3
 
@@ -35,20 +36,32 @@ def in_container(access: dict) -> dict:
     return {**access, "base_url": parts._replace(netloc=f"host.docker.internal{port}").geturl()}
 
 
+def _shell(command: str) -> dict:
+    return {"op": {"action": "shell", "command": command}}
+
+
+def _apply(patch: str, before: str = "", options: str = "") -> dict:
+    return _shell(f"{before}git apply {options} --whitespace=nowarn - <<'PAIRBENCH_END'\n{patch}\nPAIRBENCH_END")
+
+
 def mock_steps(kind: str, task: Task, feature: int) -> list[dict]:
-    if kind == "reference":
-        patch = task.reference(feature)
-        # Three-way, like a person who fits a change into code that has moved on meanwhile.
-        command = f"git apply --3way --whitespace=nowarn - <<'PAIRBENCH_END'\n{patch}\nPAIRBENCH_END"
-        return [
-            {"op": {"action": "shell", "command": "git status --short | head"}},
-            {"op": {"action": "shell", "command": command}},
-        ]
+    if kind in ("reference", "stubborn"):
+        # Long enough that the other request arrives in between. Three-way, like a person who fits
+        # a change into code that has moved on meanwhile.
+        return [_shell("sleep 3; git status --short | head"), _apply(task.reference(feature), options="--3way")]
     if kind == "hang":
         return [{"hang_s": 100000}]
     if kind == "crash":
-        return [{"op": {"action": "shell", "command": "kill -ABRT $PPID"}}]
+        return [_shell("kill -ABRT $PPID")]
     return []
+
+
+def mock_resolution(kind: str, task: Task) -> list[dict]:
+    """What the scripted model does about merge conflicts: put CooperBench's own solution with all
+    features in place of the half-merged files, or nothing."""
+    if kind != "reference":
+        return []
+    return [_shell("git status --short | head"), _apply(task.solution(), "git read-tree -u --reset HEAD~1 && ")]
 
 
 def source_hash() -> str:
@@ -76,6 +89,7 @@ class Lab:
     max_attempts: int = 3
     say: Callable[[str], None] = print
     harness: str = field(default_factory=source_hash)
+    failures_in_a_row: int = 0
 
     def open(self) -> list[dict]:
         """Bind the folder to this configuration, or refuse; returns the rows so far."""
@@ -125,7 +139,7 @@ class Lab:
             raise UsageError(f"{task.id} is not prepared: run 'pairbench prepare' for it")
         row["image"] = image["id"]
         volume = self.prepared["tools"][image["flavour"]]["volume"]
-        delays = (0.0, self.settings.b_delay_s)
+        delays = (0.0, self.config.get("b_delay_s", 0.0))
         requests = [
             (role, task.text(f), delay)
             for role, f, delay in zip("AB", features, delays, strict=False)
@@ -137,62 +151,50 @@ class Lab:
             person["name"]: mock_steps(self.mock, task, feature)
             for person, feature in zip((p for j in jobs for p in j["people"]), features, strict=True)
         }
-        mocks = [self._mock(steps) if self.mock else None for _ in jobs]
+        mocks = [self._mock(steps, task) if self.mock else None for _ in jobs]
         done = containers.session(
-            self.client, image["id"], volume, self.settings, jobs, self.access, keep, mocks
-        )
-        self._describe(row, folder, features, [result for result, _ in done])
+            self.client, image["id"], volume, self.settings, jobs, self.access, keep, mocks,
+            evaluate.as_scored if condition == SEPARATE else None,
+        )  # fmt: skip
+        describe(row, folder, features, done)
         if row["harness_error"]:
             return
-        patches = [patch for _, patch in done]
-        row["patch_bytes"] = [len(p.encode()) for p in patches]
-        row["patch_is_utf8"] = all(result["patch_is_utf8"] for result, _ in done)
         images = {name: entry["id"] for name, entry in self.prepared["images"].items()}
         scored = evaluate.score(
-            self.client, images, self.settings, self.dataset, task, features, condition, patches
-        )
+            self.client, images, self.settings, self.dataset, task, features, condition,
+            done.patches, done.resolved,
+        )  # fmt: skip
         for test in scored["tests"]:
             (folder / f"tests-{test['feature']}.txt").write_text(test.pop("output"), encoding="utf-8")
-        row.update(tests=scored["tests"], passed=scored["both_passed"], combine=scored["combine"])
-        row.update(evaluation_s=scored["seconds"], evaluation_timed_out=scored["timed_out"])
+        row.update(tests=scored["tests"], passed=scored["passed"])
+        row["evaluation"] = {k: scored[k] for k in ("seconds", "tries", "timed_out")}
+        if done.merge and scored["merge"]:
+            row["merge"].update(scored["merge"])
+            in_copy, by_evaluator = done.merge["status"], scored["merge"]["status"]
+            if in_copy != ("clean" if by_evaluator in evaluate.MERGED else by_evaluator):
+                # B's agent was, or was not, asked on the ground of another result.
+                raise evaluate.EvaluationError(
+                    f"the merge in B's copy ({in_copy}) and test_merged ({by_evaluator}) disagree"
+                )
 
-    def _mock(self, steps: dict) -> dict:
+    def _mock(self, steps: dict, task: Task) -> dict:
         script = {
             "key_sha256": hashlib.sha256(self.access["api_key"].encode()).hexdigest(),
             "model": self.access["model"],
             "people": steps,
+            "further": {"head": RESOLVE[:40], "steps": mock_resolution(self.mock, task)},
         }
         address = urlsplit(self.access["base_url"])
         return {"host": address.hostname, "port": address.port, "script": script}
 
-    @staticmethod
-    def _describe(row: dict, folder: Path, features: list[int], results: list[dict]) -> None:
-        people = {role: p for result in results for role, p in result["people"].items()}
-        for (_, person), feature in zip(sorted(people.items()), features, strict=False):
-            answered = person["answered_s"]
-            person["feature"] = feature
-            person["seconds"] = None if answered is None else round(answered - person["sent_s"], 3)
-        row["people"] = people
-        ends = [p["answered_s"] for p in people.values()]
-        finished = people and all(p["stop_reason"] == FINISHED for p in people.values())
-        row["both_finished_s"] = round(max(ends) - people["A"]["sent_s"], 3) if finished else None
-        row["confirmations"] = [c for r in results for c in r["confirmations"]]
-        row["questions"] = [q for r in results for q in r["questions"]]
-        row["model_failures"] = [f for r in results for f in r["model_failures"]]
-        row["tokens"] = {k: sum(r["tokens"][k] for r in results) for k in results[0]["tokens"]}
-        row["concurrency"] = collect.concurrency(folder)
-        trouble = [r["failure"] for r in results if r["failure"]]
-        trouble += [p["detail"] for p in people.values() if p["stop_reason"] == HARNESS_ERROR]
-        row["harness_error"] = "; ".join(dict.fromkeys(t for t in trouble if t))
-
     # ------------------------------------------------------------------ many runs
 
-    def work_through(self, todo: list[tuple], limit: int | None) -> tuple[int, bool]:
+    def work_through(self, todo: list[tuple], limit: int | None, label: str = "") -> tuple[int, bool]:
         """Run ``(key, task, features, condition)`` in order; ``(runs done, all done)``.
 
         A harness error is written down and the run repeated at once, so that a repetition stays
         together in time."""
-        count = in_a_row = 0
+        count = 0
         complete = True
         for index, (key, task, features, condition) in enumerate(todo, 1):
             for _ in range(self.max_attempts):
@@ -200,19 +202,68 @@ class Lab:
                     return count, False
                 row = self.attempt(key, task, features, condition)
                 count += 1
-                self.say(f"[{index}/{len(todo)}] {summary(row)}")
+                self.say(f"[{label or f'{index}/{len(todo)}'}] {summary(row)}")
                 if not row["harness_error"]:
-                    in_a_row = 0
+                    self.failures_in_a_row = 0
                     break
-                in_a_row += 1
-                if in_a_row >= GIVE_UP_AFTER:
+                self.failures_in_a_row += 1
+                if self.failures_in_a_row >= GIVE_UP_AFTER:
                     raise UsageError(
-                        f"{in_a_row} harness errors in a row, stopping. Nothing is lost: fix the "
+                        f"{self.failures_in_a_row} harness errors in a row, stopping. Nothing is lost: fix the "
                         "cause and start the same command again."
                     )
             else:
                 complete = False
         return count, complete
+
+
+def describe(row: dict, folder: Path, features: list[int], done: containers.Outcome) -> None:
+    """The part of a result row that comes from the rooms.
+
+    Times are in seconds. A request is over when the last turn that handled it ends. Both finish
+    times count from A's request. Merging and resolving count for "both", not for A; the harness's
+    own steps and the scoring count for neither."""
+    results = done.results
+    trouble = [r["failure"] for r in results if r["failure"]]
+    people = {role: p for result in results for role, p in result["people"].items()}
+    trouble += [p["detail"] for p in people.values() if p["stop_reason"] == HARNESS_ERROR]
+    for (_, person), feature in zip(sorted(people.items()), features, strict=False):
+        person["feature"] = feature
+    row["people"] = people
+    row["confirmations"] = [c for r in results for c in r["confirmations"]]
+    row["questions"] = [q for r in results for q in r["questions"]]
+    row["model_failures"] = [f for r in results for f in r["model_failures"]]
+    row["tokens"] = {k: sum(r["tokens"][k] for r in results) for k in results[0]["tokens"]}
+    row["concurrency"] = collect.concurrency(folder)
+    row["patch_bytes"] = [len(p.encode()) for p in done.patches]
+    row["patch_is_utf8"] = all(r["patch_is_utf8"] for r in results)
+
+    further = results[-1]["further"].get("B")
+    trouble += [further["detail"]] if further and further["stop_reason"] == HARNESS_ERROR else []
+    row["harness_error"] = "; ".join(dict.fromkeys(t for t in trouble if t))
+    if row["harness_error"]:
+        return
+
+    a, last = people["A"], containers.last_end(list(people.values()))
+    finished = all(p["stop_reason"] == FINISHED for p in people.values())
+    extra = 0.0
+    row["merge"] = row["resolution"] = None
+    if done.merge:
+        row["merge"] = dict(done.merge)
+        extra = done.merge["seconds"]
+        if done.merge["status"] == "conflicts":
+            row["resolution"] = further
+            if further:
+                further["seconds"] = round(further["ended_s"] - further["sent_s"], 3)
+                extra += further["seconds"]
+            finished = finished and bool(further) and further["stop_reason"] == FINISHED
+    row["a_finished_s"] = round(a["ended_s"] - a["sent_s"], 3) if a["stop_reason"] == FINISHED else None
+    row["both_finished_s"] = round(last + extra - a["sent_s"], 3) if finished else None
+    if len(people) == 2:
+        b = people["B"]
+        # Without overlap a run says nothing about sharing: A was done before B began.
+        row["overlap"] = b["sent_s"] is not None and b["sent_s"] < a["ended_s"]
+        row["b_joined_a_turn"] = len(results) == 1 and b["turn"] is not None and b["turn"] == a["turn"]
 
 
 def summary(row: dict) -> str:
@@ -221,8 +272,13 @@ def summary(row: dict) -> str:
         return f"{name}: HARNESS ERROR (not counted): {row['harness_error']}"
     stops = ", ".join(f"{r} {p['stop_reason']}" for r, p in sorted(row["people"].items()))
     tests = " ".join(f"{t['feature']}:{'pass' if t['passed'] else 'fail'}" for t in row["tests"])
-    combine = f"; combine {row['combine']['status']}" if row["combine"] else ""
-    return f"{name}: {'PASS' if row['passed'] else 'FAIL'} ({tests}{combine}; {stops}; {row['wall_s']:.0f} s)"
+    notes = [tests]
+    if row["merge"]:
+        notes.append(f"merge {row['merge']['status']}")
+    if row["resolution"]:
+        notes.append(f"resolving {row['resolution']['stop_reason']}")
+    notes += [stops, f"{row['wall_s']:.0f} s"]
+    return f"{name}: {'PASS' if row['passed'] else 'FAIL'} ({'; '.join(notes)})"
 
 
 def make_config(prepared: dict, settings: Settings, label: str, mock: str, **more) -> dict:

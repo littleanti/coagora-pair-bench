@@ -32,7 +32,12 @@ def test_two_people_each_get_their_own_steps(tmp_path, condition):
     access = model_server({"alder": steps("alder"), "birch": steps("birch")})
     result = drive(tmp_path, job_for(tmp_path, None, condition, tool=TOOL), access)
     assert {r: p["stop_reason"] for r, p in result["people"].items()} == {"A": "finished", "B": "finished"}, result
-    assert result["people"]["A"]["detail"] == result["people"]["B"]["detail"] == "claimed"
+    a, b = result["people"]["A"], result["people"]["B"]
+    assert a["detail"] == b["detail"] == "named" and b["sent_s"] < a["ended_s"]
+    if condition == SERIAL:  # birch's message joined the running turn
+        assert a["turn"] == b["turn"] and a["ended_s"] == b["ended_s"]
+    else:
+        assert a["turn"] != b["turn"] and a["ended_s"] != b["ended_s"]
     for name in ("alder", "birch"):  # every step ran exactly once, in order
         assert (tmp_path / "repo" / f"{name}.txt").read_text().split() == [f"{name}-{i}" for i in range(3)]
 
@@ -78,6 +83,42 @@ def test_question_is_answered(tmp_path):
     result = drive(tmp_path, job_for(tmp_path, None, people=1, tool=TOOL), access)
     assert result["people"]["A"]["stop_reason"] == "finished", result
     assert result["questions"][0]["accepted"], result
+
+
+def test_late_request_opens_its_own_turn(tmp_path):
+    access = model_server({"alder": steps("alder", 1), "birch": steps("birch", 1)})
+    people = drive(tmp_path, job_for(tmp_path, None, SERIAL, tool=TOOL, delay=4), access)["people"]
+    assert people["B"]["turn"] != people["A"]["turn"] and people["A"]["ended_s"] < people["B"]["sent_s"]
+
+
+def test_further_request(tmp_path):
+    further = {"head": "Please resolve", "steps": [shell("echo done > resolved.txt")]}
+    access = model_server({"alder": steps("alder", 1)}, further=further)
+    job = job_for(tmp_path, None, people=1, tool=TOOL)
+    result = drive(tmp_path, job, access, more={"text": "Please resolve the conflicts.", "limit_s": 20})
+    first, second = result["people"]["A"], result["further"]["A"]
+    assert first["stop_reason"] == second["stop_reason"] == "finished", result
+    assert first["ended_s"] < second["sent_s"] < second["ended_s"]
+    assert (tmp_path / "repo" / "resolved.txt").exists()
+
+
+def test_request_goes_on_after_waiting_for_background_work(tmp_path):
+    begin = {"op": {"action": "shell", "command": "sleep 3; echo x > job.txt", "background": True}}
+    people = {"alder": [begin, {"op": {"action": "wait", "reason": "the job"}}, shell("cat job.txt > after.txt")]}
+    result = drive(tmp_path, job_for(tmp_path, None, people=1, tool=TOOL), model_server(people))
+    person = result["people"]["A"]
+    assert person["stop_reason"] == "finished" and person["ended_s"] > person["sent_s"] + 3, result
+    assert (tmp_path / "repo" / "after.txt").read_text() == "x\n"
+
+
+def test_code_index_stays_inside_the_copy(tmp_path):
+    """A settings folder above the copy must not make the tool index everything around it."""
+    (tmp_path / ".agent-cli").mkdir()
+    drive(tmp_path, job_for(tmp_path, None, people=1, tool=TOOL), model_server({}))
+    python = os.path.join(os.path.dirname(TOOL), "python")
+    code = "from agent_cli.tools.code_index import _resolve_index_root as r; print(r())"
+    done = subprocess.run([python, "-c", code], cwd=tmp_path / "repo", capture_output=True, text=True)
+    assert done.stdout.strip() == str(tmp_path / "repo")
 
 
 def test_step_limit(tmp_path):

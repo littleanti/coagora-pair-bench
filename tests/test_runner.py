@@ -31,7 +31,7 @@ PREPARED = {
     "tool": {"version": "1.0", "wheel_sha256": "ab" * 32},
     "tools": {"glibc": {"volume": "v", "packages": ["x-1"]}},
     "images": {"img:task1": {"id": "sha256:1", "flavour": "glibc"}},
-    "features": {TASK: [1, 2]},
+    "pairs": [[TASK, 1, 2]],
 }
 
 
@@ -43,29 +43,37 @@ def work(tmp_path, monkeypatch):
         folder.mkdir(parents=True)
         (folder / "feature.md").write_text(f"feature {feature}")
         (folder / "feature.patch").write_text("patch")
+    (tmp_path / "cooperbench/dataset/lib_task/task1/combined.patch").write_text("patch")
     (tmp_path / "prepared.json").write_text(json.dumps(PREPARED))
-    state = types.SimpleNamespace(path=tmp_path, errors=[], jobs=[], passed=True)
+    state = types.SimpleNamespace(path=tmp_path, errors=[], jobs=[], passed=True, merge="clean", scored="clean")
 
-    def session(client, image, volume, settings, jobs, access, keep, mocks):
+    def session(client, image, volume, settings, jobs, access, keep, mocks, as_scored):
         state.jobs.append(jobs)
         if state.errors:
             raise containers.RoomError(state.errors.pop(0))
-        done = []
+        results = []
         for job in jobs:
             people = {
-                p["role"]: {"stop_reason": "finished", "detail": "claimed", "sent_s": p["delay_s"],
-                            "answered_s": p["delay_s"] + 10, "stream_drops": 0}
+                p["role"]: {"stop_reason": "finished", "detail": "named", "sent_s": p["delay_s"], "turn": "turn-1",
+                            "ended_s": p["delay_s"] + 10, "named_s": 1, "stream_drops": 0}
                 for p in job["people"]
             }  # fmt: skip
             tokens = {"calls": 2, "input": 100, "cached": 0, "output": 5, "unreported": 0}
-            done.append(({"failure": "", "patch_is_utf8": True, "people": people, "confirmations": [], "questions": [],
-                          "tokens": tokens, "model_failures": []}, "diff"))  # fmt: skip
-        return done
+            results.append({"failure": "", "patch_is_utf8": True, "people": people, "further": {}, "confirmations": [],
+                            "questions": [], "tokens": tokens, "model_failures": []})  # fmt: skip
+        merge = resolved = None
+        if as_scored:
+            merge = {"status": state.merge, "seconds": 2.0}
+            if state.merge == "conflicts":
+                further = {"stop_reason": "finished", "detail": "named", "sent_s": 50.0, "ended_s": 57.0}
+                results[1]["further"], resolved = {"B": further}, "resolved"
+        return containers.Outcome(results, ["diff"] * len(jobs), merge, resolved)
 
-    def score(client, images, settings, dataset, task, features, condition, patches):
+    def score(client, images, settings, dataset, task, features, condition, patches, resolved):
         tests = [{"feature": f, "passed": state.passed, "ran": True, "output": "log"} for f in features]
-        combine = {"status": "clean", "seconds": 1.0} if condition == SEPARATE else None
-        return {"tests": tests, "both_passed": state.passed, "combine": combine, "timed_out": False, "seconds": 1}
+        merge = {"status": state.scored, "applied": [], "passed_as_merged": state.scored == "clean"}
+        return {"tests": tests, "passed": state.passed, "merge": merge if condition == SEPARATE else None,
+                "timed_out": False, "seconds": 1, "tries": 1}  # fmt: skip
 
     monkeypatch.setattr(containers, "session", session)
     monkeypatch.setattr(containers, "connect", lambda: None)
@@ -84,6 +92,8 @@ def call(work, command: str, *more: str) -> int:
     args = [command, "--work", str(work.path)]
     if command in ("pilot", "run"):
         args += ["--model-label", "public-label", "--model-profile", str(work.path / "profile.json")]
+    if command == "select":
+        args += ["--b-delay", "4"]
     return cli.main([*args, *more])
 
 
@@ -115,21 +125,45 @@ def test_report_reads_the_rows_that_run_writes(work, capsys):
         assert call(work, *command, "--mock", "reference") == 0
     text = capsys.readouterr().out
     assert "| parallel | 1 1 1 1 1 | 1 | 1 | 1 |" in text
-    assert text.count("are not distinguishable") == 3
-    assert "| separate | 5 | 40.0 | 10.0 | 10.0 | 1.0 | 200 | 10 |" in text
+    assert "| separate, before conflicts were resolved | 1 1 1 1 1 |" in text
+    assert "| separate | 16.0 16.0 16.0 16.0 16.0 | 16.0 | 16.0 | 16.0 |" in text  # with the merge
+    assert "Both finished: parallel was faster than separate" in text and "A finished: parallel and" in text
 
 
-def test_rows_hold_what_the_report_needs(work):
+def rows_by_condition(work) -> dict[str, dict]:
     call(work, "pilot")
     call(work, "select")
-    call(work, "run", "--allow-few-pairs", "--b-delay", "30")
-    by = {r["condition"]: r for r in rows(work, "run")}
+    call(work, "run", "--allow-few-pairs", "--repetitions", "1")
+    return {r["condition"]: r for r in rows(work, "run")}
+
+
+def test_times_count_from_the_request_of_a_and_include_the_merge(work):
+    by = rows_by_condition(work)
     assert set(by) == set(CONDITIONS)
+    assert {c: r["both_finished_s"] for c, r in by.items()} == {SEPARATE: 16, "serial": 14, PARALLEL: 14}
+    assert {r["a_finished_s"] for r in by.values()} == {10}
+    assert all(r["overlap"] for r in by.values())  # B sends after 4 s, A ends after 10 s
+    assert by["serial"]["b_joined_a_turn"] and not by[SEPARATE]["b_joined_a_turn"]
     for row in by.values():
-        assert row["both_finished_s"] == 40 and row["people"]["B"]["seconds"] == 10
         assert [row["people"][r]["feature"] for r in "AB"] == [1, 2]
     assert by[SEPARATE]["tokens"]["input"] == 200 and by[PARALLEL]["tokens"]["input"] == 100
-    assert [len(jobs) for jobs in work.jobs[-3:]].count(2) == 1  # only separate opens two rooms
+
+
+def test_resolving_counts_for_both_but_not_for_a(work):
+    work.merge = work.scored = "conflicts"
+    row = rows_by_condition(work)[SEPARATE]
+    # 14 s until both are done, 2 s of merging, 7 s of resolving; the pause in between is ours.
+    assert row["both_finished_s"] == 23 and row["a_finished_s"] == 10
+    assert row["passed"] and not row["merge"]["passed_as_merged"]
+    assert row["resolution"]["seconds"] == 7
+
+
+def test_two_merges_that_disagree_are_a_harness_error(work):
+    work.scored = "conflicts"
+    call(work, "pilot")
+    call(work, "select")
+    assert call(work, "run", "--allow-few-pairs") == 2  # gives up after three in a row
+    assert "disagree" in rows(work, "run")[0]["harness_error"]
 
 
 def test_harness_error_is_written_down_and_run_again(work):
@@ -153,12 +187,18 @@ def test_other_settings_are_refused(work, capsys, change):
     assert "different settings" in capsys.readouterr().err
 
 
-def test_run_needs_the_settings_of_the_pilot_except_the_delay(work, capsys):
+def test_run_needs_the_settings_of_the_pilot(work, capsys):
     call(work, "pilot")
     call(work, "select")
     assert call(work, "run", "--allow-few-pairs", "--time-limit", "100") == 2
     assert "options.time_limit_s" in capsys.readouterr().err
-    assert call(work, "run", "--allow-few-pairs", "--b-delay", "5", "--limit", "1") == 0
+
+
+def test_the_delay_is_frozen_with_the_list(work, capsys):
+    call(work, "pilot")
+    assert call(work, "select", "--b-delay", "3600") == 2  # not shorter than the time limit
+    assert call(work, "select") == 0 and call(work, "select", "--b-delay", "5") == 2
+    assert json.loads((work.path / "pairs.json").read_text())["b_delay_s"] == 4
 
 
 def test_a_line_cut_off_by_a_crash_is_kept_and_skipped(work, capsys):
@@ -226,49 +266,84 @@ def test_conditions_differ_only_in_the_contract():
 class Evaluator:
     """CooperBench's functions with fixed answers."""
 
-    def __init__(self, merge="clean", output="ok", control=True, passed=False):
+    def __init__(self, merge="clean", output="ok", control=True, passed=False, solo=True, errors=0):
         self.merge, self.output, self.control, self.passed = merge, output, control, passed
-        self.controls = 0
+        self.solo, self.errors = solo, errors
+        self.calls: list[str] = []
 
     def _parse_results(self, output):
         return {"passed": int("ok" in output), "failed": 0}
 
     def test_merged(self, *args, **kw):
-        side = {"passed": self.passed, "test_output": self.output}
-        return {"apply_status": {"agent1": "applied", "agent2": "applied"}, "error": None,
+        self.calls.append("merged")
+        self.errors -= 1
+        name = "output" if self.merge == "identical" else "test_output"  # as the real one does
+        side = {"passed": self.passed, name: self.output}
+        return {"apply_status": {"agent1": "applied", "agent2": "applied"},
+                "error": "no container" if self.errors >= 0 else None, "both_passed": self.passed,
                 "merge": {"status": self.merge, "strategy": "naive"}, "feature1": side, "feature2": side}  # fmt: skip
 
+    def test_solo(self, repo, number, a, b, patch, **kw):
+        self.calls.append(f"solo {patch}")
+        side = {"passed": self.solo, "test_output": self.output}
+        return {"feature1": side, "feature2": side, "both_passed": self.solo, "error": None}
+
     def run_patch_test(self, repo, number, feature, patch, **kw):
-        self.controls += patch is None
+        self.calls.append("control" if patch is None else "alone")
         ok = self.control if patch is None else self.passed
         error = "Agent patch is empty" if patch == "\n" else None
         return {"passed": ok, "output": self.output, "error": error}
 
 
-def scored(monkeypatch, evaluator, features=(1, 2), patches=("a", "b")) -> dict:
+def scored(monkeypatch, evaluator, features=(1, 2), patches=("a", "b"), resolved=None) -> dict:
     monkeypatch.setattr(upstream, "load_evaluator", lambda folder=None: evaluator)
     task = types.SimpleNamespace(repo="lib_task", number=1)
     settings = Settings(model_profile=PROFILE)
     condition = SEPARATE if len(features) == 2 else "alone"
-    return evaluate.score(None, {}, settings, None, task, list(features), condition, list(patches))
+    return evaluate.score(None, {}, settings, None, task, list(features), condition, list(patches), resolved)
 
 
-def test_colliding_patches_are_a_failed_pair_not_a_harness_error(monkeypatch):
-    evaluator = Evaluator(merge="conflicts", output="")
+@pytest.mark.parametrize("merge", ["conflicts", "missing_input"])
+def test_a_failed_merge_never_passes_even_if_the_evaluator_says_so(monkeypatch, merge):
+    """The trap: without a merged tree, test_merged tests A's change alone, and that can pass."""
+    evaluator = Evaluator(merge=merge, passed=True)
     result = scored(monkeypatch, evaluator)
-    assert not result["both_passed"] and result["combine"]["status"] == "conflicts"
-    assert evaluator.controls == 0
+    assert not result["passed"] and not result["merge"]["passed_as_merged"]
+    assert result["merge"]["status"] == merge and evaluator.calls == ["merged"]
+
+
+@pytest.mark.parametrize("solved", [True, False])
+def test_the_resolved_copy_is_tested_as_one_change(monkeypatch, solved):
+    evaluator = Evaluator(merge="conflicts", passed=True, solo=solved)
+    result = scored(monkeypatch, evaluator, resolved="whole")
+    assert result["passed"] is solved and not result["merge"]["passed_as_merged"]
+    assert evaluator.calls == ["merged", "solo whole"]
+
+
+@pytest.mark.parametrize("merge", ["clean", "identical"])
+@pytest.mark.parametrize("passed", [True, False])
+def test_merged_changes_count_as_the_evaluator_says(monkeypatch, merge, passed):
+    result = scored(monkeypatch, Evaluator(merge=merge, passed=passed))
+    assert result["passed"] is result["merge"]["passed_as_merged"] is passed
+
+
+def test_an_evaluation_error_is_scored_again(monkeypatch):
+    evaluator = Evaluator(passed=True, errors=2)
+    result = scored(monkeypatch, evaluator)
+    assert result["passed"] and result["tries"] == 3 and evaluator.calls == ["merged"] * 3
+    with pytest.raises(evaluate.EvaluationError, match="no container"):
+        scored(monkeypatch, Evaluator(passed=True, errors=3))
 
 
 def test_tests_that_never_ran_are_checked_with_the_reference_solution(monkeypatch):
     broken_patch = scored(monkeypatch, Evaluator(output="", control=True))
-    assert not broken_patch["both_passed"] and broken_patch["tests"][0]["control_passed"]
+    assert not broken_patch["passed"] and broken_patch["tests"][0]["control_passed"]
     with pytest.raises(evaluate.EvaluationError, match="reference solution of feature 1 fails"):
         scored(monkeypatch, Evaluator(output="", control=False))
 
 
 def test_an_empty_patch_is_a_failed_feature(monkeypatch):
-    assert scored(monkeypatch, Evaluator(), (1,), ("",))["both_passed"] is False
+    assert scored(monkeypatch, Evaluator(), (1,), ("",))["passed"] is False
 
 
 def test_lock_waits_and_refused_writes_are_counted(tmp_path):

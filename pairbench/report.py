@@ -6,18 +6,19 @@ import math
 from collections import Counter
 from statistics import median
 
-from pairbench.inroom.driver import FINISHED
-from pairbench.plan import MIN_PAIRS, schedule, solvable, usable
-from pairbench.settings import CONDITIONS, SEPARATE, UsageError
+from pairbench.plan import MIN_PAIRS, Pair, features_of, schedule, solvable, tally, usable
+from pairbench.settings import CONDITIONS, SEPARATE, SERIAL, UsageError
 
 MIN_REPETITIONS = 5
 LEGEND = """\
-- **separate**: two rooms, each with its own copy of the repository and one person; the two patches are combined afterwards.
-- **serial**: one room with two people; requests are worked on one after the other.
-- **parallel**: one room with two people; requests are worked on at the same time.
+- **separate**: two rooms at the same time, each with its own copy of the repository and one person. When both \
+are done, A's change is merged into B's copy with git; if that conflicts, B's agent is asked once to resolve it.
+- **serial**: one room with two people. B's request joins A's turn at its next step, or waits for it to end.
+- **parallel**: one room with two people. Both turns run at the same time.
 - A pair **passes** if the tests of both features pass on the final code. One repetition is one pass over all pairs.
-- Times start when a request is sent. A request that was not answered counts as longer than every answered one; \
-"not reached" means that this is so for at least half of the runs. Combining time is not part of the other times."""
+- A request is **finished** when the last turn that handled it ends. Both times count from A's request. Merging and \
+resolving are part of "both finished", not of "A finished"; scoring is part of neither.
+- A request that did not finish counts as longer than every finished one; "not reached" is a median over such runs."""
 
 
 def compare(first: str, a: list[int], second: str, b: list[int]) -> str:
@@ -31,15 +32,28 @@ def compare(first: str, a: list[int], second: str, b: list[int]) -> str:
     return f"{first} and {second} are not distinguishable: their repetitions overlap ({_range(a)} and {_range(b)})."
 
 
+def compare_times(what: str, first: str, a: list[float], second: str, b: list[float]) -> str:
+    """The same rule for the medians of the repetitions, where less is better."""
+    for fast, x, slow, y in ((first, a, second, b), (second, b, first, a)):
+        if max(x) < min(y):
+            return (
+                f"{what}: {fast} was faster than {slow}: its slowest repetition ({_time(max(x))}) is below "
+                f"the fastest of {slow} ({_time(min(y))})."
+            )
+    spans = [f"{_time(min(v))} to {_time(max(v))}" for v in (a, b)]
+    return f"{what}: {first} and {second} are not distinguishable ({spans[0]} and {spans[1]})."
+
+
 def _range(values: list[int]) -> str:
     return f"{min(values)}-{max(values)}"
 
 
-def _seconds(values: list[float | None]) -> str:
-    if not values:
-        return "-"
-    middle = median(math.inf if v is None else v for v in values)
-    return "not reached" if math.isinf(middle) else f"{middle:.1f}"
+def _middle(values: list[float | None]) -> float:
+    return median(math.inf if v is None else v for v in values)
+
+
+def _time(seconds: float) -> str:
+    return "not reached" if math.isinf(seconds) else f"{seconds:.1f}"
 
 
 def _count(values: list) -> str:
@@ -51,15 +65,22 @@ def _table(head: list[str], rows: list[list]) -> list[str]:
     return ["| " + " | ".join(str(c) for c in line) + " |" for line in lines]
 
 
-def pilot_section(features: dict[str, list[int]], rows: list[dict]) -> list[str]:
-    done = usable(rows)
-    alone = solvable(features, rows)
-    total, kept = sum(map(len, features.values())), sum(map(len, alone.values()))
-    lines = ["## Pilot: each feature alone", "", f"{total} features tried, {kept} solvable alone.", ""]
+def pilot_section(pairs: list[Pair], rows: list[dict]) -> list[str]:
+    done, counts, alone = usable(rows), tally(pairs, rows), solvable(pairs, rows)
+    lines = [
+        "## Pilot: each feature alone",
+        "",
+        f"{counts['features_tried']} features tried; {counts['features_dropped_after_first_run']} dropped after a "
+        f"failed first run, {counts['features_dropped_after_three_runs']} after three runs, "
+        f"{counts['features_solvable']} solvable alone (at least 2 of 3 runs).",
+        "",
+    ]
     table = []
-    for task, tried in sorted(features.items()):
-        runs = [r for k, r in done.items() if k[1] == task]
-        table.append([task, len(tried), len(alone[task]), len(runs), sum(r["passed"] for r in runs)])
+    for task in dict.fromkeys(p[0] for p in pairs):
+        tried = [f for f in features_of(pairs) if f[0] == task]
+        runs = [r for f in tried for n in (1, 2, 3) if (r := done.get(("pilot", *f, n)))]
+        kept = sum(f in alone for f in tried)
+        table.append([task, len(tried), kept, len(runs), sum(r["passed"] for r in runs)])
     return lines + _table(["task", "features", "solvable", "runs", "runs passed"], table)
 
 
@@ -91,11 +112,11 @@ def build(config: dict, pairs: list[tuple], rows: list[dict], pilot: list[str], 
     lines += [
         f"Tool agent-cli {config['tool']['version']} (wheel {config['tool']['wheel_sha256'][:12]}), "
         f"model `{config['model']}`, CooperBench {config['cooperbench'][:12]}, "
-        f"pair list {config['pair_list'][:12]}. B sends {options['b_delay_s']:g} s after A; "
-        f"time limit {options['time_limit_s']:g} s; step limit {options['step_limit'] or 'none'}.",
+        f"pair list {config['pair_list'][:12]}. B sends {config['b_delay_s']:g} s after A; "
+        f"time limit {options['time_limit_s']:g} s per run; step limit {options['step_limit'] or 'none'} per turn.",
         "",
-        f"Pairs: {tried['pairs']} possible, {tried['eligible']} with both features solvable alone, "
-        f"{len(pairs)} kept. Runs: {len(plan) - len(left)} of {len(plan)} done, "
+        f"Pairs: {tried['pairs_tried']} tried (of {tried['pairs_offered']} candidates), {tried['pairs_left']} left "
+        f"with both features solvable alone, {len(pairs)} kept. Runs: {len(plan) - len(left)} of {len(plan)} done, "
         f"{len(whole)} of {repetitions} repetitions complete.",
         f"Harness errors (repeated, not counted): {len(errors)}.",
         "",
@@ -107,7 +128,7 @@ def build(config: dict, pairs: list[tuple], rows: list[dict], pilot: list[str], 
     if len(pairs) < MIN_PAIRS and not config["mock"]:
         lines += [
             f"**No comparison.** Only {len(pairs)} pairs were left, and {MIN_PAIRS} are needed. Reason: of "
-            f"{tried['pairs']} possible pairs only {tried['eligible']} had two features that the model solves "
+            f"{tried['pairs_tried']} pairs tried only {tried['pairs_left']} had two features that the model solves "
             "alone in at least 2 of 3 runs. The pilot results follow.",
             "",
         ]
@@ -115,62 +136,82 @@ def build(config: dict, pairs: list[tuple], rows: list[dict], pilot: list[str], 
 
     # A key is ("run", task, feature, feature, condition, repetition).
     by = {c: [r for k, r in sorted(done.items()) if k[4] == c] for c in CONDITIONS}
-    passing = {c: [sum(r["passed"] for r in by[c] if r["key"][5] == n) for n in whole] for c in CONDITIONS}
+
+    def per_repetition(condition: str, value) -> list:
+        """``value`` of the rows of each complete repetition."""
+        return [value([r for r in by[condition] if r["key"][5] == n]) for n in whole]
+
+    passing = {c: per_repetition(c, lambda rows: sum(r["passed"] for r in rows)) for c in CONDITIONS}
+    unresolved = per_repetition(SEPARATE, lambda rows: sum(r["merge"]["passed_as_merged"] for r in rows))
+    conflicts = per_repetition(SEPARATE, lambda rows: sum(r["merge"]["status"] == "conflicts" for r in rows))
+
+    def spread(name: str, values: list, show=lambda v: f"{v:g}") -> list:
+        if not values:
+            return [name, "-", "-", "-", "-"]
+        return [name, " ".join(map(show, values)), show(min(values)), show(median(values)), show(max(values))]
+
+    head = ["condition", "each complete repetition", "min", "median", "max"]
     lines += [f"## Pairs that passed, of {len(pairs)}", ""]
-    lines += _table(
-        ["condition", "each complete repetition", "min", "median", "max"],
-        [
-            [c, " ".join(map(str, p)), min(p), f"{median(p):g}", max(p)] if p else [c, "-", "-", "-", "-"]
-            for c, p in passing.items()
-        ],
-    )
-    lines += [""]
+    table = [spread(c, passing[c]) for c in CONDITIONS]
+    table.insert(1, spread("separate, before conflicts were resolved", unresolved))
+    lines += _table(head, table)
+    lines += ["", "The number for separate is the one after resolving. Merges that conflicted, per repetition: "
+              f"{' '.join(map(str, conflicts)) or '-'} of {len(pairs)}.", ""]  # fmt: skip
+
+    measures = (("Both finished", "both_finished_s"), ("A finished", "a_finished_s"))
+    times = {
+        (what, c): per_repetition(c, lambda rows, f=f: _middle([r[f] for r in rows]))
+        for what, f in measures
+        for c in CONDITIONS
+    }
+    for what, _ in measures:
+        lines += [f"## {what}: median of each repetition, seconds from A's request", ""]
+        lines += [*_table(head, [spread(c, times[what, c], _time) for c in CONDITIONS]), ""]
+
+    lines += ["## Verdict", ""]
     if left:
         lines += [f"**No verdict yet:** {len(left)} runs are missing.", ""]
     elif repetitions < MIN_REPETITIONS:
-        lines += [f"**No verdict:** {repetitions} repetitions, {MIN_REPETITIONS} are needed.", ""]
+        lines += [f"**No verdict:** {repetitions} repetition(s), {MIN_REPETITIONS} are needed.", ""]
     else:
         names = [(CONDITIONS[i], CONDITIONS[j]) for i, j in ((2, 0), (2, 1), (1, 0))]
-        lines += [f"- {compare(a, passing[a], b, passing[b])}" for a, b in names] + [""]
+        lines += [f"- {compare(a, passing[a], b, passing[b])}" for a, b in names]
+        lines += [
+            f"- {compare_times(what, a, times[what, a], b, times[what, b])}" for what, _ in measures for a, b in names
+        ]
+        lines += [""]
 
-    def times(rows: list[dict], role: str) -> str:
-        return _seconds([r["people"][role]["seconds"] for r in rows])
-
-    def combining(c: str) -> str:
-        return _seconds([r["combine"]["seconds"] for r in by[c]]) if c == SEPARATE else "-"
-
-    def tokens(rows: list[dict], kind: str) -> str:
-        return f"{median(r['tokens'][kind] for r in rows):,.0f}" if rows else "-"
-
-    lines += ["## Medians over all runs (seconds, tokens)", ""]
+    lines += ["## How the runs went", ""]
     lines += _table(
-        ["condition", "runs", "both finished", "A answered", "B answered", "combining", "input tokens", "output tokens"],
+        ["condition", "runs", "requests overlapped", "B joined A's turn", "requests ended by", "merges",
+         "resolving ended by", "confirmations", "questions", "refused writes", "lock waits (total s)"],
         [
-            [c, len(r), _seconds([x["both_finished_s"] for x in r]), times(r, "A"), times(r, "B"),
-             combining(c), tokens(r, "input"), tokens(r, "output")]
-            for c, r in by.items()
-        ],
-    )  # fmt: skip
-    lines += ["", "## How the runs ended", ""]
-    lines += _table(
-        ["condition", "requests ended by", "combined", "confirmations", "questions", "refused writes",
-         "lock waits (total s)", "model calls without token count"],
-        [
-            [c, _count([p["stop_reason"] for x in r for p in x["people"].values()]),
-             _count([x["combine"]["status"] for x in r if x["combine"]]) if c == SEPARATE else "-",
+            [c, len(r), f"{sum(x['overlap'] for x in r)} of {len(r)}",
+             sum(x["b_joined_a_turn"] for x in r) if c == SERIAL else "-",
+             _count([p["stop_reason"] for x in r for p in x["people"].values()]),
+             _count([x["merge"]["status"] for x in r]) if c == SEPARATE else "-",
+             _resolving(r) if c == SEPARATE else "-",
              sum(len(x["confirmations"]) for x in r), sum(len(x["questions"]) for x in r),
              sum(sum(x["concurrency"]["refused_writes"].values()) for x in r),
              f"{sum(x['concurrency']['lock_waits'] for x in r)} "
-             f"({sum(x['concurrency']['lock_wait_ms'] for x in r) / 1000:.1f})",
+             f"({sum(x['concurrency']['lock_wait_ms'] for x in r) / 1000:.1f})"]
+            for c, r in by.items()
+        ],
+    )  # fmt: skip
+    lines += ["", "Without overlap A was finished before B sent: such a run is a normal run, but says nothing about sharing."]
+    unfinished = sum(r["passed"] and r["both_finished_s"] is None for r in done.values())
+    if unfinished:
+        lines += ["", f"{unfinished} run(s) passed although not everything was finished."]
+
+    lines += ["", "## Tokens (recorded, not a measure of this comparison)", ""]
+    lines += _table(
+        ["condition", "input, median per run", "output, median per run", "model calls without a count"],
+        [
+            [c, *(f"{median(x['tokens'][k] for x in r):,.0f}" if r else "-" for k in ("input", "output")),
              sum(x["tokens"]["unreported"] for x in r)]
             for c, r in by.items()
         ],
     )  # fmt: skip
-    unfinished_passes = sum(
-        r["passed"] and any(p["stop_reason"] != FINISHED for p in r["people"].values()) for r in done.values()
-    )
-    if unfinished_passes:
-        lines += ["", f"{unfinished_passes} run(s) passed although a request had not been answered when time ran out."]
     lines += ["", "## Each pair (runs passed / runs done)", ""]
     lines += _table(
         ["task", "features", *CONDITIONS],
@@ -180,6 +221,12 @@ def build(config: dict, pairs: list[tuple], rows: list[dict], pilot: list[str], 
         ],
     )
     return "\n".join([*lines, "", *pilot]) + "\n"
+
+
+def _resolving(rows: list[dict]) -> str:
+    asked = [r["resolution"]["stop_reason"] for r in rows if r["resolution"]]
+    never = sum(r["merge"]["status"] == "conflicts" and not r["resolution"] for r in rows)
+    return _count(asked + ["not asked (no time or no room left)"] * never)
 
 
 def _share(rows: list[dict]) -> str:

@@ -3,7 +3,10 @@
 Standard library only; runs inside the task container next to the room. The script says what each
 person's request makes the "model" do::
 
-    {"key_sha256": "...", "model": "...", "people": {"alder": [step, ...], "birch": [...]}}
+    {"key_sha256": "...", "model": "...", "people": {"alder": [step, ...], "birch": [...]},
+     "further": {"head": "...", "steps": [step, ...]}}
+
+``further`` is for the request that begins with ``head``, whoever sends it.
 
 A step is ``{"op": {...}}`` (one tool call), ``{"hang_s": n}`` (no answer for n seconds) or
 ``{"break": true}`` (the connection closes without an answer). After its last step a request is
@@ -34,7 +37,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 OPEN_ITEMS = "## Open Items"
-_REQUEST = re.compile(r"\[(u-\d+)\] \(([^)\n]+)\)")
+_REQUEST = re.compile(r"\[(u-\d+)\] \(([^)\n]+)\)[ \"]*([^\n]*)")
 MARK = "pairbench-step {name}/{index}."
 
 
@@ -45,8 +48,8 @@ def text_of(message: dict) -> str:
     return str(content or "")
 
 
-def open_requests(messages: list[dict]) -> list[tuple[str, str]]:
-    """``[(request id, person), ...]`` of the turn that makes this call, oldest first."""
+def open_requests(messages: list[dict]) -> list[tuple[str, str, str]]:
+    """``[(request id, person, how it begins), ...]`` of the turn that makes this call, oldest first."""
     for message in reversed(messages):
         _, found, block = text_of(message).rpartition(OPEN_ITEMS)
         if found:
@@ -58,8 +61,11 @@ def next_step(script: dict, messages: list[dict]) -> tuple[str, dict]:
     """``(text before the tool call, step)`` for this call."""
     said = "\n".join(text_of(m) for m in messages if m.get("role") == "assistant")
     requests = open_requests(messages)
-    for request_id, name in requests[:1]:
+    for request_id, name, begins in requests[:1]:
         steps = script["people"].get(name, [])
+        further = script.get("further")
+        if further and begins.startswith(further["head"]):
+            name, steps = "further", further["steps"]
         for index, step in enumerate(steps):
             mark = MARK.format(name=name, index=index)
             if mark not in said:

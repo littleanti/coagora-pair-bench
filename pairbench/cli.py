@@ -6,6 +6,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from statistics import median
 
 from pairbench import __version__, containers, plan, report, runner, store, toolbundle, upstream
 from pairbench.settings import Settings, UsageError, check_label, digest, read_access
@@ -54,27 +55,28 @@ def prepare(args) -> None:
     upstream.fetch(source)
     upstream.load_evaluator(source)
     dataset = source / "dataset"
-    features = upstream.choose_features(dataset, args.subset, args.task)
+    pairs = upstream.candidate_pairs(dataset, args.subset, args.task)
+    tasks = list(dict.fromkeys(p[0] for p in pairs))
     client = containers.connect()
     tools = {}
     for flavour in toolbundle.BUILDERS:
         tools[flavour] = toolbundle.build(client, args.wheel, flavour)
         print(f"tool ({flavour}): agent-cli {tools[flavour]['version']} in volume {tools[flavour]['volume']}")
     images = {}
-    for number, task in enumerate(features, 1):
+    for number, task in enumerate(tasks, 1):
         name = upstream.Task(dataset, task).image
         if args.pull_again or not client.images.list(name=name):
             client.images.pull(*name.split(":"))
         image = client.images.get(name)
         images[name] = {"id": image.id, "flavour": toolbundle.flavour_of(client, image.id)}
-        print(f"[{number}/{len(features)}] {name}")
+        print(f"[{number}/{len(tasks)}] {name}")
     first = tools["glibc"]
     prepared = {
         "cooperbench": upstream.COMMIT,
         "tool": {"version": first["version"], "wheel_sha256": first["wheel_sha256"]},
         "tools": {f: {"volume": t["volume"], "packages": t["packages"]} for f, t in tools.items()},
         "images": images,
-        "features": features,
+        "pairs": pairs,
     }
     path = args.work / "prepared.json"
     if path.exists():
@@ -82,8 +84,7 @@ def prepare(args) -> None:
         old = _json(path, "")
         prepared["images"] = {**old["images"], **images}
     store.write(path, prepared, new=False)
-    count = sum(map(len, features.values()))
-    print(f"{len(features)} tasks, {count} features, {len(upstream.pairs_of(features))} possible pairs")
+    print(f"{len(tasks)} tasks, {len(pairs)} candidate pairs, {len(plan.features_of(pairs))} features")
     print("disk space used by Docker: docker system df")
 
 
@@ -104,7 +105,7 @@ def _lab(args, folder: Path, **more) -> runner.Lab:
         if any(value and value in text for value in access.values()):
             raise UsageError("the model profile contains the value of an AGENT_CLI_* variable; it would be saved")
     settings = Settings(
-        b_delay_s=args.b_delay, time_limit_s=args.time_limit, step_limit=args.step_limit,
+        time_limit_s=args.time_limit, step_limit=args.step_limit,
         memory=args.memory, cpus=args.cpus, eval_timeout_s=args.eval_timeout,
         tool_args=tuple(args.tool_arg), model_profile=profile, work_id=work_id(args.work),
     )  # fmt: skip
@@ -129,23 +130,45 @@ def _left(rows: list[dict], left: int) -> str:
     return f"{left} runs left, about {left * mean / 3600:.1f} h at {mean:.0f} s per run so far"
 
 
+def _candidates(pairs: list, first: int | None) -> list[plan.Pair]:
+    if first is not None and not 0 < first <= len(pairs):
+        raise UsageError(f"--first must be between 1 and {len(pairs)}, the number of candidate pairs")
+    return [(t, a, b) for t, a, b in pairs[:first]]
+
+
 def pilot(args) -> None:
     with store.only_one(args.work):
-        lab = _lab(args, _results(args) / "pilot", features=_prepared(args.work)["features"])
+        lab = _lab(args, _results(args) / "pilot", pairs=_prepared(args.work)["pairs"])
         rows = lab.open()
+        pairs = _candidates(lab.config["pairs"], args.first)
         limit = args.limit
-        while todo := plan.pilot_todo(lab.config["features"], rows):
-            jobs = [(("pilot", t, f, n), t, [f], "alone") for t, f, n in todo]
-            count, complete = lab.work_through(jobs, limit)
+        while following := plan.pilot_next(pairs, rows):
+            task, feature, n = following
+            least, most = plan.pilot_left(pairs, rows)
+            job = (("pilot", task, feature, n), task, [feature], "alone")
+            label = f"{least} to {most} left"
+            count, complete = lab.work_through([job], limit, label)
             rows = lab.rows()
             if limit is not None:
                 limit -= count
             if not complete:
-                left = len(plan.pilot_todo(lab.config["features"], rows))
-                print(f"pilot not complete: at least {_left(rows, left)}. The same command goes on from here.")
+                least, most = plan.pilot_left(pairs, rows)
+                print(f"pilot not complete: at least {_left(rows, least)};")
+                print(f"  at most {_left(rows, most)}. The same command goes on from here.")
                 return
-        alone = plan.solvable(lab.config["features"], rows)
-        print(f"pilot complete: {sum(map(len, alone.values()))} features solvable alone; next: pairbench select")
+        _print_tally(plan.tally(pairs, rows))
+        times = [r["a_finished_s"] for r in plan.usable(rows).values() if r["passed"] and r["a_finished_s"]]
+        if times:
+            print(f"a feature that passed took {median(times):.0f} s (median), {min(times):.0f} s at least")
+        print("pilot complete; next: pairbench select")
+
+
+def _print_tally(t: dict) -> None:
+    print(
+        f"{t['features_tried']} features tried: {t['features_dropped_after_first_run']} dropped after the first run, "
+        f"{t['features_dropped_after_three_runs']} after three, {t['features_solvable']} solvable alone"
+    )
+    print(f"{t['pairs_tried']} pairs tried, {t['pairs_left']} left")
 
 
 def select(args) -> None:
@@ -153,30 +176,26 @@ def select(args) -> None:
     if (folder / "run" / "results.jsonl").exists():
         raise UsageError("paired results exist already; the pair list is not chosen again after that")
     config = runner.read_config(folder / "pilot")
+    if not 0 <= args.b_delay < config["options"]["time_limit_s"]:
+        raise UsageError("B's delay must be shorter than the time limit")
     rows, _ = store.read(folder / "pilot" / "results.jsonl")
     report.check_rows(rows, digest(config))
-    alone = plan.solvable(config["features"], rows)
-    eligible = upstream.pairs_of(alone)
-    chosen = plan.choose(eligible, args.pairs)
+    pairs = _candidates(config["pairs"], args.first)
+    tally = plan.tally(pairs, rows)
+    chosen = plan.choose(plan.eligible(pairs, plan.solvable(pairs, rows)), args.pairs)
     frozen = plan.freeze(
         {
             "rule": plan.RULE,
             "pairs": [{"task": t, "features": [a, b]} for t, a, b in chosen],
-            "tried": {
-                "features": sum(map(len, config["features"].values())),
-                "features_solvable": sum(map(len, alone.values())),
-                "pairs": len(upstream.pairs_of(config["features"])),
-                "eligible": len(eligible),
-                "kept": len(chosen),
-            },
+            "b_delay_s": args.b_delay,
+            "tried": {**tally, "pairs_offered": len(config["pairs"]), "pairs_kept": len(chosen)},
             "asked_for": args.pairs,
-            "pilot": {k: v for k, v in config.items() if k != "features"},
+            "pilot": {k: v for k, v in config.items() if k != "pairs"},
         }
     )
     store.write(folder / "pairs.json", frozen)
-    tried = frozen["tried"]
-    print(f"tried {tried['features']} features, {tried['features_solvable']} solvable alone")
-    print(f"{tried['pairs']} possible pairs, {tried['eligible']} eligible, {tried['kept']} kept")
+    _print_tally(tally)
+    print(f"{len(chosen)} pairs kept, B sends {args.b_delay:g} s after A:")
     for task, a, b in chosen:
         print(f"  {task}: {a} + {b}")
     print(f"frozen in {folder / 'pairs.json'} (sha256 {frozen['sha256']})")
@@ -188,12 +207,11 @@ def run(args) -> None:
     folder = _results(args)
     frozen = _json(folder / "pairs.json", "run 'pairbench select' first")
     pairs = plan.check_frozen(frozen, args.allow_few_pairs)
+    fixed = {"pair_list": frozen["sha256"], "b_delay_s": frozen["b_delay_s"]}
     with store.only_one(args.work):
-        lab = _lab(args, folder / "run", pair_list=frozen["sha256"], repetitions=args.repetitions)
-        mine = {k: v for k, v in lab.config.items() if k not in ("pair_list", "repetitions")}
-        # The delay plays no part when a feature is tried alone; everything else must be as it was.
-        same = {**frozen["pilot"], "options": {**frozen["pilot"]["options"], "b_delay_s": args.b_delay}}
-        runner.check_same(same, mine, "the pilot runs behind this pair list")
+        lab = _lab(args, folder / "run", **fixed, repetitions=args.repetitions)
+        mine = {k: v for k, v in lab.config.items() if k not in (*fixed, "repetitions")}
+        runner.check_same(frozen["pilot"], mine, "the pilot runs behind this pair list")
         done = plan.usable(lab.open())
         todo = [
             (("run", *p), p[0], [p[1], p[2]], p[3])
@@ -216,6 +234,8 @@ def make_report(args) -> None:
     report.check_rows(pilot_rows, digest(pilot_config))
     frozen = _json(folder / "pairs.json", "run 'pairbench select' first")
     pairs = plan.check_frozen(frozen, allow_few=True)
+    fixed = {"pair_list": frozen["sha256"], "b_delay_s": frozen["b_delay_s"]}
+    config = {**frozen["pilot"], **fixed, "repetitions": report.MIN_REPETITIONS}
     rows: list[dict] = []
     if (folder / "run" / "config.json").is_file():
         config = runner.read_config(folder / "run")
@@ -223,10 +243,8 @@ def make_report(args) -> None:
         report.check_rows(rows, digest(config))
         if config["pair_list"] != frozen["sha256"]:
             raise UsageError("the results belong to another pair list; refusing to mix them")
-    else:
-        config = {**frozen["pilot"], "pair_list": frozen["sha256"], "repetitions": report.MIN_REPETITIONS}
-    section = report.pilot_section(pilot_config["features"], pilot_rows)
-    text = report.build(config, pairs, rows, section, frozen["tried"])
+    tried = _candidates(pilot_config["pairs"], frozen["tried"]["pairs_tried"])
+    text = report.build(config, pairs, rows, report.pilot_section(tried, pilot_rows), frozen["tried"])
     if args.output:
         args.output.write_text(text, encoding="utf-8")
         print(f"written to {args.output}")
@@ -253,7 +271,7 @@ def parser() -> argparse.ArgumentParser:
 
     p = command("prepare", prepare, "fetch CooperBench, install the tool, pull the task images", mock=False)
     p.add_argument("--wheel", type=Path, required=True, help="agent-cli wheel to test")
-    p.add_argument("--subset", default="flash", help="CooperBench subset: flash or lite (default: flash)")
+    p.add_argument("--subset", default="flash", help="CooperBench subset (default: flash, 50 pairs)")
     p.add_argument("--task", action="append", default=[], help="only this task, e.g. pallets_jinja_task/task1559")
     p.add_argument("--pull-again", action="store_true", help="look for newer task images")
 
@@ -265,7 +283,6 @@ def parser() -> argparse.ArgumentParser:
         p = command(name, action, text)
         p.add_argument("--model-label", default="", help="public name of the model, written into the results")
         p.add_argument("--model-profile", type=Path, help="JSON file: dialect, context_window, ...")
-        p.add_argument("--b-delay", type=float, default=defaults.b_delay_s, help="seconds from A's to B's request")
         p.add_argument("--time-limit", type=float, default=defaults.time_limit_s, help="seconds per run")
         p.add_argument("--step-limit", type=int, default=defaults.step_limit, help="model calls per turn, 0: none")
         p.add_argument("--memory", default=defaults.memory, help="memory limit per container")
@@ -277,9 +294,13 @@ def parser() -> argparse.ArgumentParser:
         if name == "run":
             p.add_argument("--repetitions", type=int, default=report.MIN_REPETITIONS)
             p.add_argument("--allow-few-pairs", action="store_true", help=f"run with fewer than {plan.MIN_PAIRS} pairs")
+        else:
+            p.add_argument("--first", type=int, help="try only the first N candidate pairs of the list")
 
     p = command("select", select, "choose and freeze the pairs, before any paired run")
-    p.add_argument("--pairs", type=int, default=plan.MIN_PAIRS, help=f"how many (default: {plan.MIN_PAIRS})")
+    p.add_argument("--b-delay", type=float, required=True, help="seconds from A's to B's request, in every condition")
+    p.add_argument("--pairs", type=int, help="keep only this many, spread over repositories (default: all that are left)")
+    p.add_argument("--first", type=int, help="as given to pilot")
     p = command("report", make_report, "summarise the results")
     p.add_argument("--output", type=Path, help="write to this file instead of the screen")
     return top

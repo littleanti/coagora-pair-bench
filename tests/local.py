@@ -28,12 +28,13 @@ PROFILE = {
 FAKE_ROOM = Path(__file__).with_name("fake_room.py")
 
 
-def model_server(people: dict, access: dict = ACCESS) -> dict:
+def model_server(people: dict, access: dict = ACCESS, further: dict | None = None) -> dict:
     """Start the scripted model in this process; returns the access values that reach it."""
     script = {
         "key_sha256": hashlib.sha256(access["api_key"].encode()).hexdigest(),
         "model": access["model"],
         "people": people,
+        "further": further,
     }
     server = mock_model.serve(script, 0)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -41,13 +42,14 @@ def model_server(people: dict, access: dict = ACCESS) -> dict:
 
 
 def job_for(tmp: Path, room_cmd: list[str] | None, condition=SERIAL, people=2, delay=0.3, **over) -> dict:
-    settings = Settings(b_delay_s=delay, time_limit_s=over.pop("time_limit_s", 30), model_profile=PROFILE)
+    settings = Settings(time_limit_s=over.pop("time_limit_s", 30), model_profile=PROFILE)
     requests = [("A", "**Title**: feature one", 0.0), ("B", "**Title**: feature two", delay)][:people]
     job = make_job(settings, "test-model", requests, condition)
     (tmp / "repo").mkdir(exist_ok=True)
     job.update(cwd=str(tmp / "repo"), out=str(tmp / "out"), rest_s=5, connect_grace_s=2)
     job["env"].update(HOME=str(tmp / "home"), AGENT_CLI_SESSIONS_DIR=str(tmp / "out" / "sessions"))
     job["answers"]["delay_s"] = 0.1
+    job["hold_s"] = {"always": 0.3, "jobs": 2, "unanswered": 3}
     if room_cmd is not None:
         job["room_cmd"] = room_cmd
     else:
@@ -56,8 +58,8 @@ def job_for(tmp: Path, room_cmd: list[str] | None, condition=SERIAL, people=2, d
     return job
 
 
-def drive(tmp: Path, job: dict, access: dict) -> dict:
-    """The host's half of the protocol; returns ``driver.json``."""
+def drive(tmp: Path, job: dict, access: dict, more: dict | None = None) -> dict:
+    """The host's half of the protocol; returns ``driver.json``. ``more``: one further request."""
     path = tmp / "job.json"
     path.write_text(json.dumps(job), encoding="utf-8")
     process = subprocess.Popen(
@@ -68,11 +70,12 @@ def drive(tmp: Path, job: dict, access: dict) -> dict:
     )
     process.stdin.write(json.dumps(access) + "\n")
     process.stdin.flush()
-    line = process.stdout.readline()
-    if line.startswith("READY"):
-        process.stdin.write(f"GO {time.time() + 0.2}\n")
+    answers = {"READY": [f"GO {time.time() + 0.7}"], "SETTLED": ["END"]}
+    if more:
+        answers["SETTLED"].insert(0, "MORE " + json.dumps(more))
+    while (line := process.stdout.readline()).split(" ")[0] in answers:
+        process.stdin.write(answers[line.split(" ")[0]].pop(0) + "\n")
         process.stdin.flush()
-        line = process.stdout.readline()
     assert line.strip() == "DONE", line
     assert process.wait(30) == 0
     return json.loads((Path(job["out"]) / "driver.json").read_text(encoding="utf-8"))

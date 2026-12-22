@@ -75,26 +75,24 @@ class Task:
         path = self.folder / f"feature{feature}" / "feature.patch"
         return path.read_bytes().decode("utf-8")
 
+    def solution(self) -> str:
+        """CooperBench's own change with every feature of the task in one tree."""
+        return (self.folder / "combined.patch").read_bytes().decode("utf-8")
 
-def choose_features(dataset: Path, subset: str, tasks: list[str]) -> dict[str, list[int]]:
-    """``{task: [feature, ...]}`` to try alone: those of a CooperBench subset, or all features of
-    the named tasks."""
+
+def candidate_pairs(dataset: Path, subset: str, tasks: list[str]) -> list[tuple[str, int, int]]:
+    """``(task, feature, feature)`` in the order in which they are tried: the pairs of a CooperBench
+    subset in the order of its file, or every pair of the named tasks."""
     if tasks:
-        return {t: Task(dataset, t).features() for t in sorted(tasks)}
+        return [(t, a, b) for t in tasks for a, b in combinations(Task(dataset, t).features(), 2)]
     path = dataset / "subsets" / f"{subset}.json"
     if not path.is_file():
         raise UsageError(f"no such CooperBench subset: {subset}")
-    chosen = {}
-    for entry in json.loads(path.read_text(encoding="utf-8"))["tasks"]:
-        task = f"{entry['repo']}/task{entry['task_id']}"
-        pairs = entry.get("pairs")
-        chosen[task] = sorted({f for p in pairs for f in p}) if pairs else Task(dataset, task).features()
-    return dict(sorted(chosen.items()))
-
-
-def pairs_of(features: dict[str, list[int]]) -> list[tuple[str, int, int]]:
-    """Every pair of chosen features of the same task."""
-    return [(t, a, b) for t, fs in sorted(features.items()) for a, b in combinations(sorted(fs), 2)]
+    return [
+        (f"{entry['repo']}/task{entry['task_id']}", min(pair), max(pair))
+        for entry in json.loads(path.read_text(encoding="utf-8"))["tasks"]
+        for pair in entry["pairs"]
+    ]
 
 
 def load_evaluator(folder: Path | None = None):

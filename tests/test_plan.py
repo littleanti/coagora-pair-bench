@@ -5,47 +5,57 @@ import pytest
 from pairbench import plan
 from pairbench.settings import CONDITIONS, UsageError
 
-FEATURES = {"lib_task/task1": [1, 2, 3], "app_task/task7": [1, 2]}
+T1, T7 = "lib_task/task1", "app_task/task7"
+PAIRS = [(T1, 1, 2), (T1, 2, 3), (T7, 1, 2)]
 
 
 def ran(task: str, feature: int, run: int, passed: bool, error: str = "") -> dict:
     return {"key": ["pilot", task, feature, run], "passed": passed, "harness_error": error}
 
 
-def test_pilot_first_tries_everything_once_then_repeats_what_passed():
-    assert plan.pilot_todo(FEATURES, []) == [
-        ("app_task/task7", 1, 1), ("app_task/task7", 2, 1),
-        ("lib_task/task1", 1, 1), ("lib_task/task1", 2, 1), ("lib_task/task1", 3, 1),
+def play(pairs: list, outcome) -> list[dict]:
+    """Do what the pilot does; ``outcome(task, feature, run)`` says whether a run passes."""
+    rows: list[dict] = []
+    while following := plan.pilot_next(pairs, rows):
+        rows.append(ran(*following, passed=outcome(*following)))
+    return rows
+
+
+def test_pilot_goes_through_the_file_and_drops_a_feature_that_fails_first():
+    rows = play(PAIRS, lambda task, feature, run: (task, feature) != (T1, 2))
+    assert [tuple(r["key"][1:]) for r in rows] == [
+        (T1, 1, 1), (T1, 1, 2), (T1, 1, 3), (T1, 2, 1), (T1, 3, 1), (T1, 3, 2), (T1, 3, 3),
+        (T7, 1, 1), (T7, 1, 2), (T7, 1, 3), (T7, 2, 1), (T7, 2, 2), (T7, 2, 3),
     ]  # fmt: skip
-    rows = [ran(t, f, 1, passed=(f == 1)) for t, fs in FEATURES.items() for f in fs]
-    assert plan.pilot_todo(FEATURES, rows) == [
-        ("app_task/task7", 1, 2), ("lib_task/task1", 1, 2), ("app_task/task7", 1, 3), ("lib_task/task1", 1, 3),
-    ]  # fmt: skip
+    assert plan.tally(PAIRS, rows) == {
+        "pairs_tried": 3, "pairs_left": 1, "features_tried": 5, "features_dropped_after_first_run": 1,
+        "features_dropped_after_three_runs": 0, "features_solvable": 4,
+    }  # fmt: skip
+
+
+def test_runs_left_lie_between_all_failing_and_all_passing():
+    assert plan.pilot_left(PAIRS, []) == (5, 15)
+    assert plan.pilot_left(PAIRS, [ran(T1, 1, 1, True), ran(T1, 2, 1, False)]) == (5, 11)
 
 
 def test_a_harness_error_is_not_a_failed_task():
-    rows = [ran("lib_task/task1", 1, 1, passed=False, error="docker")]
-    assert ("lib_task/task1", 1, 1) in plan.pilot_todo(FEATURES, rows)
+    assert plan.pilot_next(PAIRS, [ran(T1, 1, 1, passed=False, error="docker")]) == (T1, 1, 1)
 
 
 def test_two_of_three_passes_are_needed():
-    one = {"lib_task/task1": [1, 2]}
-    rows = [ran("lib_task/task1", 1, n, passed=n != 2) for n in (1, 2, 3)]
-    rows += [ran("lib_task/task1", 2, n, passed=n == 1) for n in (1, 2, 3)]
-    assert plan.solvable(one, rows) == {"lib_task/task1": [1]}
+    one = [(T1, 1, 2)]
+    rows = play(one, lambda task, feature, run: run != 2 if feature == 1 else run == 1)
+    assert plan.solvable(one, rows) == {(T1, 1)}
+    assert plan.tally(one, rows)["features_dropped_after_three_runs"] == 1
     with pytest.raises(UsageError, match="not complete"):
         plan.solvable(one, rows[:-1])
 
 
-def test_choice_is_spread_over_repositories_then_tasks_and_repeatable():
-    pairs = [("a_task/task1", 1, n) for n in range(2, 9)] + [("a_task/task2", 1, 2), ("b_task/task3", 1, 2)]
-    pairs += [("c_task/task4", 1, 2), ("c_task/task4", 1, 3)]
-    chosen = plan.choose(pairs, 6)
-    assert [p[0] for p in chosen] == [
-        "a_task/task1", "b_task/task3", "c_task/task4", "a_task/task2", "c_task/task4", "a_task/task1",
-    ]  # fmt: skip
-    assert plan.choose(list(reversed(pairs)), 6) == chosen
-    assert len(plan.choose(pairs, 100)) == len(pairs)
+def test_all_that_are_left_are_kept_or_a_number_spread_over_repositories():
+    left = [("b_task/task1", 1, n) for n in range(2, 6)] + [("b_task/task2", 1, 2)]
+    left += [("a_task/task3", 1, 2), ("c_task/task4", 1, 2), ("c_task/task4", 1, 3)]
+    assert plan.choose(left, None) == plan.choose(left, 8) == left
+    assert plan.choose(left, 5) == [left[0], left[1], left[5], left[6], left[7]]
 
 
 def frozen(count: int) -> dict:

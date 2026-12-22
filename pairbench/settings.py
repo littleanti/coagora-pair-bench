@@ -13,6 +13,13 @@ CONDITIONS = (SEPARATE, SERIAL, PARALLEL)
 #: What a person types. It is the same text in the pilot and in every condition, and says nothing
 #: about another person or about an experiment.
 REQUEST = "Please implement the feature described below in this repository.\n\n{feature}"
+#: Sent once by B in ``separate`` if git cannot merge A's change into B's copy. It says what
+#: happened and what is wanted, and nothing about tests or an experiment.
+RESOLVE = (
+    "Another change to this repository was just merged into this working copy with git, and the merge "
+    "stopped with conflicts. Please resolve all conflicts so that both features are kept: the one you "
+    "implemented and the one from the other change. Leave the result in the working copy."
+)
 #: Display names in the room, by role. Neutral words; the tool shows them to the model.
 NAMES = {"A": "alder", "B": "birch"}
 #: The fixed answer to every confirmation (run this command once) and to every question.
@@ -42,7 +49,6 @@ class UsageError(Exception):
 
 @dataclass(frozen=True)
 class Settings:
-    b_delay_s: float = 30.0
     time_limit_s: float = 3600.0
     step_limit: int = 0
     answer_delay_s: float = 2.0
@@ -60,12 +66,11 @@ class Settings:
                 raise UsageError(f"{arg.partition('=')[0]} is set by the harness, not with --tool-arg")
         if not self.model_profile.get("dialect") or not self.model_profile.get("context_window"):
             raise UsageError("the model profile needs at least 'dialect' and 'context_window'")
-        if self.b_delay_s < 0 or self.time_limit_s <= self.b_delay_s:
-            raise UsageError("the time limit must be longer than B's delay")
 
     def as_dict(self) -> dict:
         texts = {
             "request": REQUEST,
+            "resolve": RESOLVE,
             "names": NAMES,
             "confirm_answer": CONFIRM_ANSWER,
             "question_answer": QUESTION_ANSWER,
@@ -145,4 +150,6 @@ def make_job(
         "ready_timeout_s": 180,
         "connect_grace_s": 30,
         "rest_s": 60,
+        # The tool wakes a turn that waits for background work after 5 minutes at the latest.
+        "hold_s": {"always": 1, "jobs": 60, "unanswered": 330},
     }

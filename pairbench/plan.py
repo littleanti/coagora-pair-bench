@@ -2,20 +2,19 @@
 
 from __future__ import annotations
 
-import hashlib
-from collections import defaultdict
-
 from pairbench.settings import CONDITIONS, UsageError, digest
+
+Pair = tuple[str, int, int]  # task, A's feature, B's feature
 
 MIN_PAIRS = 6
 PILOT_RUNS = 3
 PILOT_PASSES = 2
 RULE = (
-    "A feature counts as solvable alone if at least 2 of its 3 pilot runs pass. A pair is eligible "
-    "if both features are solvable alone. Pairs are taken in rounds: one per repository "
-    "(alphabetical), within a repository from the task used least so far, within a task in the "
-    "order of the SHA-256 of 'pair-bench/1 <task> <feature> <feature>'. Paired results are not "
-    "looked at."
+    "Candidate pairs are tried in the order of CooperBench's subset file. Each of their features is "
+    "tried alone once; one that fails is dropped, one that passes is tried twice more and counts as "
+    "solvable alone if at least 2 of the 3 runs pass. A pair is kept if both features are solvable "
+    "alone. If fewer pairs are asked for than are left, they are taken in rounds, one per repository, "
+    "repositories and pairs in the order of the file. Paired results are not looked at."
 )
 
 
@@ -28,49 +27,78 @@ def usable(rows: list[dict]) -> dict[tuple, dict]:
     return kept
 
 
-def pilot_todo(features: dict[str, list[int]], rows: list[dict]) -> list[tuple[str, int, int]]:
-    """``(task, feature, run)`` still to do: one run each, then two more for those that passed."""
+def features_of(pairs: list[Pair]) -> list[tuple[str, int]]:
+    """The features of these pairs, each once, in the order in which the pairs name them."""
+    return list(dict.fromkeys((t, f) for t, a, b in pairs for f in (a, b)))
+
+
+def _passes(done: dict[tuple, dict], task: str, feature: int) -> tuple[int, int]:
+    """``(runs that passed, runs still to do)``; a failed first run ends it."""
+    runs = [done.get(("pilot", task, feature, n)) for n in range(1, PILOT_RUNS + 1)]
+    if runs[0] is not None and not runs[0]["passed"]:
+        return 0, 0
+    return sum(bool(r and r["passed"]) for r in runs), sum(r is None for r in runs)
+
+
+def pilot_next(pairs: list[Pair], rows: list[dict]) -> tuple[str, int, int] | None:
+    """``(task, feature, run)`` to do next: one feature after the other."""
     done = usable(rows)
-    every = [(t, f) for t, fs in sorted(features.items()) for f in fs]
-    first = [(t, f, 1) for t, f in every if ("pilot", t, f, 1) not in done]
-    if first:
-        return first
-    passed = [(t, f) for t, f in every if done["pilot", t, f, 1]["passed"]]
-    return [
-        (t, f, n)
-        for n in range(2, PILOT_RUNS + 1)
-        for t, f in passed
-        if ("pilot", t, f, n) not in done
-    ]
+    for task, feature in features_of(pairs):
+        for n in range(1, PILOT_RUNS + 1):
+            if ("pilot", task, feature, n) not in done and _passes(done, task, feature)[1]:
+                return task, feature, n
+    return None
 
 
-def solvable(features: dict[str, list[int]], rows: list[dict]) -> dict[str, list[int]]:
-    if pilot_todo(features, rows):
+def pilot_left(pairs: list[Pair], rows: list[dict]) -> tuple[int, int]:
+    """How many runs are left: at least (all first runs fail), at most (all of them pass)."""
+    done = usable(rows)
+    least = most = 0
+    for task, feature in features_of(pairs):
+        left = _passes(done, task, feature)[1]
+        most += left
+        least += 1 if left == PILOT_RUNS else left
+    return least, most
+
+
+def solvable(pairs: list[Pair], rows: list[dict]) -> set[tuple[str, int]]:
+    if pilot_next(pairs, rows):
         raise UsageError("the pilot is not complete: run 'pairbench pilot' again")
     done = usable(rows)
-
-    def passes(task: str, feature: int) -> int:
-        runs = [done.get(("pilot", task, feature, n)) for n in range(1, PILOT_RUNS + 1)]
-        return sum(bool(r and r["passed"]) for r in runs)
-
-    return {t: [f for f in fs if passes(t, f) >= PILOT_PASSES] for t, fs in features.items()}
+    return {f for f in features_of(pairs) if _passes(done, *f)[0] >= PILOT_PASSES}
 
 
-def choose(eligible: list[tuple[str, int, int]], count: int) -> list[tuple[str, int, int]]:
-    queues: dict[str, dict[str, list]] = defaultdict(lambda: defaultdict(list))
-    for pair in sorted(eligible, key=lambda p: hashlib.sha256(f"pair-bench/1 {p[0]} {p[1]} {p[2]}".encode()).digest()):
-        queues[pair[0].split("/")[0]][pair[0]].append(pair)
-    used: dict[str, int] = defaultdict(int)
-    chosen: list[tuple[str, int, int]] = []
-    while len(chosen) < count and any(any(q.values()) for q in queues.values()):
-        for repo in sorted(queues):
-            tasks = [t for t in queues[repo] if queues[repo][t]]
-            if not tasks or len(chosen) == count:
-                continue
-            task = min(tasks, key=lambda t: (used[t], t))
-            used[task] += 1
-            chosen.append(queues[repo][task].pop(0))
-    return chosen
+def tally(pairs: list[Pair], rows: list[dict]) -> dict:
+    """What was tried, dropped and left."""
+    alone, done = solvable(pairs, rows), usable(rows)
+    features = features_of(pairs)
+    first = sum(not done["pilot", t, f, 1]["passed"] for t, f in features)
+    return {
+        "pairs_tried": len(pairs),
+        "pairs_left": len(eligible(pairs, alone)),
+        "features_tried": len(features),
+        "features_dropped_after_first_run": first,
+        "features_dropped_after_three_runs": len(features) - first - len(alone),
+        "features_solvable": len(alone),
+    }
+
+
+def eligible(pairs: list[Pair], alone: set[tuple[str, int]]) -> list[Pair]:
+    return [(t, a, b) for t, a, b in pairs if (t, a) in alone and (t, b) in alone]
+
+
+def choose(left: list[Pair], count: int | None) -> list[Pair]:
+    """``count`` of the pairs that are left, spread over repositories; all of them if None."""
+    if count is None or count >= len(left):
+        return left
+    queues: dict[str, list[Pair]] = {}
+    for pair in left:
+        queues.setdefault(pair[0].split("/")[0], []).append(pair)
+    chosen: list[Pair] = []
+    while len(chosen) < count:
+        chosen += [queue.pop(0) for queue in queues.values() if queue]
+    kept = set(chosen[:count])
+    return [p for p in left if p in kept]
 
 
 def freeze(body: dict) -> dict:

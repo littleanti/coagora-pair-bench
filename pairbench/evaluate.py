@@ -1,8 +1,8 @@
 """Scoring with CooperBench's own evaluator, inside labelled and limited containers.
 
-The evaluator decides what passes. This module adds what it does not have: resource limits and
-labels, the time spent combining two patches, and a control that tells "this patch fails its tests"
-from "the tests could not run at all today".
+The evaluator decides what passes and whether two changes merge. This module adds what it does not
+have: resource limits and labels, and a control that tells "this patch fails its tests" from "the
+tests could not run at all today".
 """
 
 from __future__ import annotations
@@ -12,8 +12,10 @@ import time
 from pairbench import containers, upstream
 from pairbench.settings import PARALLEL, SEPARATE, SERIAL, Settings
 
-#: Marks of the evaluator's two combining steps at the pinned commit (tests check they are there).
-COMBINE_MARKS = ("SETUP_COMPLETE", "MERGE_STATUS=")
+#: ``test_merged`` made one tree of the two changes (``identical``: both changes are the same).
+MERGED = ("clean", "identical")
+#: How often a scoring that went wrong is done again before the run is given up.
+TRIES = 3
 
 _backend = None
 
@@ -23,11 +25,10 @@ def current_backend(name: str = "docker"):
 
 
 class Backend:
-    """CooperBench's Docker sandbox on our containers; notes how long each command took."""
+    """CooperBench's Docker sandbox on our containers."""
 
     def __init__(self, client, images: dict[str, str], settings: Settings) -> None:
         self.client, self.images, self.settings = client, images, settings
-        self.commands: list[tuple[str, float]] = []
         self.timed_out = False
 
     def create_sandbox(self, image: str, timeout: int = 600, workdir: str = "/workspace"):
@@ -35,25 +36,98 @@ class Backend:
 
         backend = self
 
-        class Timed(DockerSandbox):
+        class Watched(DockerSandbox):
             def exec(self, *args: str):
-                start = time.monotonic()
                 result = super().exec(*args)
-                backend.commands.append((" ".join(args), time.monotonic() - start))
                 backend.timed_out |= result.returncode == -1
                 return result
 
         container = containers.start(self.client, self.images[image], self.settings, "evaluation", workdir)
-        sandbox = Timed(container, workdir, timeout)
+        sandbox = Watched(container, workdir, timeout)
         sandbox.exec("mkdir", "-p", "/patches")
         return sandbox
-
-    def combine_seconds(self) -> float:
-        return round(sum(s for c, s in self.commands if any(m in c for m in COMBINE_MARKS)), 3)
 
 
 class EvaluationError(Exception):
     """The evaluation says nothing about the patches."""
+
+
+def as_scored(patch: str) -> str:
+    """A patch the way ``test_merged`` uses it: cleaned up, and without test files."""
+    evaluator = upstream.load_evaluator()
+    return evaluator._filter_test_files(evaluator._load_patch(patch) or "")
+
+
+def score(client, images, settings: Settings, dataset, task, features: list[int], condition: str,
+          patches: list[str], resolved: str | None = None) -> dict:  # fmt: skip
+    """Test the outcome of one run; an evaluation that went wrong is repeated.
+
+    ``patches`` holds one patch per room; ``resolved``, for ``separate``, B's whole change after
+    B's agent was asked to resolve the conflicts."""
+    started = time.monotonic()
+    for tries in range(1, TRIES + 1):
+        try:
+            scored = _score(client, images, settings, dataset, task, features, condition, patches, resolved)
+        except EvaluationError:
+            if tries == TRIES:
+                raise
+        else:
+            break
+    return {**scored, "tries": tries, "seconds": round(time.monotonic() - started, 3)}
+
+
+def _score(client, images, settings, dataset, task, features, condition, patches, resolved) -> dict:
+    global _backend
+    evaluator = upstream.load_evaluator()
+    _backend = backend = Backend(client, images, settings)
+    common = {"timeout": settings.eval_timeout_s, "backend": "docker", "dataset_dir": dataset}
+    merge = None
+    final = patches[0]  # the change that the tests ran on; None: there was no such tree
+    if len(features) == 1:
+        one = evaluator.run_patch_test(task.repo, task.number, features[0], final or "\n", **common)
+        # An empty patch is reported as an error there; for us it is a request nobody worked on.
+        result = {"error": None if not final else one["error"]}
+        tests = [{"passed": one["passed"], "output": one["output"]}]
+    elif condition == SEPARATE:
+        result = evaluator.test_merged(task.repo, task.number, *features, *patches, **common)
+        _check(result)
+        status = result["merge"]["status"]
+        if status not in (*MERGED, "conflicts", "missing_input"):
+            raise EvaluationError(f"evaluation: unknown merge status {status}")
+        merge = {"status": status, "applied": list(result["apply_status"].values())}
+        # Without one merged tree, test_merged tests A's change alone against both features. That
+        # may even pass, and says nothing about the two changes together: it is never used.
+        tests = _two(result) if status in MERGED else [{"passed": False, "output": ""} for _ in features]
+        merge["passed_as_merged"] = all(t["passed"] for t in tests)
+        final = "".join(patches) if status in MERGED else None
+        if status == "conflicts" and resolved is not None:
+            final = resolved
+            result = evaluator.test_solo(task.repo, task.number, *features, resolved, **common)
+            tests = _two(result)
+    elif condition in (SERIAL, PARALLEL):
+        result = evaluator.test_solo(task.repo, task.number, *features, final, **common)
+        tests = _two(result)
+    else:
+        raise ValueError(condition)
+    _check(result)
+    timed_out = backend.timed_out
+
+    for feature, test in zip(features, tests, strict=True):
+        test["feature"] = feature
+        test["ran"] = _ran(test["output"])
+        if not test["passed"] and not test["ran"] and final:
+            # No test result at all: broken by the patch, or by the machine? The reference
+            # solution, tested now in the same way, tells.
+            control = evaluator.run_patch_test(task.repo, task.number, feature, None, **common)
+            if not control["passed"]:
+                raise EvaluationError(f"the reference solution of feature {feature} fails here too")
+            test["control_passed"] = True
+    return {"tests": tests, "passed": all(t["passed"] for t in tests), "merge": merge, "timed_out": timed_out}
+
+
+def _check(result: dict) -> None:
+    if result["error"]:
+        raise EvaluationError(f"evaluation: {result['error'][:300]}")
 
 
 def _ran(output: str) -> bool:
@@ -61,63 +135,7 @@ def _ran(output: str) -> bool:
     return parsed["passed"] + parsed["failed"] > 0
 
 
-def score(client, images, settings: Settings, dataset, task, features: list[int], condition: str,
-          patches: list[str]) -> dict:  # fmt: skip
-    """Test the outcome of one run.
-
-    ``patches`` holds one patch per room. Two rooms are combined and tested by ``test_merged``, one
-    room with two people by ``test_solo``, a pilot run (one feature) by ``run_patch_test``."""
-    global _backend
-    evaluator = upstream.load_evaluator()
-    _backend = backend = Backend(client, images, settings)
-    common = {"timeout": settings.eval_timeout_s, "backend": "docker", "dataset_dir": dataset}
-    started = time.monotonic()
-    combine = None
-    if len(features) == 1:
-        one = evaluator.run_patch_test(task.repo, task.number, features[0], patches[0] or "\n", **common)
-        # An empty patch is reported as an error there; for us it is a request nobody worked on.
-        result = {"error": None if not patches[0] else one["error"]}
-        tests = [{"passed": one["passed"], "output": one["output"]}]
-    elif condition == SEPARATE:
-        result = evaluator.test_merged(task.repo, task.number, *features, *patches, **common)
-        tests = _two(result)
-        combine = {
-            "status": result["merge"]["status"],
-            "strategy": result["merge"]["strategy"],
-            "applied": [result["apply_status"][a] for a in ("agent1", "agent2")],
-            "seconds": backend.combine_seconds(),
-        }
-    elif condition in (SERIAL, PARALLEL):
-        result = evaluator.test_solo(task.repo, task.number, *features, patches[0], **common)
-        tests = _two(result)
-    else:
-        raise ValueError(condition)
-    if result["error"]:
-        raise EvaluationError(f"evaluation: {result['error'][:300]}")
-    timed_out = backend.timed_out
-
-    combined = combine is None or combine["status"] in ("clean", "identical")
-    for feature, test in zip(features, tests, strict=True):
-        test["feature"] = feature
-        test["ran"] = _ran(test["output"])
-        if not test["passed"] and not test["ran"] and combined and any(patches):
-            # No test result at all: broken by the patch, or by the machine? The reference
-            # solution, tested now in the same way, tells.
-            control = evaluator.run_patch_test(task.repo, task.number, feature, None, **common)
-            if not control["passed"]:
-                raise EvaluationError(f"the reference solution of feature {feature} fails here too")
-            test["control_passed"] = True
-    return {
-        "tests": tests,
-        "both_passed": all(t["passed"] for t in tests),
-        "combine": combine,
-        "timed_out": timed_out,
-        "seconds": round(time.monotonic() - started, 3),
-    }
-
-
 def _two(result: dict) -> list[dict]:
-    return [
-        {"passed": result[k]["passed"], "output": result[k]["test_output"]}
-        for k in ("feature1", "feature2")
-    ]
+    # For identical patches the evaluator returns the output under another name.
+    both = (result["feature1"], result["feature2"])
+    return [{"passed": f["passed"], "output": f.get("test_output", f.get("output", ""))} for f in both]

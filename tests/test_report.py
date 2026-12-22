@@ -12,22 +12,25 @@ CONFIG = {
     "cooperbench": "5" * 40,
     "pair_list": "c" * 64,
     "repetitions": 5,
-    "options": {"b_delay_s": 30.0, "time_limit_s": 3600.0, "step_limit": 0},
+    "b_delay_s": 30.0,
+    "options": {"time_limit_s": 3600.0, "step_limit": 0},
     "mock": "",
 }
-TRIED = {"pairs": 40, "eligible": 9}
+TRIED = {"pairs_offered": 50, "pairs_tried": 40, "pairs_left": 9}
 
 
 def result(key: tuple, passed: bool, seconds: float | None = 100.0, error: str = "") -> dict:
     task, a, b, condition, _ = key
-    person = {"seconds": seconds, "stop_reason": "finished" if seconds else "time_limit"}
-    combine = {"status": "clean" if passed else "conflicts", "seconds": 1.5}
+    person = {"stop_reason": "finished" if seconds else "time_limit"}
+    merge = {"status": "conflicts", "seconds": 1.5, "passed_as_merged": False}
+    separate = condition == "separate"
     return {
         "key": ["run", *key], "task": task, "features": [a, b], "condition": condition,
         "passed": passed, "harness_error": error, "image": "sha256:1",
-        "people": {"A": person, "B": person}, "both_finished_s": seconds, "confirmations": [],
+        "people": {"A": person, "B": person}, "both_finished_s": seconds, "a_finished_s": 40.0,
+        "overlap": a == 1, "b_joined_a_turn": condition == "serial", "confirmations": [],
         "questions": [], "config": digest(CONFIG), "harness": "h",
-        "combine": combine if condition == "separate" else None,
+        "merge": merge if separate else None, "resolution": person if separate else None,
         "tokens": {"input": 1000, "output": 10, "unreported": 0},
         "concurrency": {"refused_writes": {"changed": 1}, "lock_waits": 2, "lock_wait_ms": 1500.0},
     }  # fmt: skip
@@ -54,7 +57,7 @@ def test_verdict_sentences():
     assert "serial passed more pairs than separate: its lowest repetition (4) is above the highest of separate (3)." in text
     assert "parallel and separate are not distinguishable: their repetitions overlap (3-5 and 2-3)." in text
     assert "parallel and serial are not distinguishable" in text
-    assert "40 possible, 9 with both features solvable alone, 6 kept" in text
+    assert "40 tried (of 50 candidates), 9 left with both features solvable alone, 6 kept" in text
 
 
 def test_a_worse_parallel_is_reported_as_it_is():
@@ -71,19 +74,48 @@ def test_no_verdict_while_runs_are_missing_or_only_harness_errors_exist():
 
 
 def test_too_few_repetitions_or_pairs_give_no_comparison():
-    assert "No verdict:** 3 repetitions" in build([r for r in rows(WINS) if r["key"][5] < 4], {**CONFIG, "repetitions": 3})
+    assert "No verdict:** 3 repetition(s)" in build([r for r in rows(WINS) if r["key"][5] < 4], {**CONFIG, "repetitions": 3})
     few = build([r for r in rows(WINS) if r["task"] in ("a_task/task0", "a_task/task1")], pairs=PAIRS[:2])
     assert "No comparison." in few and "Only 2 pairs were left" in few and "## Pilot section" in few
     assert "| separate |" not in few and "distinguishable" not in few
 
 
-def test_unanswered_requests_count_as_longer_than_answered_ones():
+def test_separate_shows_both_numbers_and_the_conflicts():
     data = rows(WINS)
-    for n, row in enumerate(r for r in data if r["condition"] == "serial"):
-        if n % 3:  # two of three not answered
-            row["both_finished_s"] = None
-    assert "| serial | 30 | not reached | 100.0 | 100.0 |" in build(data)
-    assert report._seconds([10, None, 20]) == "20.0"
+    for row in data:  # in the first repetition one merge is clean and passes as it is
+        if row["condition"] == "separate" and row["key"][5] == 1 and row["task"] == "a_task/task0":
+            row["merge"], row["resolution"] = {"status": "clean", "seconds": 1, "passed_as_merged": True}, None
+    text = build(data)
+    assert "| separate, before conflicts were resolved | 1 0 0 0 0 | 0 | 0 | 1 |" in text
+    assert "Merges that conflicted, per repetition: 5 6 6 6 6 of 6." in text
+    assert "clean 1, conflicts 29 | finished 29 |" in text
+    assert "| serial | 30 | 30 of 30 | 30 |" in text
+
+
+def set_times(data: list[dict], medians: dict[str, list[float | None]]) -> list[dict]:
+    for row in data:
+        row["both_finished_s"] = medians[row["condition"]][row["key"][5] - 1]
+    return data
+
+
+def test_faster_needs_every_repetition_below_every_repetition():
+    data = set_times(rows(WINS), {"separate": [90, 95, 99, 91, 92], "serial": [100, 120, 130, 110, 105],
+                                  "parallel": [70, 80, 90, 60, 75]})  # fmt: skip
+    text = build(data)
+    assert "| parallel | 70.0 80.0 90.0 60.0 75.0 | 60.0 | 75.0 | 90.0 |" in text
+    assert ("Both finished: parallel was faster than serial: its slowest repetition (90.0) is below the fastest "
+            "of serial (100.0).") in text  # fmt: skip
+    assert "Both finished: parallel and separate are not distinguishable (60.0 to 90.0 and 90.0 to 99.0)." in text
+    assert "Both finished: separate was faster than serial" in text
+    assert "A finished: parallel and serial are not distinguishable (40.0 to 40.0 and 40.0 to 40.0)." in text
+
+
+def test_unfinished_requests_count_as_longer_than_finished_ones():
+    assert report._time(report._middle([10, None, 20])) == "20.0"
+    data = set_times(rows(WINS), {"separate": [90] * 5, "serial": [None] * 5, "parallel": [80] * 5})
+    text = build(data)
+    assert "| serial | not reached not reached" in text
+    assert "parallel was faster than serial: its slowest repetition (80.0) is below the fastest of serial (not reached)" in text
 
 
 def test_mixing_is_refused():
