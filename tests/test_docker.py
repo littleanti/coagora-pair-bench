@@ -100,6 +100,19 @@ def test_a_newer_copy_of_the_project_is_found_and_tested(work, monkeypatch):
     assert installs == [] and hiding.judge(client, images, settings, dataset, task, 2, copies)[0] is None
 
 
+def test_a_large_change_is_scored(work):
+    """CooperBench alone cannot take a patch of more than about 98 KB: it writes it with one argument."""
+    prepared, task = cli._prepared(work), upstream.Task(work / "cooperbench/dataset", TASK)
+    images = {task.image: prepared["images"][task.image]["id"]}
+    settings, client = Settings(model_profile=cli.MOCK_PROFILE, work_id=cli.work_id(work)), containers.connect()
+    lines = [f"+line {n} with 'quotes' and naïve $letters" for n in range(8000)]
+    head = "diff --git a/big.txt b/big.txt\nnew file mode 100644\n--- /dev/null\n+++ b/big.txt\n"
+    big = head + f"@@ -0,0 +1,{len(lines)} @@\n" + "\n".join(lines) + "\n"
+    assert len(big) > 300_000
+    for patch, passes in ((task.reference(1).rstrip("\n") + "\n" + big, True), (big, False)):
+        assert evaluate.trial(client, images, settings, work / "cooperbench/dataset", task, 1, patch)["passed"] is passes
+
+
 def test_a_change_that_needs_a_new_package_fails_and_one_can_see_why(work):
     """Without a network it cannot be installed. The same solution without the package passes."""
     prepared, task = cli._prepared(work), upstream.Task(work / "cooperbench/dataset", TASK)

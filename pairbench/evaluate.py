@@ -25,6 +25,8 @@ TRIES = 3
 #: was not installed is written down: a change that needs a new package fails, and one can see why.
 OFFLINE_DIR = "/opt/pairbench-offline"
 _LOG = f"{OFFLINE_DIR}/log"
+#: Linux takes no single argument of 128 KiB or more.
+_LONGEST_ARGUMENT = 1 << 17
 _INSTALLER = f"""#!/bin/sh
 name=${{0##*/}}
 note() {{ echo "offline: $*"; echo "$*" >> {_LOG}; }}
@@ -71,6 +73,10 @@ class Backend:
             """CooperBench's own waits for the command even after its time limit."""
 
             def exec(self, *args: str):
+                if args[:2] == ("bash", "-c") and len(args[2].encode()) >= _LONGEST_ARGUMENT:
+                    # CooperBench writes a patch with a command that contains it.
+                    containers.put(self._container, OFFLINE_DIR, {"command": args[2].encode()})
+                    args = ("bash", f"{OFFLINE_DIR}/command")
                 expired, restarted = threading.Event(), threading.Event()
 
                 def stop() -> None:  # ends every process of the command; the files stay
