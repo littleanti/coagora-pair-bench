@@ -5,8 +5,10 @@ from __future__ import annotations
 import datetime
 import hashlib
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 from pairbench import collect, containers, evaluate, store
@@ -62,7 +64,7 @@ def source_hash() -> str:
 class Lab:
     """Everything a run needs besides its own key."""
 
-    client: object
+    client: Any
     dataset: Path
     prepared: dict
     settings: Settings
@@ -72,14 +74,14 @@ class Lab:
     config: dict
     mock: str = ""
     max_attempts: int = 3
-    say: object = print
+    say: Callable[[str], None] = print
     harness: str = field(default_factory=source_hash)
 
     def open(self) -> list[dict]:
         """Bind the folder to this configuration, or refuse; returns the rows so far."""
         path = self.folder / "config.json"
         if not path.exists():
-            store.write_new(path, self.config)
+            store.write(path, self.config)
         check_same(read_config(self.folder), self.config, f"results in {self.folder}")
         return self.rows()
 
@@ -144,6 +146,7 @@ class Lab:
             return
         patches = [patch for _, patch in done]
         row["patch_bytes"] = [len(p.encode()) for p in patches]
+        row["patch_is_utf8"] = all(result["patch_is_utf8"] for result, _ in done)
         images = {name: entry["id"] for name, entry in self.prepared["images"].items()}
         scored = evaluate.score(
             self.client, images, self.settings, self.dataset, task, features, condition, patches

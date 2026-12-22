@@ -39,11 +39,14 @@ def read(path: Path) -> tuple[list[dict], int]:
     return rows, broken
 
 
-def write_new(path: Path, value: object) -> None:
-    """Write a file that must not exist yet, completely or not at all."""
+def write(path: Path, value: object, new: bool = True) -> None:
+    """Write a file completely or not at all; ``new``: it must not exist yet."""
     path.parent.mkdir(parents=True, exist_ok=True)
     part = path.with_name(path.name + ".part")
     part.write_text(json.dumps(value, ensure_ascii=False, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    if not new:
+        os.replace(part, path)
+        return
     try:
         os.link(part, path)
     except FileExistsError:

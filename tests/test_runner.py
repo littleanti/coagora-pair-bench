@@ -58,7 +58,7 @@ def work(tmp_path, monkeypatch):
                 for p in job["people"]
             }  # fmt: skip
             tokens = {"calls": 2, "input": 100, "cached": 0, "output": 5, "unreported": 0}
-            done.append(({"failure": "", "people": people, "confirmations": [], "questions": [],
+            done.append(({"failure": "", "patch_is_utf8": True, "people": people, "confirmations": [], "questions": [],
                           "tokens": tokens, "model_failures": []}, "diff"))  # fmt: skip
         return done
 

@@ -74,11 +74,15 @@ def put(container, folder: str, files: dict[str, bytes]) -> None:
 
 
 def sh(container, command: str) -> str:
+    return sh_bytes(container, command).decode("utf-8", "replace")
+
+
+def sh_bytes(container, command: str) -> bytes:
     code, output = container.exec_run(["sh", "-c", command], demux=True)
     if code != 0:
         error = ((output[1] or b"") + (output[0] or b"")).decode("utf-8", "replace")
         raise RoomError(f"a command in the container failed: {error.strip()[-300:]}")
-    return (output[0] or b"").decode("utf-8", "replace")
+    return output[0] or b""
 
 
 class RoomContainer:
@@ -165,7 +169,7 @@ class RoomContainer:
     def finish(self, keep: Path) -> tuple[dict, str]:
         """``(driver result, patch)``; the room's files go to ``keep``, scrubbed."""
         after = sh(self.container, _TREE).strip()
-        patch = sh(self.container, f"cd {REPO} && git diff --binary --no-color --no-ext-diff {self.before} {after}")
+        raw_patch = sh_bytes(self.container, f"cd {REPO} && git diff --binary --no-color --no-ext-diff {self.before} {after}")
         stream, _ = self.container.get_archive(OUT_DIR)
         archive = io.BytesIO(b"".join(stream))
         result = {}
@@ -176,17 +180,21 @@ class RoomContainer:
                 name = Path(member.name).relative_to("out")
                 if ".." in name.parts:
                     continue
-                content = tar.extractfile(member).read()
+                source = tar.extractfile(member)
+                content = source.read() if source else b""
                 text = driver.scrub(content.decode("utf-8", "surrogateescape"), self.access)
                 target = keep / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(text.encode("utf-8", "surrogateescape"))
                 if name.as_posix() == "driver.json":
                     result = json.loads(text)
-        patch = driver.scrub(patch, self.access)
-        (keep / "patch.diff").write_text(patch, encoding="utf-8", newline="\n")
         if not result:
             raise RoomError("the driver left no result")
+        # The evaluator takes patches as text. Bytes that are not UTF-8 are lost there, so say it.
+        patch = raw_patch.decode("utf-8", "replace")
+        result["patch_is_utf8"] = patch.encode() == raw_patch
+        patch = driver.scrub(patch, self.access)
+        (keep / "patch.diff").write_text(patch, encoding="utf-8", newline="\n")
         return result, patch
 
     def remove(self) -> None:

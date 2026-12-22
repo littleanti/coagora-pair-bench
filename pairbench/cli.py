@@ -81,8 +81,7 @@ def prepare(args) -> None:
         # Keep what earlier results depend on: images prepared before stay pinned as they were.
         old = _json(path, "")
         prepared["images"] = {**old["images"], **images}
-        path.unlink()
-    store.write_new(path, prepared)
+    store.write(path, prepared, new=False)
     count = sum(map(len, features.values()))
     print(f"{len(features)} tasks, {count} features, {len(upstream.pairs_of(features))} possible pairs")
     print("disk space used by Docker: docker system df")
@@ -174,7 +173,7 @@ def select(args) -> None:
             "pilot": {k: v for k, v in config.items() if k != "features"},
         }
     )
-    store.write_new(folder / "pairs.json", frozen)
+    store.write(folder / "pairs.json", frozen)
     tried = frozen["tried"]
     print(f"tried {tried['features']} features, {tried['features_solvable']} solvable alone")
     print(f"{tried['pairs']} possible pairs, {tried['eligible']} eligible, {tried['kept']} kept")
@@ -217,7 +216,7 @@ def make_report(args) -> None:
     report.check_rows(pilot_rows, digest(pilot_config))
     frozen = _json(folder / "pairs.json", "run 'pairbench select' first")
     pairs = plan.check_frozen(frozen, allow_few=True)
-    config, rows = None, []
+    rows: list[dict] = []
     if (folder / "run" / "config.json").is_file():
         config = runner.read_config(folder / "run")
         rows, _ = store.read(folder / "run" / "results.jsonl")

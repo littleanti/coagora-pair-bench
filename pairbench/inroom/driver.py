@@ -34,6 +34,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 FINISHED = "finished"
@@ -586,7 +587,7 @@ class Session:
         )
         self.lock = threading.RLock()
         self.changed = threading.Condition(self.lock)
-        self.room: Room | None = None
+        self.room: Any = None  # a Room once open() has started it
         self.people: list[Person] = []
         self.answers: dict[str, dict] = {}
         self.start = 0.0
@@ -646,11 +647,11 @@ class Session:
         """Fixed answers, the same in every condition: approve once, and one fixed sentence."""
         policy = self.job["answers"]
         with self.lock:
-            todo = [("confirms", c) for c in self.watcher.confirms.values()]
-            todo += [("questions", q) for q in self.watcher.questions.values()]
+            asked = [("confirms", c) for c in self.watcher.confirms.values()]
+            asked += [("questions", q) for q in self.watcher.questions.values()]
             todo = [
                 (kind, item, self.watcher.owner(item))
-                for kind, item in todo
+                for kind, item in asked
                 if str(item["id"]) not in self.answers and now - item["seen"] >= policy["delay_s"]
             ]
         for kind, item, name in todo:

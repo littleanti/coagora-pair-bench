@@ -111,6 +111,6 @@ def load_evaluator(folder: Path | None = None):
         package = types.ModuleType(name)
         package.__path__ = [str(source.joinpath(*name.split(".")[1:]))]
         sys.modules[name] = package
-    sys.modules["cooperbench.eval.backends"].get_backend = evaluate.current_backend
+    setattr(sys.modules["cooperbench.eval.backends"], "get_backend", evaluate.current_backend)
     importlib.import_module("cooperbench.utils")
     return importlib.import_module("cooperbench.eval.sandbox")

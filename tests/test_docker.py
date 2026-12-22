@@ -38,7 +38,7 @@ def run_pairs(work: Path, mock: str, pairs: list[tuple[int, int]], *more: str) -
         "pairs": [{"task": TASK, "features": list(p)} for p in pairs],
         "pilot": {k: v for k, v in config.items() if k != "features"},
     }
-    store.write_new(folder / "pairs.json", plan.freeze(body))
+    store.write(folder / "pairs.json", plan.freeze(body))
     assert cli.main(["run", *base, "--repetitions", "1", "--allow-few-pairs"]) == 0
     rows = store.read(folder / "run" / "results.jsonl")[0]
     assert [r["harness_error"] for r in rows] == [""] * len(rows)

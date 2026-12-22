@@ -108,6 +108,7 @@ appended to. `work/*/raw/` keeps each attempt's patch, test output, room log and
 | `tokens` | as counted by the model server, over all calls; `unreported` calls came without a count |
 | `confirmations`, `questions` | what was asked and what was answered |
 | `concurrency` | refused writes, lock waits (the tool records them only in `parallel`) |
+| `patch_is_utf8` | `false`: the patch had other bytes, which CooperBench's evaluator cannot take; look at it by hand |
 | `harness_error` | why this attempt says nothing; it is not counted and is run again |
 
 A request is answered when a final answer of the agent names it (`detail`: `claimed`). If the agent
@@ -126,8 +127,10 @@ finishes without naming it, the end of that run counts (`run_end`).
 The tool never gets them. Inside the container it talks to a small relay on the loopback interface,
 with a dummy key and the public label as model name; the relay puts in the real values. It receives
 them over the standard input of `docker exec`, so they are in no file, environment variable, command
-line or `docker inspect` output, and a command that the agent runs cannot print them. Everything
-collected from a container is searched for the values and cleaned as a second line of defence.
+line or `docker inspect` output, and commands such as `env` or reading the tool's configuration do
+not show them. This guards against accidents, not against an agent that sets out to read another
+process's memory: the relay runs in the same container. Everything collected from a container is
+searched for the values and cleaned as a second line of defence.
 
 ## Limits
 
