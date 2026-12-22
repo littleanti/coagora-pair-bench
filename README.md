@@ -35,6 +35,9 @@ read -rs AGENT_CLI_API_KEY; export AGENT_CLI_API_KEY     # not in the shell hist
 export AGENT_CLI_BASE_URL=...  AGENT_CLI_MODEL=...
 ```
 
+The harness itself talks to the model server, so the address is the one that works on this machine
+(`localhost` included).
+
 `profile.json` describes the model to the tool (an entry of its `models.json`), for example
 
 ```json
@@ -59,7 +62,8 @@ features and two more for each that passed. Choose `--time-limit` before the pil
 on the pilot's settings. The pilot prints how long a feature takes alone, which helps to choose
 B's delay: B should send while A's request is still being worked on.
 
-With `pilot --first N` and `select --first N` only the first N candidate pairs are tried. If more
+`prepare` also searches each image for solutions and hidden tests (see below) and names the tasks
+it leaves out. With `pilot --first N` and `select --first N` only the first N candidate pairs are tried. If more
 pairs are left than there is time for, `select --pairs N` keeps N, spread over repositories.
 
 For disk space, compare `docker system df` before and after `prepare --task <one task>` and
@@ -85,9 +89,21 @@ experiment. Confirmations are approved after 2 seconds, questions get one fixed 
 (`--step-limit`, off by default) counts model calls per turn. At the time limit the agents are
 stopped at once and the code is tested as it is.
 
+**No answers in the room.** CooperBench's images hold the project's whole git history, later commits
+with the features and their tests included. A room gets a repository with a single commit, the
+starting state, in every condition and in the pilot. It has no network: its container has only the
+loopback interface, and model calls leave through the container's own stdin and stdout, to the model
+server and nowhere else. So an agent cannot install packages either. `prepare` searches what is left
+of each image: every file, archive and git object. If one place holds at least half of the lines
+that a solution or a hidden test adds (`SHARE` in `pairbench/hiding.py`; lines shorter than 12
+characters or already in the starting state do not count), the task is left out and named in the
+pair list and the report. Compiled code is not recognised.
+
 **Choosing pairs.** Candidates are tried in the order of the subset file. Each feature is tried
 alone; one that fails is dropped, one that passes is tried twice more and is solvable alone with at
-least 2 passes of 3. A pair is kept if both features are. The rule is fixed (`RULE` in
+least 2 passes of 3. A pair is kept if both features are. If fewer than 6 of the 50 are left, `select` adds
+CooperBench's other pairs of the same features (146 in all); they need no further runs. The rule is
+fixed (`RULE` in
 `pairbench/plan.py`) and does not look at paired results: `select` refuses to run once there are
 any. The numbers tried, dropped and kept go into the list, which carries its own hash. `run` refuses
 a list that was edited, or one with fewer than 6 pairs unless `--allow-few-pairs` is given.
@@ -158,19 +174,15 @@ appended to. `work/*/raw/` keeps each attempt's patch, test output, room log and
 
 ## The address and the key
 
-The tool never gets them. Inside the container it talks to a small relay on the loopback interface,
-with a dummy key and the public label as model name; the relay puts in the real values. It receives
-them over the standard input of `docker exec`, so they are in no file, environment variable, command
-line or `docker inspect` output, and commands such as `env` or reading the tool's configuration do
-not show them. This guards against accidents, not against an agent that sets out to read another
-process's memory: the relay runs in the same container. Everything collected from a container is
+They never enter a container. The tool gets a loopback address, a dummy key and the public label as
+model name; a relay in the harness puts in the real values. Everything collected from a container is
 searched for the values and cleaned as a second line of defence.
 
 ## Limits
 
 - Reference changes of CooperBench's pairs mostly conflict (499 of 652 pairs), which is hard on
   `separate`; hence the resolving step. Keeping only features that one agent solves alone favours it.
-- The agent has network access and could look up the original project. This is the same in all conditions.
+- The model may know the original projects from its training. This is the same in all conditions.
 - Two rooms get twice the memory and processor share of one room, as two people with two machines would.
 - Times include the model server's load at that moment; do not use the server for anything else meanwhile.
 - One harness at a time per machine if times matter.

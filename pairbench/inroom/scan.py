@@ -79,8 +79,8 @@ def search(texts: dict[str, list[str]], places: Iterator[tuple[str, bytes]]) -> 
     for place, content in places:
         for part in unpacked(content):
             # In a tar file or a program, text borders on zero bytes instead of line ends.
-            lines = part.replace(b"\0", b"\n").splitlines()
-            found = wanted.keys() & {line.strip() for line in lines}
+            borders = part.replace(b"\0", b"\n")
+            found = wanted.keys() & {line.strip() for line in borders.splitlines()}
             counts: dict[str, int] = {}
             for name in (name for line in found for name in wanted[line]):
                 counts[name] = counts.get(name, 0) + 1
