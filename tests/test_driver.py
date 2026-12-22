@@ -10,7 +10,7 @@ import pytest
 from local import ACCESS, FAKE_ROOM, drive, job_for, model_server
 
 from pairbench.inroom.driver import Watcher
-from pairbench.relay import Relay, RelayError, scrub
+from pairbench.relay import Relay, RelayError, owner_of, scrub
 
 
 def person_a(tmp_path, scenario: str, **over) -> dict:
@@ -208,12 +208,46 @@ def test_whose_trouble_a_failed_turn_is_follows_from_its_own_error(error, broken
 
 def test_the_relay_remembers_broken_connections_for_as_long_as_asked():
     relay = Relay(model_server({}), "label")
-    relay._failed("connection failed (X)")
-    relay._failed("HTTP 503")  # the tool's own error text says this one
+    relay._over("", "connection failed (X)")
+    relay._over("", "HTTP 503")  # the tool's own error text says this one
     assert relay.outage(5) == "connection failed (X)"
     time.sleep(0.05)
     assert relay.outage(0.01) == ""
-    assert relay.counts()["model_failures"] == ["connection failed (X)", "HTTP 503"]
+    for _ in range(30):
+        relay._over("", "HTTP 429")
+    counts = relay.counts()
+    assert counts["model_failure_count"] == 32 and counts["model_failures"] == ["HTTP 429"] * 20
+
+
+@pytest.mark.parametrize(
+    ("latest", "ends"),
+    [
+        ({}, ["time_limit", "time_limit"]),
+        ({"alder": "", "birch": "HTTP 429"}, ["time_limit", "harness_error"]),  # each turn for itself
+        ({"alder": "HTTP 429", "birch": ""}, ["harness_error", "time_limit"]),
+        ({"": "connection failed (X)"}, ["harness_error", "harness_error"]),  # one turn holds both
+        ({"cedar": "HTTP 429"}, ["time_limit", "time_limit"]),
+    ],
+)
+def test_whose_latest_call_failed_at_the_time_limit(latest, ends):
+    watcher = Watcher(["alder", "birch"], True)
+    for turn, name in (("t-1", "alder"), ("t-2", "birch")):
+        watcher.feed("scope_start", json.dumps({"kind": "turn", "task_id": turn, "agent": f"turn · {name}"}), 1.0)
+    watcher.cut("time_limit", 9.0, "", latest)
+    assert [watcher.verdicts[n]["stop_reason"] for n in ("alder", "birch")] == ends
+
+
+def test_a_request_that_was_answered_stays_finished_whatever_the_server_does():
+    watcher = serial(("worker_state", {"busy": True}), ("user_message", {"author": "alder"}), final("alder"))
+    watcher.cut("time_limit", 9.0, "", {"": "HTTP 429"})
+    assert watcher.verdicts["alder"]["stop_reason"] == "finished"
+
+
+def test_the_owner_of_a_call_is_the_name_in_its_last_block():
+    old, new = "## Your turn\n[alder]: \"x\"", "## Your turn\nSeveral people.\n[birch]: \"see [cedar]\""
+    messages = [{"content": old}, {"content": f"{new}\nmore"}]
+    assert owner_of(json.dumps({"messages": messages}).encode()) == "birch"
+    assert owner_of(json.dumps({"messages": [{"content": "[alder]: hello"}]}).encode()) == ""
 
 
 def test_everyday_words_stay_in_what_comes_out_of_a_room():

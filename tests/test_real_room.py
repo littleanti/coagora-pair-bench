@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import os
 import subprocess
 import time
@@ -10,6 +11,7 @@ import pytest
 from local import ACCESS, PARALLEL, SERIAL, drive, job_for, model_server
 
 from pairbench import collect, mock_model, store
+from pairbench.relay import owner_of
 
 TOOL = os.environ.get("PAIRBENCH_TOOL")
 pytestmark = pytest.mark.skipif(not TOOL, reason="set PAIRBENCH_TOOL to an agent-cli executable")
@@ -101,6 +103,65 @@ def test_work_stops_at_the_time_limit(tmp_path):
     assert 5 < len((tmp_path / "repo" / "a.txt").read_text().split()) < 40
 
 
+def server_trouble(monkeypatch, when) -> list[str]:
+    """``when(owner, number of this owner's call, body)`` gives ``"429"``, ``"drop"`` or ``""`` (answer)."""
+    answer, calls = mock_model.Handler.do_POST, []
+
+    def do_post(self) -> None:
+        raw = self.rfile.read(int(self.headers["Content-Length"]))
+        owner = owner_of(raw)
+        calls.append(owner)
+        trouble = when(owner, calls.count(owner), raw)
+        if trouble == "429":
+            self.send_response(429)
+            self.send_header("Retry-After", "1")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif not trouble:
+            self.rfile = io.BytesIO(raw)
+            answer(self)
+        self.close_connection = True
+
+    monkeypatch.setattr(mock_model.Handler, "do_POST", do_post)
+    return calls
+
+
+@pytest.mark.parametrize("trouble", ["429", "drop"])
+@pytest.mark.parametrize("case", ["one person", SERIAL, PARALLEL])
+def test_a_server_that_fails_until_the_time_limit_says_nothing_about_the_request(tmp_path, case, trouble, monkeypatch):
+    """The tool repeats the call for minutes and says nothing. Only the request that this hits is concerned."""
+    names, hit = ["alder", "birch"][: 1 if case == "one person" else 2], "birch" if case == PARALLEL else ""
+    calls = server_trouble(monkeypatch, lambda owner, n, raw: trouble if owner == hit and n > 1 else "")
+    slow = [shell(f"sleep 0.5; echo {n} >> alder.txt") for n in range(40)]
+    access = model_server({"alder": slow if case == PARALLEL else steps("alder"), "birch": steps("birch")})
+    condition = PARALLEL if case == PARALLEL else SERIAL
+    job = job_for(tmp_path, None, condition, people=len(names), tool=TOOL, time_limit_s=7)
+    result = drive(tmp_path, job, access)
+    ends = {role: (p["stop_reason"], p["detail"]) for role, p in result["people"].items()}
+    what = "HTTP 429" if trouble == "429" else "connection failed (RemoteDisconnected)"
+    lost = ("harness_error", f"model server: {what}, still at the time limit")
+    expected = {"A": ("time_limit", ""), "B": lost} if case == PARALLEL else dict.fromkeys(ends, lost)
+    assert ends == expected and len(ends) == len(names) and calls.count(hit) > 3
+    assert result["model_failure_count"] >= 3
+
+
+def test_a_server_that_fails_and_then_answers_leaves_a_result(tmp_path, monkeypatch):
+    server_trouble(monkeypatch, lambda owner, n, raw: "429" if n in (2, 3) else "")
+    access = model_server({"alder": [*steps("alder", 2), shell("sleep 30")]})
+    result = drive(tmp_path, job_for(tmp_path, None, people=1, tool=TOOL, time_limit_s=8), access)
+    assert result["people"]["A"]["stop_reason"] == "time_limit" and result["model_failure_count"] == 2
+
+
+def test_a_server_that_fails_during_the_further_request(tmp_path, monkeypatch):
+    server_trouble(monkeypatch, lambda owner, n, raw: "429" if b"Please resolve" in raw else "")
+    further = {"head": "Please resolve", "steps": [shell("true")]}
+    access = model_server({"alder": steps("alder", 1)}, further=further)
+    more = {"text": "Please resolve the conflicts.", "limit_s": 4}
+    result = drive(tmp_path, job_for(tmp_path, None, people=1, tool=TOOL), access, more=more)
+    assert result["people"]["A"]["stop_reason"] == "finished"
+    assert result["further"]["A"]["stop_reason"] == "harness_error", result
+
+
 def test_question_is_answered(tmp_path):
     ask = {"op": {"action": "ask", "question": "Which name?"}}
     access = model_server({"alder": [ask, shell("sleep 1")]})
@@ -113,6 +174,7 @@ def test_late_request_opens_its_own_turn(tmp_path):
     access = model_server({"alder": steps("alder", 1), "birch": steps("birch", 1)})
     people = drive(tmp_path, job_for(tmp_path, None, SERIAL, tool=TOOL, delay=4), access)["people"]
     assert people["B"]["turn"] != people["A"]["turn"] and people["A"]["ended_s"] < people["B"]["sent_s"]
+    assert 3.5 < people["B"]["sent_s"] - people["A"]["sent_s"] < 4.5
 
 
 def test_further_request(tmp_path):

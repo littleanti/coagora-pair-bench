@@ -80,6 +80,18 @@ def read_usage(line: bytes, seen: dict[str, int]) -> None:
             seen[name] = max(seen.get(name, 0), value)
 
 
+_TURN = b"## Your turn\\n"
+_NAME = re.compile(rb"\[([^\]\\]+)\]")
+
+
+def owner_of(raw: bytes) -> str:
+    """Whose turn makes this call: in a parallel room the tool ends each call of a turn with a block that
+    names the person. ``""`` where there is one turn at a time, and for a turn's helpers."""
+    _, found, block = raw.rpartition(_TURN)
+    name = _NAME.search(block) if found else None
+    return name[1].decode("utf-8", "replace") if name else ""
+
+
 class Relay:
     """HTTP server without a port of its own: :meth:`serve` gives it one connection from a room."""
 
@@ -88,6 +100,8 @@ class Relay:
         self.label = label
         self.usage = {"calls": 0, "input": 0, "cached": 0, "output": 0, "unreported": 0}
         self.failures: list[tuple[float, str]] = []
+        #: By owner of the turn: how its latest call that is over failed at the server, "" if it did not.
+        self.latest: dict[str, str] = {}
         self._lock = threading.Lock()
         relay = self
 
@@ -102,6 +116,9 @@ class Relay:
             def do_GET(self) -> None:
                 if self.path.startswith("/outage?"):  # asked by the driver
                     self._json(relay.outage(float(parse_qs(urlsplit(self.path).query)["seconds"][0])))
+                elif self.path == "/latest":  # also by the driver
+                    with relay._lock:
+                        self._json(relay.latest)
                 elif self.path.rstrip("/").endswith("/models"):
                     # Checked against the real server in preflight(); the tool only sees the label.
                     self._json({"object": "list", "data": [{"id": relay.label, "object": "model"}]})
@@ -128,7 +145,12 @@ class Relay:
 
     def counts(self) -> dict:
         with self._lock:
-            return {"tokens": dict(self.usage), "model_failures": [what for _, what in self.failures[-20:]]}
+            failures = [what for _, what in self.failures]
+            return {
+                "tokens": dict(self.usage),
+                "model_failures": failures[-20:],
+                "model_failure_count": len(failures),
+            }
 
     # -- upstream ----------------------------------------------------------
 
@@ -175,9 +197,11 @@ class Relay:
         if ids and self.access["model"] not in ids:
             raise RelayError("the model server does not serve the requested model")
 
-    def _failed(self, what: str) -> None:
+    def _over(self, owner: str, failure: str = "") -> None:
         with self._lock:
-            self.failures.append((time.monotonic(), what))
+            self.latest[owner] = failure
+            if failure:
+                self.failures.append((time.monotonic(), failure))
 
     def outage(self, seconds: float) -> str:
         """The latest connection to the model server that failed in the last seconds, or ``""``."""
@@ -188,6 +212,7 @@ class Relay:
 
     def forward(self, handler: BaseHTTPRequestHandler) -> None:
         raw = handler.rfile.read(int(handler.headers.get("Content-Length") or 0))
+        owner = owner_of(raw)
         try:
             body = json.loads(raw)
             body["model"] = self.access["model"]
@@ -208,13 +233,13 @@ class Relay:
             conn.connect()
             _end_together(handler.connection, conn.sock, hung_up)
             conn.request("POST", self._path(handler.path), raw, {**headers, **self._auth()})
-            self._answer(handler, conn.getresponse(), seen)
+            self._over(owner, self._answer(handler, conn.getresponse(), seen))
         except _Tool:
             pass  # it does not want the rest (a stopped turn)
         except (OSError, http.client.HTTPException) as e:
             # The connection closes without an end: the tool sees what it would see without us.
             if not hung_up.is_set():
-                self._failed(f"connection failed ({type(e).__name__})")
+                self._over(owner, f"connection failed ({type(e).__name__})")
         finally:
             conn.close()
             with self._lock:
@@ -222,12 +247,11 @@ class Relay:
                 for name, value in seen.items():
                     self.usage[name] += value
 
-    def _answer(self, handler: BaseHTTPRequestHandler, answer, seen: dict[str, int]) -> None:
-        """Pass on each line as it comes, in chunks; the last chunk only if the answer is whole."""
+    def _answer(self, handler: BaseHTTPRequestHandler, answer, seen: dict[str, int]) -> str:
+        """Pass on each line as it comes, in chunks; the last chunk only if the answer is whole. Returns
+        the server's failure, if the answer is one."""
         good = answer.status == 200
         lines = answer if good else [scrub(answer.read().decode("utf-8", "replace"), self.access).encode()]
-        if answer.status in SERVER_TROUBLE or answer.status >= 500:
-            self._failed(f"HTTP {answer.status}")
         handler.send_response(answer.status)
         for name in ("Content-Type", "Retry-After"):
             if answer.getheader(name):
@@ -256,6 +280,8 @@ class Relay:
         if good and (answer.length or (answer.chunked and answer.chunk_left is not None)):
             raise http.client.IncompleteRead(b"")
         pass_on(b"0\r\n\r\n")
+        trouble = answer.status in SERVER_TROUBLE or answer.status >= 500
+        return f"HTTP {answer.status}" if trouble else ""
 
 
 class _Tool(Exception):

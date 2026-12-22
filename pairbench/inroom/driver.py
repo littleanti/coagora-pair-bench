@@ -236,9 +236,14 @@ class Watcher:
             wait = hold["unanswered"]
         return now - self.quiet_since >= wait
 
-    def cut(self, reason: str, t: float, detail: str) -> None:
+    def cut(self, reason: str, t: float, detail: str, latest: dict[str, str] | None = None) -> None:
         """The room is ended from outside: whatever is not over ends now, for this reason. What
-        the room still reports while it stops changes nothing any more."""
+        the room still reports while it stops changes nothing any more.
+
+        ``latest``: how the latest model call of each person's turn failed at the server (see Relay; ``""``
+        stands for turns that name nobody). A request that ends like this says nothing: the tool repeats
+        such a call for minutes, without a word in its events."""
+        latest = latest or {}
         running = {n for people in self._people.values() for n in people}
         if self.busy and not running:
             running = set(self._last_people)
@@ -248,6 +253,8 @@ class Watcher:
                 continue
             if name in self.named:
                 self._judge(name, FINISHED, t, "named")
+            elif failure := latest.get(name) or latest.get(""):
+                self._judge(name, HARNESS_ERROR, t, f"model server: {failure}, still at the time limit")
             else:
                 self._judge(name, reason, t, detail)
         self._closed = True
@@ -474,13 +481,19 @@ class Session:
             raise HarnessError(f"the room works {modes[found]}, not {modes[wanted]}")
 
     def _outage(self, since: float) -> str:
-        """The connection to the model server that failed since then, or ``""``; the relay knows."""
+        """The connection to the model server that failed since then, or ``""``."""
+        try:
+            return self._ask_relay(f"/outage?seconds={time.monotonic() - since:.3f}")
+        except HarnessError as e:
+            return str(e)
+
+    def _ask_relay(self, path: str):
         conn = http.client.HTTPConnection("127.0.0.1", self.model_port, timeout=20)
         try:
-            conn.request("GET", f"/outage?seconds={time.monotonic() - since:.3f}")
+            conn.request("GET", path)
             return json.loads(conn.getresponse().read())
         except (OSError, http.client.HTTPException, ValueError) as e:
-            return f"the way to it is broken ({type(e).__name__})"
+            raise HarnessError(f"the way out of the room is broken ({type(e).__name__})") from None
         finally:
             conn.close()
 
@@ -545,7 +558,7 @@ class Session:
             if lost:
                 raise HarnessError(f"lost connection to the room: {lost}")
             if now >= deadline:
-                self.watcher.cut(TIME_LIMIT, deadline, self._open_trays())
+                self.watcher.cut(TIME_LIMIT, deadline, self._open_trays(), self._ask_relay("/latest"))
                 self.room.stop_all()  # at once: nobody gets more time than the others
                 rest = time.monotonic() + self.job["rest_s"]
                 while self.watcher.busy and self.room.alive() and time.monotonic() < rest:
