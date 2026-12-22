@@ -64,13 +64,24 @@ def merge_script(repo: str, folder: str, base: str) -> str:
     return _MERGE.replace("BASE", base).replace("REPO", repo).replace("IN/", f"{folder}/")
 
 
+#: What docker-py raises when the daemon refuses, stalls or is gone (requests' errors are OSErrors).
+DOCKER_TROUBLE = (docker.errors.DockerException, OSError)
+
+
 class RoomError(Exception):
     """A container or the Docker daemon failed; says nothing about the tool."""
 
 
+def trouble(error: Exception) -> str:
+    return f"docker: {type(error).__name__}: {str(error)[:300]}"
+
+
 def connect():
-    client = docker.from_env(timeout=120)
-    client.ping()
+    try:
+        client = docker.from_env(timeout=120)
+        client.ping()
+    except DOCKER_TROUBLE as e:
+        raise RoomError(trouble(e)) from None
     return client
 
 
@@ -274,8 +285,8 @@ class RoomContainer:
             if self._socket is not None:
                 self._socket.close()
             self.container.remove(force=True, v=True)
-        except docker.errors.APIError:
-            pass
+        except DOCKER_TROUBLE:
+            pass  # the next start removes what this work folder left behind
 
 
 def session(client, image: str, volume: str, settings: Settings, jobs: list[dict], access: dict,
@@ -312,8 +323,8 @@ def session(client, image: str, volume: str, settings: Settings, jobs: list[dict
             room.end()
         results = [r.collect(k) for r, k in zip(rooms, keep, strict=True)]
         return Outcome(results, patches, merge, resolved)
-    except (docker.errors.DockerException, OSError) as e:
-        raise RoomError(driver.scrub(f"docker: {type(e).__name__}: {str(e)[:300]}", access)) from None
+    except DOCKER_TROUBLE as e:
+        raise RoomError(driver.scrub(trouble(e), access)) from None
     finally:
         for room in rooms:
             room.remove()

@@ -6,6 +6,7 @@ import json
 import types
 
 import pytest
+import requests
 
 from pairbench import cli, collect, containers, evaluate, runner, store, upstream
 from pairbench.settings import (
@@ -333,6 +334,28 @@ def test_an_evaluation_error_is_scored_again(monkeypatch):
     assert result["passed"] and result["tries"] == 3 and evaluator.calls == ["merged"] * 3
     with pytest.raises(evaluate.EvaluationError, match="no container"):
         scored(monkeypatch, Evaluator(passed=True, errors=3))
+
+
+def test_docker_trouble_while_scoring_is_an_evaluation_error(monkeypatch):
+    evaluator = Evaluator()
+
+    def stalled(*args, **kw):
+        evaluator.calls.append("merged")
+        raise requests.exceptions.ReadTimeout("timed out")
+
+    evaluator.test_merged = stalled
+    with pytest.raises(evaluate.EvaluationError, match="docker: ReadTimeout: timed out"):
+        scored(monkeypatch, evaluator)
+    assert evaluator.calls == ["merged"] * 3
+
+
+def test_docker_trouble_is_told_without_a_traceback(work, monkeypatch, capsys):
+    def stalled(*args, **kw):
+        raise requests.exceptions.ReadTimeout("timed out")
+
+    monkeypatch.setattr(containers, "leftovers", stalled)
+    assert call(work, "pilot") == 2
+    assert capsys.readouterr().err.startswith("pairbench: docker: ReadTimeout: timed out")
 
 
 def test_tests_that_never_ran_are_checked_with_the_reference_solution(monkeypatch):

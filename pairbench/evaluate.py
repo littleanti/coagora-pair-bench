@@ -68,9 +68,9 @@ def score(client, images, settings: Settings, dataset, task, features: list[int]
     for tries in range(1, TRIES + 1):
         try:
             scored = _score(client, images, settings, dataset, task, features, condition, patches, resolved)
-        except EvaluationError:
+        except (EvaluationError, *containers.DOCKER_TROUBLE) as e:
             if tries == TRIES:
-                raise
+                raise EvaluationError(str(e) if isinstance(e, EvaluationError) else containers.trouble(e)) from None
         else:
             break
     return {**scored, "tries": tries, "seconds": round(time.monotonic() - started, 3)}

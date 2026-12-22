@@ -8,6 +8,9 @@ import sys
 from pathlib import Path
 from statistics import median
 
+import docker
+import requests
+
 from pairbench import __version__, containers, plan, report, runner, store, toolbundle, upstream
 from pairbench.settings import Settings, UsageError, check_label, digest, read_access
 
@@ -313,6 +316,9 @@ def main(argv: list[str] | None = None) -> int:
         args.action(args)
     except (UsageError, containers.RoomError) as e:
         print(f"pairbench: {e}", file=sys.stderr)
+        return 2
+    except (docker.errors.DockerException, requests.exceptions.RequestException) as e:
+        print(f"pairbench: {containers.trouble(e)}; the same command goes on from here", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
         print("\nstopped; the same command goes on from here", file=sys.stderr)
