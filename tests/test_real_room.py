@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import time
 
 import pytest
 from local import ACCESS, PARALLEL, SERIAL, drive, job_for, model_server
@@ -61,6 +62,14 @@ def test_unanswered_confirmation_ends_at_the_time_limit(tmp_path):
     job["answers"]["confirms"] = None
     person = drive(tmp_path, job, access)["people"]["A"]
     assert person["stop_reason"] == "time_limit" and "c-" in person["detail"], person
+
+
+def test_work_stops_at_the_time_limit(tmp_path):
+    access = model_server({"alder": [shell("for i in $(seq 100); do echo $i >> a.txt; sleep 0.2; done")]})
+    started = time.monotonic()
+    person = drive(tmp_path, job_for(tmp_path, None, people=1, tool=TOOL, time_limit_s=4), access)["people"]["A"]
+    assert person["stop_reason"] == "time_limit" and time.monotonic() - started < 15
+    assert 5 < len((tmp_path / "repo" / "a.txt").read_text().split()) < 40
 
 
 def test_question_is_answered(tmp_path):

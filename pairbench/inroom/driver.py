@@ -217,6 +217,7 @@ class Relay:
                 headers[name] = handler.headers[name]
         with self._lock:
             self.usage["calls"] += 1
+            self.usage["unreported"] += 1  # until its token counts arrive
         handler.close_connection = True
         try:
             conn = self._connect(None)
@@ -233,12 +234,11 @@ class Relay:
             pass  # the tool hung up (a stopped run)
         finally:
             conn.close()
-            if answer.status == 200:
-                self._count(seen)
+            self._count(seen)
 
     def _count(self, seen: dict[str, int]) -> None:
         with self._lock:
-            self.usage["unreported"] += not seen
+            self.usage["unreported"] -= bool(seen)
             for name, value in seen.items():
                 self.usage[name] += value
 
@@ -672,10 +672,14 @@ class Session:
             }
 
     def close(self) -> None:
-        """Let the room come to rest, then end it: the files must not change afterwards."""
+        """End the room; the files must not change afterwards. If everyone was answered, it may
+        first come to rest by itself; after a time limit or an error it is stopped at once."""
         if self.room is None:
             return
         if self.room.alive():
+            settled = self.watcher.settled.values()
+            if len(settled) < len(self.people) or any(s["stop_reason"] != FINISHED for s in settled):
+                self.room.stop_all()
             deadline = time.monotonic() + self.job["rest_s"]
             while self.watcher.busy and self.room.alive() and time.monotonic() < deadline:
                 with self.changed:

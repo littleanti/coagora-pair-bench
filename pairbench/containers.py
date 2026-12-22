@@ -15,6 +15,9 @@ from pairbench.inroom import driver
 from pairbench.settings import OUT_DIR, TOOL_DIR, Settings
 
 LABEL = "org.coagora.pair-bench"
+#: Second label: which work folder a container belongs to, so that two harnesses on one machine
+#: never remove each other's containers.
+WORK_LABEL = f"{LABEL}.work"
 IN_DIR = "/pairbench/in"
 REPO = "/workspace/repo"
 #: Longer than anything the driver does after the time limit (stopping, closing the room).
@@ -39,6 +42,7 @@ def connect():
 
 
 def start(client, image: str, settings: Settings, role: str, workdir: str, volumes=None, hosts=None):
+    """An idle container that commands are run in."""
     return client.containers.run(
         image,
         ["infinity"],
@@ -46,7 +50,7 @@ def start(client, image: str, settings: Settings, role: str, workdir: str, volum
         detach=True,
         init=True,
         working_dir=workdir,
-        labels={LABEL: role},
+        labels={LABEL: role, WORK_LABEL: settings.work_id},
         mem_limit=settings.memory,
         memswap_limit=settings.memory,
         nano_cpus=int(settings.cpus * 1e9),
@@ -55,8 +59,8 @@ def start(client, image: str, settings: Settings, role: str, workdir: str, volum
     )
 
 
-def leftovers(client) -> list:
-    return client.containers.list(all=True, filters={"label": LABEL})
+def leftovers(client, work_id: str) -> list:
+    return client.containers.list(all=True, filters={"label": f"{WORK_LABEL}={work_id}"})
 
 
 def put(container, folder: str, files: dict[str, bytes]) -> None:

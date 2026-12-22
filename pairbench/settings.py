@@ -51,6 +51,8 @@ class Settings:
     eval_timeout_s: int = 1800
     tool_args: tuple[str, ...] = ()
     model_profile: dict = field(default_factory=dict)
+    #: Marks this work folder's containers; not a setting that results depend on.
+    work_id: str = ""
 
     def __post_init__(self) -> None:
         for arg in self.tool_args:
@@ -68,7 +70,8 @@ class Settings:
             "confirm_answer": CONFIRM_ANSWER,
             "question_answer": QUESTION_ANSWER,
         }
-        return {**asdict(self), "tool_args": list(self.tool_args), **texts}
+        options = {k: v for k, v in asdict(self).items() if k != "work_id"}
+        return {**options, "tool_args": list(self.tool_args), **texts}
 
 
 def digest(value: object) -> str:

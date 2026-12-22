@@ -37,6 +37,10 @@ def _prepared(work: Path) -> dict:
     return prepared
 
 
+def work_id(work: Path) -> str:
+    return digest(str(work.resolve()))[:12]
+
+
 def _results(args) -> Path:
     """Mock results live in their own folder and can never meet real ones."""
     return args.work / "mock" / args.mock if args.mock else args.work
@@ -103,11 +107,11 @@ def _lab(args, folder: Path, **more) -> runner.Lab:
     settings = Settings(
         b_delay_s=args.b_delay, time_limit_s=args.time_limit, step_limit=args.step_limit,
         memory=args.memory, cpus=args.cpus, eval_timeout_s=args.eval_timeout,
-        tool_args=tuple(args.tool_arg), model_profile=profile,
+        tool_args=tuple(args.tool_arg), model_profile=profile, work_id=work_id(args.work),
     )  # fmt: skip
     config = runner.make_config(prepared, settings, label, args.mock, **more)
     client = containers.connect()
-    for container in containers.leftovers(client):
+    for container in containers.leftovers(client, settings.work_id):
         print(f"removing a container left behind by an earlier run: {container.name}")
         container.remove(force=True, v=True)
     return runner.Lab(

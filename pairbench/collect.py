@@ -11,7 +11,7 @@ def concurrency(folder: Path) -> dict:
     """Refused writes and lock waits (written by the tool only when turns can overlap)."""
     refused: dict[str, int] = {}
     waits: list[float] = []
-    for path in sorted(folder.glob("sessions/**/concurrency.jsonl")):
+    for path in sorted(folder.glob("**/sessions/**/concurrency.jsonl")):
         for row in store.read(path)[0]:
             if row.get("event") == "stale_write":
                 reason = str(row.get("reason"))

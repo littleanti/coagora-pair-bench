@@ -36,7 +36,8 @@ def in_container(access: dict) -> dict:
 def mock_steps(kind: str, task: Task, feature: int) -> list[dict]:
     if kind == "reference":
         patch = task.reference(feature)
-        command = f"git apply --whitespace=nowarn - <<'PAIRBENCH_END'\n{patch}\nPAIRBENCH_END"
+        # Three-way, like a person who fits a change into code that has moved on meanwhile.
+        command = f"git apply --3way --whitespace=nowarn - <<'PAIRBENCH_END'\n{patch}\nPAIRBENCH_END"
         return [
             {"op": {"action": "shell", "command": "git status --short | head"}},
             {"op": {"action": "shell", "command": command}},
