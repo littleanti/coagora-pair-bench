@@ -11,6 +11,8 @@ import contextlib
 import threading
 import time
 
+import docker
+
 from pairbench import containers, testoutput, upstream
 from pairbench.settings import PARALLEL, REPO, SEPARATE, SERIAL, Settings
 
@@ -125,6 +127,10 @@ class Backend:
                     restarted.wait(120)
                     backend.timed_out = True
                     return DockerExecResult(-1, (output or b"") + b"\ntime limit reached")
+                if code != 0:  # what a stopped container leaves behind looks like failed tests
+                    self._container.reload()
+                    if self._container.status != "running":
+                        raise docker.errors.DockerException("the container stopped while a command ran in it")
                 return DockerExecResult(code, output or b"")
 
             def terminate(self) -> None:

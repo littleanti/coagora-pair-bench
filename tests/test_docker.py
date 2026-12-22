@@ -74,6 +74,20 @@ def test_a_hanging_test_ends_at_the_time_limit(work):
         sandbox.terminate()
 
 
+def test_a_container_that_stops_under_the_tests_is_no_failed_test(work):
+    prepared, task = cli._prepared(work), upstream.Task(work / "cooperbench/dataset", TASK)
+    settings = Settings(model_profile=cli.MOCK_PROFILE, work_id=cli.work_id(work))
+    backend = evaluate.Backend(None, {task.image: prepared["images"][task.image]["id"]}, settings)
+    sandbox = backend.create_sandbox(task.image, 60, containers.REPO)
+    try:
+        assert sandbox.exec("false").returncode == 1
+        threading.Timer(2, lambda: sandbox._container.kill()).start()
+        with pytest.raises(containers.DOCKER_TROUBLE):
+            sandbox.exec("bash", "-c", "echo t::a PASSED; sleep 30")
+    finally:
+        sandbox.terminate()
+
+
 def test_the_ignored_files_of_the_image_are_there_when_the_tests_start(work):
     """The project's script deletes them first (``git clean -x``), and without a network no installer
     could make them again. What a change or a test wrote there does not come back with them."""
@@ -95,9 +109,8 @@ def test_the_ignored_files_of_the_image_are_there_when_the_tests_start(work):
         spoil = f"echo spoilt >> {made}; echo x > {Path(made).parent}/planted.py; echo x > new.py; echo x >> setup.py"
         for clean in ("git clean -fdx", "git clean -xfd 2>/dev/null || true", "git clean --force -d -x"):
             done = sandbox.exec("bash", "-c", f"set -e; {spoil}; git reset -q --hard; {clean}; {listing}")
-            files = done.stdout_read().splitlines()
-            assert done.returncode == 0 and set(before.splitlines()) <= set(files), files[-5:]
-            assert not any("planted" in line or "new.py" in line for line in files)
+            files = [line for line in done.stdout_read().splitlines() if "  ./" in line]
+            assert done.returncode == 0 and files == before.splitlines()
         done = sandbox.exec("bash", "-c", f"{spoil}; git clean -fd; cat {Path(made).parent}/planted.py")
         assert done.returncode == 0  # a script that keeps them keeps them as they are
     finally:
