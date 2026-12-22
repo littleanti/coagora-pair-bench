@@ -7,6 +7,7 @@ from itertools import combinations
 from pairbench.settings import CONDITIONS, UsageError, digest
 
 Pair = tuple[str, int, int]  # task, A's feature, B's feature
+Feature = tuple[str, int]  # task, number
 
 MIN_PAIRS = 6
 PILOT_RUNS = 3
@@ -31,15 +32,25 @@ def usable(rows: list[dict]) -> dict[tuple, dict]:
     return kept
 
 
-def features_of(pairs: list[Pair]) -> list[tuple[str, int]]:
+def features_of(pairs: list[Pair]) -> list[Feature]:
     """The features of these pairs, each once, in the order in which the pairs name them."""
     return list(dict.fromkeys((t, f) for t, a, b in pairs for f in (a, b)))
 
 
-def other_pairs(pairs: list[Pair]) -> list[Pair]:
-    """CooperBench's other pairs of the same features: any two features of one task are a pair."""
-    features = features_of(pairs)
-    tasks = dict.fromkeys(t for t, _, _ in pairs)
+def usable_features(pairs: list[Pair], left_out: list[dict]) -> list[Feature]:
+    """The features of these pairs without those, or those of tasks, that were left out."""
+    gone = {(e["task"], e["feature"]) for e in left_out}
+    return [f for f in features_of(pairs) if f not in gone and (f[0], None) not in gone]
+
+
+def of_features(pairs: list[Pair], features: list[Feature]) -> list[Pair]:
+    kept = set(features)
+    return [(t, a, b) for t, a, b in pairs if (t, a) in kept and (t, b) in kept]
+
+
+def other_pairs(pairs: list[Pair], features: list[Feature]) -> list[Pair]:
+    """CooperBench's other pairs of these features: any two features of one task are a pair."""
+    tasks = dict.fromkeys(t for t, _ in features)
     every = [(t, a, b) for t in tasks for a, b in combinations(sorted(f for u, f in features if u == t), 2)]
     return [p for p in every if p not in set(pairs)]
 
@@ -52,38 +63,37 @@ def _passes(done: dict[tuple, dict], task: str, feature: int) -> tuple[int, int]
     return sum(bool(r and r["passed"]) for r in runs), sum(r is None for r in runs)
 
 
-def pilot_next(pairs: list[Pair], rows: list[dict]) -> tuple[str, int, int] | None:
+def pilot_next(features: list[Feature], rows: list[dict]) -> tuple[str, int, int] | None:
     """``(task, feature, run)`` to do next: one feature after the other."""
     done = usable(rows)
-    for task, feature in features_of(pairs):
+    for task, feature in features:
         for n in range(1, PILOT_RUNS + 1):
             if ("pilot", task, feature, n) not in done and _passes(done, task, feature)[1]:
                 return task, feature, n
     return None
 
 
-def pilot_left(pairs: list[Pair], rows: list[dict]) -> tuple[int, int]:
+def pilot_left(features: list[Feature], rows: list[dict]) -> tuple[int, int]:
     """How many runs are left: at least (all first runs fail), at most (all of them pass)."""
     done = usable(rows)
     least = most = 0
-    for task, feature in features_of(pairs):
+    for task, feature in features:
         left = _passes(done, task, feature)[1]
         most += left
         least += 1 if left == PILOT_RUNS else left
     return least, most
 
 
-def solvable(pairs: list[Pair], rows: list[dict]) -> set[tuple[str, int]]:
-    if pilot_next(pairs, rows):
+def solvable(features: list[Feature], rows: list[dict]) -> set[Feature]:
+    if pilot_next(features, rows):
         raise UsageError("the pilot is not complete: run 'pairbench pilot' again")
     done = usable(rows)
-    return {f for f in features_of(pairs) if _passes(done, *f)[0] >= PILOT_PASSES}
+    return {f for f in features if _passes(done, *f)[0] >= PILOT_PASSES}
 
 
-def tally(pairs: list[Pair], rows: list[dict]) -> dict:
+def tally(pairs: list[Pair], features: list[Feature], rows: list[dict]) -> dict:
     """What was tried, dropped and left."""
-    alone, done = solvable(pairs, rows), usable(rows)
-    features = features_of(pairs)
+    alone, done = solvable(features, rows), usable(rows)
     first = sum(not done["pilot", t, f, 1]["passed"] for t, f in features)
     return {
         "pairs_tried": len(pairs),

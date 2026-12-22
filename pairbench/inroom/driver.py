@@ -429,9 +429,9 @@ class Person:
 
     def send(self, text: str) -> None:
         body = {"kind": "chat", "content": text, "conn_id": self.conn_id, "viewer": self.name}
-        self.sent = time.monotonic()
         try:
             status, answer = self.room.call("/api/input", body)
+            self.sent = time.monotonic()  # the room has it: times count from here
         except (OSError, http.client.HTTPException) as e:
             raise HarnessError(f"the request could not be sent ({type(e).__name__})") from None
         if status != 200:

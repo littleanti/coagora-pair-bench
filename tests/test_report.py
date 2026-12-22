@@ -17,7 +17,7 @@ CONFIG = {
     "mock": "",
 }
 TRIED = {"pairs_offered": 50, "pairs_tried": 40, "pairs_left": 9, "pairs_added": 0,
-         "pairs_left_with_added": 9, "tasks_left_out": {}}  # fmt: skip
+         "pairs_left_with_added": 9, "left_out": [], "candidates": 53}  # fmt: skip
 
 
 def result(key: tuple, passed: bool, seconds: float | None = 100.0, error: str = "") -> dict:
@@ -60,7 +60,7 @@ def test_verdict_sentences():
     assert "serial passed more pairs than separate: its lowest repetition (4) is above the highest of separate (3)." in text
     assert "parallel and separate are not distinguishable: their repetitions overlap (3-5 and 2-3)." in text
     assert "parallel and serial are not distinguishable" in text
-    assert "40 tried (of 50 candidates), 9 left with both features solvable alone, 6 kept" in text
+    assert "53 candidates, 50 usable, 40 tried, 9 left with both features solvable alone, 6 kept" in text
 
 
 def test_a_worse_parallel_is_reported_as_it_is():

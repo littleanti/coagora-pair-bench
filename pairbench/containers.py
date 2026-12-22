@@ -131,12 +131,12 @@ def leftovers(client, work_id: str) -> list:
     return client.containers.list(all=True, filters={"label": f"{WORK_LABEL}={work_id}"})
 
 
-def put(container, folder: str, files: dict[str, bytes]) -> None:
+def put(container, folder: str, files: dict[str, bytes], mode: int = 0o644) -> None:
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as tar:
         for name, content in files.items():
             info = tarfile.TarInfo(name)
-            info.size, info.mode = len(content), 0o644
+            info.size, info.mode = len(content), mode
             tar.addfile(info, io.BytesIO(content))
     container.put_archive(folder, buffer.getvalue())
 
@@ -234,6 +234,8 @@ class RoomContainer:
         """Hide the project's history, remember the state of the files, open the room."""
         self.relay.preflight()
         self.base = sh(self.container, one_commit_script(REPO)).split()[-1]
+        # The test script names the files that hidden tests go into; only the evaluation needs it.
+        sh(self.container, "rm -f /usr/local/bin/runner.sh")
         sh(self.container, f"mkdir -p {IN_DIR} {OUT_DIR} && printf '.agent-cli/\\n' >> {REPO}/.git/info/exclude")
         self.before = sh(self.container, _TREE).strip()
         files = {f"{name}.py": (_INROOM / f"{name}.py").read_bytes() for name in ("driver", "tunnel")}

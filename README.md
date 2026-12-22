@@ -21,7 +21,7 @@ with its `web` command.
 - Linux (or WSL) with Python 3.10 or newer and git
 - a Docker daemon this user can reach (`docker ps` works; `DOCKER_HOST` is respected)
 - a wheel of the `agent-cli` version to test: `python -m build --wheel` in its checkout
-- network access while preparing and while testing (CooperBench's test scripts install packages)
+- network access for `prepare`; nothing after it needs any, except the way to the model server
 
 ```sh
 python -m venv .venv && . .venv/bin/activate && pip install .
@@ -63,8 +63,9 @@ features and two more for each that passed. Choose `--time-limit` before the pil
 on the pilot's settings. The pilot prints how long a feature takes alone, which helps to choose
 B's delay: B should send while A's request is still being worked on.
 
-`prepare` also searches each image for solutions and hidden tests (see below) and names the tasks
-it leaves out. With `pilot --first N` and `select --first N` only the first N candidate pairs are tried. If more
+`prepare` also checks which features can be used (see below) and names those it leaves out with the
+reason. It runs hidden tests at least three times per feature, so it takes long the first time;
+finished tasks are not checked again. With `pilot --first N` and `select --first N` only the first N candidate pairs are tried. If more
 pairs are left than there is time for, `select --pairs N` keeps N, spread over repositories.
 
 For disk space, compare `docker system df` before and after `prepare --task <one task>` and
@@ -81,7 +82,7 @@ starts the same command as `serial`, twice. All of it is written to `config.json
 with anything different are refused, not mixed.
 
 **The people.** A gets the lower-numbered feature, B the other one, always. B sends a fixed time
-after A; the delay is set with `select`, after the pilot and before the comparison. A request is a
+after the room has A's request (a run in which it is off by more than 1 s is repeated); the delay is set with `select`, after the pilot and before the comparison. A request is a
 fixed sentence and CooperBench's text of the feature. It mentions neither another person nor an
 experiment. Confirmations are approved after 2 seconds, questions get one fixed sentence
 (`pairbench/settings.py`); all are recorded.
@@ -94,16 +95,26 @@ stopped at once and the code is tested as it is.
 with the features and their tests included. A room gets a repository with a single commit, the
 starting state, in every condition and in the pilot. It has no network: its container has only the
 loopback interface, and model calls leave through the container's own stdin and stdout, to the model
-server and nowhere else. So an agent cannot install packages either. `prepare` searches what is left
-of each image: every file, archive and git object. If one place holds at least half of the lines
-that a solution or a hidden test adds (`SHARE` in `pairbench/hiding.py`; lines shorter than 12
-characters or already in the starting state do not count), the task is left out and named in the
-pair list and the report. Compiled code is not recognised.
+server and nowhere else. So an agent cannot install packages either.
+
+**Which features can be used.** `prepare` decides this without the model and in the same way for every
+project (`pairbench/hiding.py`). What is left out is named with the reason in the pair list and the
+report.
+
+- No file, archive or git object left in the image may hold a solution or a hidden test: at least half
+  of the lines that it adds, not counting lines shorter than 12 characters or already in the starting
+  state. Otherwise the task is left out. The tool's own files are searched too; there it costs the feature.
+- Other copies of the project that a room could read, such as an installed release or a library that
+  the tool brings along, are put in the place of the repository's files. If that passes a feature's
+  hidden tests, the feature is left out.
+- The feature's reference solution must pass its hidden tests three times out of three, without a network.
+
+Copies inside archives and compiled code are only covered by the search for lines.
 
 **Choosing pairs.** Candidates are tried in the order of the subset file. Each feature is tried
 alone; one that fails is dropped, one that passes is tried twice more and is solvable alone with at
 least 2 passes of 3. A pair is kept if both features are. If fewer than 6 of the 50 are left, `select` adds
-CooperBench's other pairs of the same features (146 in all); they need no further runs. The rule is
+CooperBench's other pairs of the same features (up to 146 in all); they need no further runs. The rule is
 fixed (`RULE` in
 `pairbench/plan.py`) and does not look at paired results: `select` refuses to run once there are
 any. The numbers tried, dropped and kept go into the list, which carries its own hash. `run` refuses
@@ -124,7 +135,9 @@ first reduced to what CooperBench's `test_merged` merges (it leaves out test fil
 commits on the starting commit; then `git merge`. On a conflict B sends one more request, in fixed
 words (`RESOLVE` in `pairbench/settings.py`), if there is time left.
 
-**Scoring.** With CooperBench's own functions at the pinned commit. A change is the difference
+**Scoring.** With CooperBench's own functions at the pinned commit, and without a network, like the
+rooms. Its test scripts first install packages that the images already have; `pip` and `uv` therefore
+work with what is there, and if they cannot, the tests run all the same. A change is the difference
 between the working folder before and after, whatever the agent committed.
 
 | outcome | scored by | counts as |
@@ -187,9 +200,11 @@ shorter than 8 characters (`EMPTY`, `default`). The code that is tested is never
 - Reference changes of CooperBench's pairs mostly conflict (499 of 652 pairs), which is hard on
   `separate`; hence the resolving step. Keeping only features that one agent solves alone favours it.
 - The model may know the original projects from its training. This is the same in all conditions.
-- Two rooms get twice the memory and processor share of one room, as two people with two machines would.
+- Two rooms get twice the memory and processor share of one room, as two people with two machines
+  would. This favours `separate`.
 - Times include the model server's load at that moment; do not use the server for anything else meanwhile.
 - One harness at a time per machine if times matter.
+- If the model server caches whole answers, repetitions are not independent: switch that off.
 
 ## Tests
 

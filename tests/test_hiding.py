@@ -75,6 +75,33 @@ def packed(kind: str) -> bytes:
     return buffer.getvalue() if kind != "gz" else gzip.compress(CODE.encode())
 
 
+def write(folder, names: list[str]) -> None:
+    for name in names:
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text("x")
+
+
+def copies(root, tracked: list[str], changed: list[str]) -> list[list[str]]:
+    names = {c.rsplit("/", 1)[-1] for c in changed}
+    paths = [str(p) for p in root.rglob("*") if p.name in names and "repo" not in p.relative_to(root).parts]
+    found = scan.copies(str(root / "repo"), changed, tracked, paths)
+    return [[ours, str(theirs).removeprefix(f"{root}/")] for ours, theirs in found]
+
+
+def test_an_installed_release_is_a_copy_and_a_folder_of_the_same_name_is_not(tmp_path):
+    tracked = ["setup.py", "tests/test_a.py"] + [f"src/lib/{n}.py" for n in ("__init__", "a", "b", "utils/c")]
+    write(tmp_path / "site/lib", ["__init__.py", "a.py", "b.py", "new.py", "utils/c.py"])
+    write(tmp_path / "other/utils", ["c.py"])
+    assert copies(tmp_path, tracked, ["src/lib/a.py", "src/lib/utils/c.py"]) == [["src/lib", "site/lib"]]
+
+
+def test_a_module_at_the_root_of_its_repository_is_found_under_another_name(tmp_path):
+    tracked = ["mux.go", "chi.go", "tree.go", "README.md", "middleware/logger.go"]
+    write(tmp_path / "mod/chi@v5.0.9", ["mux.go", "chi.go", "tree.go", "middleware/logger.go"])
+    write(tmp_path / "mod/gorilla", ["mux.go", "route.go"])
+    assert copies(tmp_path, tracked, ["mux.go"]) == [["", "mod/chi@v5.0.9"]]
+
+
 @pytest.mark.parametrize("kind", ["zip", "tar.gz", "gz"])
 def test_archives_are_looked_into(kind):
     found = scan.search({"tests 1": ANSWER}, iter([("/cache/x", packed(kind))]))

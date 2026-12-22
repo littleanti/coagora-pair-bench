@@ -64,24 +64,28 @@ def prepare(args) -> None:
         tools[flavour] = toolbundle.build(client, args.wheel, flavour)
         print(f"tool ({flavour}): agent-cli {tools[flavour]['version']} in volume {tools[flavour]['volume']}")
     images: dict[str, dict] = {}
-    left_out: dict[str, list[dict]] = {}
+    left_out: list[dict] = []
     for number, task in enumerate(tasks, 1):
         name = upstream.Task(dataset, task).image
         if args.pull_again or not client.images.list(name=name):
             client.images.pull(*name.split(":"))
         image = client.images.get(name)
         images[name] = {"id": image.id, "flavour": toolbundle.flavour_of(client, image.id)}
-        images[name]["answers"] = answers = _look_for_answers(args, client, tools, images[name], task, pairs)
-        if leaks := hiding.leaks(answers):
-            left_out[task] = leaks
-        print(f"[{number}/{len(tasks)}] {name}{': left out, it holds answers' if leaks else ''}")
+        checked = _checked(args, client, tools, images[name], name, task, pairs)
+        left_out += [{"task": task, **entry} for entry in checked["left_out"]]
+        print(f"[{number}/{len(tasks)}] {name}", flush=True)
+        for entry in checked["left_out"]:
+            print(f"  left out: {_what(entry)}: {entry['reason']}")
     first = tools["glibc"]
+    features = plan.usable_features(pairs, left_out)
     prepared = {
         "cooperbench": upstream.COMMIT,
         "tool": {"version": first["version"], "wheel_sha256": first["wheel_sha256"]},
         "tools": {f: {"volume": t["volume"], "packages": t["packages"]} for f, t in tools.items()},
         "images": images,
-        "pairs": [p for p in pairs if p[0] not in left_out],
+        "pairs": plan.of_features(pairs, features),
+        "features": features,
+        "candidates": len(pairs),
         "left_out": left_out,
     }
     path = args.work / "prepared.json"
@@ -90,31 +94,39 @@ def prepare(args) -> None:
         old = _json(path, "")
         prepared["images"] = {**old["images"], **images}
     store.write(path, prepared, new=False)
-    for task, places in left_out.items():
-        for place in places:
-            print(f"left out: {task}: {place['share']:.0%} of {place['text']} is in {place['place']}")
-    kept = [p for p in pairs if p[0] not in left_out]
     print(
-        f"{len(tasks) - len(left_out)} tasks, {len(kept)} candidate pairs, "
-        f"{len(plan.features_of(kept))} features; {len(left_out)} tasks left out"
+        f"{len(pairs)} candidate pairs with {len(plan.features_of(pairs))} features; usable: "
+        f"{len(plan.of_features(pairs, features))} pairs, {len(features)} features"
     )
     print("disk space used by Docker: docker system df")
 
 
-def _look_for_answers(args, client, tools: dict, image: dict, task: str, pairs: list) -> dict:
-    """Where the image holds answers after the history is gone; an image is searched only once."""
+def _what(entry: dict) -> str:
+    return "the task" if entry["feature"] is None else f"feature {entry['feature']}"
+
+
+def _checked(args, client, tools: dict, image: dict, name: str, task: str, pairs: list) -> dict:
+    """The checks of :mod:`pairbench.hiding`; done once for an image, a tool and a set of features."""
     features = [f for t, f in plan.features_of(pairs) if t == task]
-    image["features_checked"] = features
-    path = args.work / "prepared.json"
-    for entry in _json(path, "")["images"].values() if path.exists() else []:
-        if (entry["id"], entry.get("features_checked")) == (image["id"], features):
-            return entry["answers"]
-    settings = Settings(model_profile=MOCK_PROFILE, work_id=work_id(args.work))
-    source = upstream.Task(args.work / "cooperbench" / "dataset", task)
-    return hiding.look(client, image["id"], tools[image["flavour"]]["volume"], settings, source, features)
+    tool = tools[image["flavour"]]
+    path = args.work / "checks.json"
+    known = _json(path, "") if path.exists() else {}
+    key = digest([image["id"], tool["wheel_sha256"], tool["packages"], sorted(features)])
+    if key not in known:
+        settings = Settings(model_profile=MOCK_PROFILE, work_id=work_id(args.work))
+        dataset = args.work / "cooperbench" / "dataset"
+        source = upstream.Task(dataset, task)
+        images = {name: image["id"]}
+        known[key] = hiding.check(client, images, tool["volume"], settings, dataset, source, sorted(features))
+        store.write(path, known, new=False)
+    return known[key]
 
 
 # ------------------------------------------------------------------------------ pilot and run
+
+
+#: What the pilot takes over from ``prepare``, besides the settings.
+FROM_PREPARE = ("candidates", "pairs", "features", "left_out")
 
 
 def _lab(args, folder: Path, **more) -> runner.Lab:
@@ -156,22 +168,26 @@ def _left(rows: list[dict], left: int) -> str:
     return f"{left} runs left, about {left * mean / 3600:.1f} h at {mean:.0f} s per run so far"
 
 
-def _candidates(pairs: list, first: int | None) -> list[plan.Pair]:
+def _candidates(config: dict, first: int | None) -> tuple[list[plan.Pair], list[plan.Feature]]:
+    """The pairs to try and their features; if all are tried, also features whose partner was left
+    out, because the list may be widened to other pairs."""
+    pairs, features = config["pairs"], config["features"]
     if first is not None and not 0 < first <= len(pairs):
         raise UsageError(f"--first must be between 1 and {len(pairs)}, the number of candidate pairs")
-    return [(t, a, b) for t, a, b in pairs[:first]]
+    kept: list[plan.Pair] = [(t, a, b) for t, a, b in pairs[:first]]
+    return kept, plan.features_of(kept) if len(kept) < len(pairs) else [(t, f) for t, f in features]
 
 
 def pilot(args) -> None:
     with store.only_one(args.work):
         prepared = _prepared(args.work)
-        lab = _lab(args, _results(args) / "pilot", pairs=prepared["pairs"], left_out=prepared["left_out"])
+        lab = _lab(args, _results(args) / "pilot", **{k: prepared[k] for k in FROM_PREPARE})
         rows = lab.open()
-        pairs = _candidates(lab.config["pairs"], args.first)
+        pairs, features = _candidates(lab.config, args.first)
         limit = args.limit
-        while following := plan.pilot_next(pairs, rows):
+        while following := plan.pilot_next(features, rows):
             task, feature, n = following
-            least, most = plan.pilot_left(pairs, rows)
+            least, most = plan.pilot_left(features, rows)
             job = (("pilot", task, feature, n), task, [feature], "alone")
             label = f"{least} to {most} left"
             count, complete = lab.work_through([job], limit, label)
@@ -179,11 +195,11 @@ def pilot(args) -> None:
             if limit is not None:
                 limit -= count
             if not complete:
-                least, most = plan.pilot_left(pairs, rows)
+                least, most = plan.pilot_left(features, rows)
                 print(f"pilot not complete: at least {_left(rows, least)};")
                 print(f"  at most {_left(rows, most)}. The same command goes on from here.")
                 return
-        _print_tally(plan.tally(pairs, rows))
+        _print_tally(plan.tally(pairs, features, rows))
         times = [r["a_finished_s"] for r in plan.usable(rows).values() if r["passed"] and r["a_finished_s"]]
         if times:
             print(f"a feature that passed took {median(times):.0f} s (median), {min(times):.0f} s at least")
@@ -207,15 +223,15 @@ def select(args) -> None:
         raise UsageError("B's delay must be shorter than the time limit")
     rows, _ = store.read(folder / "pilot" / "results.jsonl")
     report.check_rows(rows, digest(config))
-    pairs = _candidates(config["pairs"], args.first)
-    tally = plan.tally(pairs, rows)
-    alone = plan.solvable(pairs, rows)
+    pairs, features = _candidates(config, args.first)
+    tally = plan.tally(pairs, features, rows)
+    alone = plan.solvable(features, rows)
     left = plan.eligible(pairs, alone)
     more: list[plan.Pair] = []
     if len(left) < plan.MIN_PAIRS:
         if len(pairs) < len(config["pairs"]):
             raise UsageError(f"only {len(left)} pairs are left; try all candidates first ('pilot' without --first)")
-        more = plan.other_pairs(pairs)
+        more = plan.other_pairs(pairs, features)
         left += plan.eligible(more, alone)
     chosen = plan.choose(left, args.pairs)
     frozen = plan.freeze(
@@ -225,10 +241,10 @@ def select(args) -> None:
             "b_delay_s": args.b_delay,
             "tried": {
                 **tally, "pairs_offered": len(config["pairs"]), "pairs_added": len(more),
-                "pairs_left_with_added": len(left), "pairs_kept": len(chosen), "tasks_left_out": config["left_out"],
+                "pairs_left_with_added": len(left), "pairs_kept": len(chosen), "left_out": config["left_out"], "candidates": config["candidates"],
             },
             "asked_for": args.pairs,
-            "pilot": {k: v for k, v in config.items() if k not in ("pairs", "left_out")},
+            "pilot": {k: v for k, v in config.items() if k not in FROM_PREPARE},
         }
     )
     store.write(folder / "pairs.json", frozen)
@@ -283,10 +299,10 @@ def make_report(args) -> None:
         report.check_rows(rows, digest(config))
         if config["pair_list"] != frozen["sha256"]:
             raise UsageError("the results belong to another pair list; refusing to mix them")
-    tried = _candidates(pilot_config["pairs"], frozen["tried"]["pairs_tried"])
+    tried = _candidates(pilot_config, frozen["tried"]["pairs_tried"])
     # The folder of an attempt is made before it starts, its row is written when it has ended.
     begun = Counter(p.parent.name.split("_")[-2] for p in (folder / "run" / "raw").glob("*/attempt-*"))
-    text = report.build(config, pairs, rows, report.pilot_section(tried, pilot_rows), frozen["tried"], begun)
+    text = report.build(config, pairs, rows, report.pilot_section(*tried, pilot_rows), frozen["tried"], begun)
     if args.output:
         args.output.write_text(text, encoding="utf-8")
         print(f"written to {args.output}")

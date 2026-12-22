@@ -6,7 +6,7 @@ import math
 from collections import Counter
 from statistics import median
 
-from pairbench.plan import MIN_PAIRS, Pair, features_of, schedule, solvable, tally, usable
+from pairbench.plan import MIN_PAIRS, Feature, Pair, schedule, solvable, tally, usable
 from pairbench.settings import CONDITIONS, SEPARATE, SERIAL, UsageError
 
 MIN_REPETITIONS = 5
@@ -65,8 +65,8 @@ def _table(head: list[str], rows: list[list]) -> list[str]:
     return ["| " + " | ".join(str(c) for c in line) + " |" for line in lines]
 
 
-def pilot_section(pairs: list[Pair], rows: list[dict]) -> list[str]:
-    done, counts, alone = usable(rows), tally(pairs, rows), solvable(pairs, rows)
+def pilot_section(pairs: list[Pair], features: list[Feature], rows: list[dict]) -> list[str]:
+    done, counts, alone = usable(rows), tally(pairs, features, rows), solvable(features, rows)
     lines = [
         "## Pilot: each feature alone",
         "",
@@ -76,8 +76,8 @@ def pilot_section(pairs: list[Pair], rows: list[dict]) -> list[str]:
         "",
     ]
     table = []
-    for task in dict.fromkeys(p[0] for p in pairs):
-        tried = [f for f in features_of(pairs) if f[0] == task]
+    for task in dict.fromkeys(t for t, _ in features):
+        tried = [f for f in features if f[0] == task]
         runs = [r for f in tried for n in (1, 2, 3) if (r := done.get(("pilot", *f, n)))]
         kept = sum(f in alone for f in tried)
         table.append([task, len(tried), kept, len(runs), sum(r["passed"] for r in runs)])
@@ -107,9 +107,13 @@ def _added(tried: dict) -> str:
 
 
 def _left_out(tried: dict) -> list[str]:
-    if not (tasks := tried["tasks_left_out"]):
+    if not tried["left_out"]:
         return []
-    return [f"Tasks left out because their image holds a solution or a hidden test: {', '.join(tasks)}."]
+    lines = ["", "Left out before any run, by checks that do not involve the model:", ""]
+    for entry in tried["left_out"]:
+        what = "the whole task" if entry["feature"] is None else f"feature {entry['feature']}"
+        lines.append(f"- {entry['task']}, {what}: {entry['reason']}")
+    return lines
 
 
 def build(
@@ -132,7 +136,7 @@ def build(
         f"pair list {config['pair_list'][:12]}. B sends {config['b_delay_s']:g} s after A; "
         f"time limit {options['time_limit_s']:g} s per run; step limit {options['step_limit'] or 'none'} per turn.",
         "",
-        f"Pairs: {tried['pairs_tried']} tried (of {tried['pairs_offered']} candidates), {tried['pairs_left']} left "
+        f"Pairs: {tried['candidates']} candidates, {tried['pairs_offered']} usable, {tried['pairs_tried']} tried, {tried['pairs_left']} left "
         f"with both features solvable alone, {_added(tried)}{len(pairs)} kept. Runs: {len(plan) - len(left)} of {len(plan)} done, "
         f"{len(whole)} of {repetitions} repetitions complete.",
         f"Harness errors (repeated, not counted): {len(errors)}, see below.",

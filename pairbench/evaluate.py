@@ -18,6 +18,23 @@ MERGED = ("clean", "identical")
 #: How often a scoring that went wrong is done again before the run is given up.
 TRIES = 3
 
+#: CooperBench's test scripts install packages before they test, most of them with ``set -e``. The
+#: evaluation has no network, like the rooms, and the images have the packages. So an installer works
+#: with what is there, and if it cannot, the tests run all the same. The same for every project;
+#: whether a feature can be tested like this is checked with its reference solution (hiding.py).
+OFFLINE_DIR = "/opt/pairbench-offline"
+_INSTALLER = f"""#!/bin/sh
+name=${{0##*/}}
+PATH=$(echo "$PATH" | sed 's#{OFFLINE_DIR}:##g')
+# (For pip, 0 means: no separate build environment.)
+export PATH PIP_NO_INDEX=1 PIP_NO_BUILD_ISOLATION=0 PIP_DISABLE_PIP_VERSION_CHECK=1
+export UV_OFFLINE=1 UV_NO_BUILD_ISOLATION=1
+case " $* " in
+  *" uninstall "*) echo "offline: skipped $name $*"; exit 0;;  # it could not be put back
+esac
+"$name" "$@" || echo "offline: went on without $name $*"
+"""
+
 _backend = None
 
 
@@ -51,7 +68,7 @@ class Backend:
                 timer = threading.Timer(self._timeout, stop)
                 timer.start()
                 try:
-                    code, output = self._container.exec_run(list(args), workdir=self._workdir)
+                    code, output = self._container.exec_run(list(args), workdir=self._workdir, environment=path)
                 except containers.DOCKER_TROUBLE:
                     if not expired.is_set():
                         raise
@@ -65,7 +82,10 @@ class Backend:
                 return DockerExecResult(code, output or b"")
 
         client = containers.connect(self.settings.eval_timeout_s + 120)  # tests may be silent for long
-        container = containers.start(client, self.images[image], self.settings, "evaluation", workdir, network="bridge")
+        container = containers.start(client, self.images[image], self.settings, "evaluation", workdir)
+        containers.sh(container, f"mkdir -p {OFFLINE_DIR}")
+        containers.put(container, OFFLINE_DIR, dict.fromkeys(("pip", "pip3", "uv"), _INSTALLER.encode()), 0o755)
+        path = {"PATH": f"{OFFLINE_DIR}:{containers.sh(container, 'printf %s "$PATH"')}"}
         sandbox = Limited(container, workdir, timeout)
         sandbox.exec("mkdir", "-p", "/patches")
         return sandbox
@@ -97,6 +117,18 @@ def score(client, images, settings: Settings, dataset, task, features: list[int]
         else:
             break
     return {**scored, "tries": tries, "seconds": round(time.monotonic() - started, 3)}
+
+
+def passes(client, images, settings: Settings, dataset, task, feature: int, patch: str | None) -> bool:
+    """Does this change, or the reference solution (None), pass the hidden tests of a feature?"""
+    global _backend
+    evaluator = upstream.load_evaluator()
+    _backend = Backend(client, images, settings)
+    result = evaluator.run_patch_test(
+        task.repo, task.number, feature, patch,
+        timeout=settings.eval_timeout_s, backend="docker", dataset_dir=dataset,
+    )  # fmt: skip
+    return bool(result["passed"])
 
 
 def _score(client, images, settings, dataset, task, features, condition, patches, resolved) -> dict:

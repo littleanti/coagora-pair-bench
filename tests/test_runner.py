@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import json
 import types
+from collections import Counter
 
 import pytest
 import requests
 
-from pairbench import cli, collect, containers, evaluate, store, upstream
+from pairbench import cli, collect, containers, evaluate, hiding, plan, store, upstream
 from pairbench.relay import Relay, RelayError
 from pairbench.settings import (
+    TOOL_DIR,
     CONDITIONS,
     PARALLEL,
     SEPARATE,
@@ -34,7 +36,9 @@ PREPARED = {
     "tools": {"glibc": {"volume": "v", "packages": ["x-1"]}},
     "images": {"img:task1": {"id": "sha256:1", "flavour": "glibc"}},
     "pairs": [[TASK, 1, 2]],
-    "left_out": {},
+    "features": [[TASK, 1], [TASK, 2]],
+    "candidates": 1,
+    "left_out": [],
 }
 
 
@@ -217,19 +221,34 @@ def test_run_needs_the_settings_of_the_pilot(work, capsys):
     assert "options.time_limit_s" in capsys.readouterr().err
 
 
-def four_features(work, left_out: dict | None = None) -> None:
+def four_features(work, left_out: list | None = None) -> None:
     """Three candidate pairs that name four features: three other pairs exist."""
     for feature in (3, 4):
         folder = work.path / "cooperbench/dataset/lib_task/task1" / f"feature{feature}"
         folder.mkdir()
         (folder / "feature.md").write_text(f"feature {feature}")
         (folder / "feature.patch").write_text("patch")
-    pairs = [[TASK, 2, 4], [TASK, 1, 2], [TASK, 3, 4]]
-    (work.path / "prepared.json").write_text(json.dumps({**PREPARED, "pairs": pairs, "left_out": left_out or {}}))
+    pairs = [(TASK, 2, 4), (TASK, 1, 2), (TASK, 3, 4)]
+    features = plan.usable_features(pairs, left_out or [])
+    more = {"pairs": plan.of_features(pairs, features), "features": features, "left_out": left_out or []}
+    (work.path / "prepared.json").write_text(json.dumps({**PREPARED, **more, "candidates": 3}))
+
+
+def test_a_feature_whose_partner_was_left_out_is_still_tried(work, capsys):
+    four_features(work, [{"task": TASK, "feature": 4, "reason": "a copy passes its hidden tests"}])
+    assert call(work, "pilot") == call(work, "select") == 0  # (2, 4) and (3, 4) are gone
+    assert {r["key"][2] for r in rows(work, "pilot")} == {1, 2, 3}
+    frozen = json.loads((work.path / "pairs.json").read_text())
+    assert [p["features"] for p in frozen["pairs"]] == [[1, 2], [1, 3], [2, 3]]
+    capsys.readouterr()
+    assert call(work, "report") == 0
+    text = capsys.readouterr().out
+    assert "3 candidates, 1 usable, 1 tried" in text
+    assert f"- {TASK}, feature 4: a copy passes its hidden tests" in text
 
 
 def test_too_few_pairs_add_the_other_pairs_of_the_same_features(work, capsys):
-    four_features(work, {"app_task/task9": [{"text": "tests 1", "share": 1.0, "place": "/x"}]})
+    four_features(work, [{"task": "app_task/task9", "feature": None, "reason": "100% of the lines"}])
     assert call(work, "pilot") == call(work, "select") == 0
     frozen = json.loads((work.path / "pairs.json").read_text())
     assert [p["features"] for p in frozen["pairs"]] == [[2, 4], [1, 2], [3, 4], [1, 3], [1, 4], [2, 3]]
@@ -239,7 +258,7 @@ def test_too_few_pairs_add_the_other_pairs_of_the_same_features(work, capsys):
     assert call(work, "run", "--limit", "1") == call(work, "report") == 0  # six pairs are enough
     text = capsys.readouterr().out
     assert "fewer than 6, so the 3 other pairs of the same features were added: 6 left, 6 kept" in text
-    assert "Tasks left out because their image holds a solution or a hidden test: app_task/task9." in text
+    assert "- app_task/task9, the whole task: 100% of the lines" in text
 
 
 def test_pairs_are_added_only_after_all_candidates_were_tried(work, capsys):
@@ -454,3 +473,44 @@ def test_lock_waits_and_refused_writes_are_counted(tmp_path):
         "refused_writes": {"changed": 1}, "locks": 2, "lock_waits": 1,
         "lock_wait_ms": 250.1, "lock_wait_max_ms": 250.0,
     }  # fmt: skip
+
+
+CHECK = types.SimpleNamespace(image="img:task1", id=TASK, repo="lib_task", number=1)
+
+
+def checked(monkeypatch, answers: dict, passing) -> list[dict]:
+    """``passing(feature, patch, run)`` stands in for the hidden tests; ``patch`` None is the reference."""
+    runs: Counter = Counter()
+    found = {"answers": answers, "copies": {"/tool/lib": "newer", "/other": "", "/old": "older"}}
+
+    def passes(client, images, settings, dataset, task, feature, patch):
+        runs[feature, patch] += 1
+        return passing(feature, patch, runs[feature, patch])
+
+    monkeypatch.setattr(hiding, "look", lambda *a: found)
+    monkeypatch.setattr(evaluate, "passes", passes)
+    return hiding.check(None, {"img:task1": "x"}, "v", Settings(model_profile=PROFILE), None, CHECK, [1, 2, 3])["left_out"]
+
+
+def test_features_that_another_copy_solves_or_that_cannot_be_tested_are_left_out(monkeypatch):
+    def passing(feature, patch, run):
+        if patch is None:
+            return not (feature == 2 and run == 3)
+        return feature == 1 and patch == "newer"
+
+    assert checked(monkeypatch, {}, passing) == [
+        {"feature": 1, "reason": "the copy of the project in /tool/lib passes its hidden tests"},
+        {"feature": 2, "reason": "its reference solution fails without a network (run 3 of 3)"},
+    ]
+
+
+def test_answers_in_the_image_cost_the_task_and_in_the_tool_the_feature(monkeypatch):
+    def always(feature, patch, run):
+        return patch is None
+
+    in_tool = {"solution 3": {"share": 0.6, "place": f"{TOOL_DIR}/venv/x.py"}}
+    assert checked(monkeypatch, in_tool, always) == [
+        {"feature": 3, "reason": f"60% of the lines of solution 3 are in {TOOL_DIR}/venv/x.py"}
+    ]
+    in_image = {**in_tool, "tests 2": {"share": 1.0, "place": "/cache/y.py"}}
+    assert None in [e["feature"] for e in checked(monkeypatch, in_image, always)]

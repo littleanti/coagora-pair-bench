@@ -1,8 +1,14 @@
 """Runs inside a container of a task image: is a solution or a hidden test still in there?
 
-``scan.py`` reads ``{"skip": [folders], "texts": {name: [lines]}}`` from stdin. It looks through every
-file, every member of an archive and every object of every git repository, and prints for each text
-the place that holds the largest part of its lines: ``{name: {"share": 0..1, "place": "..."}}``.
+``scan.py`` reads ``{"repo", "skip": [folders], "texts": {name: [lines]}, "changed": [files], "tracked":
+[files]}`` from stdin and prints ``{"answers", "copies"}``:
+
+* ``answers``: it looks through every file, every member of an archive and every object of every git
+  repository, and gives for each text the place with the largest part of its lines,
+  ``{name: {"share": 0..1, "place": "..."}}``;
+* ``copies``: other copies of the project, ``[[folder in the repository, folder elsewhere], ...]``. A
+  later release may hold a solution in other words. ``changed`` are the files that solutions change.
+
 Standard library only, because the tool's Python runs it.
 """
 
@@ -70,6 +76,28 @@ def git_objects(folder: str) -> Iterator[tuple[str, bytes]]:
         raise SystemExit(f"git cat-file in {folder} failed")
 
 
+def copies(repo: str, changed: list[str], tracked: list[str], paths: list[str]) -> list[list[str]]:
+    """Folders outside the repository with at least half of the files (and 3) of one of its folders."""
+    pairs = set()
+    for path in paths:
+        there = path.split("/")
+        for file in changed:
+            here = file.split("/")
+            same = 0
+            while same < len(here) and here[-1 - same] == there[-1 - same]:
+                same += 1
+            if same:  # the topmost folder of the same name, else the two folders that hold the file
+                cut = max(same - 1, 1)
+                pairs.add(("/".join(here[:-cut]), "/".join(there[:-cut])))
+    found = []
+    for ours, theirs in sorted(pairs):
+        inside = [f[len(ours) :].lstrip("/") for f in tracked if not ours or f.startswith(f"{ours}/")]
+        shared = sum(os.path.isfile(f"{theirs}/{f}") for f in inside)
+        if shared >= 3 and shared * 2 >= len(inside):
+            found.append([ours, theirs])
+    return [p for p in found if not any(p[1].startswith(f"{q[1]}/") for q in found)]
+
+
 def search(texts: dict[str, list[str]], places: Iterator[tuple[str, bytes]]) -> dict[str, dict]:
     wanted: dict[bytes, list[str]] = {}
     for name, lines in texts.items():
@@ -91,6 +119,20 @@ def search(texts: dict[str, list[str]], places: Iterator[tuple[str, bytes]]) -> 
     return best
 
 
-if __name__ == "__main__":
+def main() -> None:
     job = json.loads(sys.stdin.readline())
-    print(json.dumps(search(job["texts"], files({"/proc", "/sys", "/dev", *job["skip"]}))), flush=True)
+    names = {f.rsplit("/", 1)[-1] for f in job["changed"]}
+    paths: list[str] = []
+
+    def places() -> Iterator[tuple[str, bytes]]:
+        for place, content in files({"/proc", "/sys", "/dev", *job["skip"]}):
+            if place.rsplit("/", 1)[-1] in names and not place.startswith(job["repo"] + "/"):
+                paths.append(place)
+            yield place, content
+
+    answers = search(job["texts"], places())
+    print(json.dumps({"answers": answers, "copies": copies(job["repo"], job["changed"], job["tracked"], paths)}))
+
+
+if __name__ == "__main__":
+    main()

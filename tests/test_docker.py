@@ -40,7 +40,7 @@ def run_pairs(work: Path, mock: str, pairs: list[tuple[int, int]], *more: str, d
     body = {
         "pairs": [{"task": TASK, "features": list(p)} for p in pairs],
         "b_delay_s": delay,
-        "pilot": {k: v for k, v in config.items() if k not in ("pairs", "left_out")},
+        "pilot": {k: v for k, v in config.items() if k not in cli.FROM_PREPARE},
     }
     store.write(folder / "pairs.json", plan.freeze(body))
     assert cli.main(["run", *base, "--repetitions", "1", "--allow-few-pairs", "--limit", str(limit)]) == 0
@@ -68,6 +68,30 @@ def test_a_hanging_test_ends_at_the_time_limit(work):
         sandbox.terminate()
 
 
+def test_a_newer_copy_of_the_project_is_found_and_tested(work, monkeypatch):
+    """Like a library that the tool brings along: a copy with feature 1 in it, outside the repository."""
+    prepared, task = cli._prepared(work), upstream.Task(work / "cooperbench/dataset", TASK)
+    image, volume = prepared["images"][task.image], prepared["tools"]["glibc"]["volume"]
+    settings = Settings(model_profile=cli.MOCK_PROFILE, work_id=cli.work_id(work))
+    client, start = containers.connect(), containers.start
+
+    def start_with_copy(client, image, settings, role, *args, **kw):
+        box = start(client, image, settings, role, *args, **kw)
+        if role == "check":
+            containers.put(box, "/tmp", {"f.patch": task.reference(1).encode()})
+            containers.sh(box, f"cd {containers.REPO} && git apply /tmp/f.patch && mkdir -p /opt/lib && "
+                               "cp -r src/jinja2 /opt/lib/ && git reset -q --hard && rm /tmp/f.patch")  # fmt: skip
+        return box
+
+    monkeypatch.setattr(containers, "start", start_with_copy)
+    found = hiding.look(client, image["id"], volume, settings, task, [1, 2])
+    change = found["copies"]["/opt/lib/jinja2"]
+    assert hiding.leaks(found["answers"])[0]["place"].startswith("/opt/lib/jinja2/")
+    images = {task.image: image["id"]}
+    passed = [evaluate.passes(client, images, settings, work / "cooperbench/dataset", task, f, change) for f in (1, 2)]
+    assert passed == [True, False]
+
+
 def test_answers_are_in_the_history_and_gone_from_a_room(work):
     """The image as it is gives answers away; the room does not. The first half shows that the
     search finds what is there."""
@@ -75,9 +99,11 @@ def test_answers_are_in_the_history_and_gone_from_a_room(work):
     image, volume = prepared["images"][task.image], prepared["tools"]["glibc"]["volume"]
     settings = Settings(model_profile=cli.MOCK_PROFILE, work_id=cli.work_id(work))
     before = hiding.look(containers.connect(), image["id"], volume, settings, task, task.features(), history=True)
-    assert hiding.leaks(before) and all("/.git object " in leak["place"] for leak in hiding.leaks(before))
-    assert set(image["answers"]) == set(before) and hiding.leaks(image["answers"]) == []
-    assert prepared["left_out"] == {}
+    leaks = hiding.leaks(before["answers"])
+    assert leaks and all("/.git object " in leak["place"] for leak in leaks)
+    after = hiding.look(containers.connect(), image["id"], volume, settings, task, task.features())
+    assert set(after["answers"]) == set(before["answers"]) and hiding.leaks(after["answers"]) == []
+    assert not [e for e in prepared["left_out"] if "lines" in e["reason"]]
 
 
 def test_our_merge_agrees_with_the_conflicts_that_cooperbench_records(work):
