@@ -9,7 +9,7 @@ from collections import Counter
 from pathlib import Path
 from statistics import median
 
-from pairbench import __version__, containers, hiding, plan, report, runner, store, toolbundle, upstream
+from pairbench import __version__, containers, evaluate, hiding, plan, report, runner, store, toolbundle, upstream
 from pairbench.settings import Settings, UsageError, check_label, digest, read_access
 
 MOCK_PROFILE = {
@@ -369,7 +369,7 @@ def main(argv: list[str] | None = None) -> int:
     args.work = args.work.resolve()
     try:
         args.action(args)
-    except (UsageError, containers.RoomError) as e:
+    except (UsageError, containers.RoomError, evaluate.EvaluationError) as e:
         print(f"pairbench: {e}", file=sys.stderr)
         return 2
     except containers.DOCKER_TROUBLE as e:  # also a full disk

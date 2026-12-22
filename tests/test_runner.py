@@ -514,3 +514,17 @@ def test_answers_in_the_image_cost_the_task_and_in_the_tool_the_feature(monkeypa
     ]
     in_image = {**in_tool, "tests 2": {"share": 1.0, "place": "/cache/y.py"}}
     assert None in [e["feature"] for e in checked(monkeypatch, in_image, always)]
+
+
+def test_trouble_with_docker_leaves_no_feature_out(monkeypatch):
+    outcomes = iter(["no container", None, "no container", "no container", "no container"])
+
+    def run_patch_test(*args, **kw):
+        error = next(outcomes)
+        return {"passed": error is None, "error": error}
+
+    monkeypatch.setattr(upstream, "load_evaluator", lambda: types.SimpleNamespace(run_patch_test=run_patch_test))
+    settings = Settings(model_profile=PROFILE)
+    assert evaluate.passes(None, {}, settings, None, CHECK, 1, None) is True  # the second try
+    with pytest.raises(evaluate.EvaluationError, match="no container"):
+        evaluate.passes(None, {}, settings, None, CHECK, 1, None)

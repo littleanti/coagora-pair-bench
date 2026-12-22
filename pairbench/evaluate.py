@@ -85,7 +85,7 @@ class Backend:
         container = containers.start(client, self.images[image], self.settings, "evaluation", workdir)
         containers.sh(container, f"mkdir -p {OFFLINE_DIR}")
         containers.put(container, OFFLINE_DIR, dict.fromkeys(("pip", "pip3", "uv"), _INSTALLER.encode()), 0o755)
-        path = {"PATH": f"{OFFLINE_DIR}:{containers.sh(container, 'printf %s "$PATH"')}"}
+        path = {"PATH": f"{OFFLINE_DIR}:" + containers.sh(container, 'printf %s "$PATH"')}
         sandbox = Limited(container, workdir, timeout)
         sandbox.exec("mkdir", "-p", "/patches")
         return sandbox
@@ -123,12 +123,21 @@ def passes(client, images, settings: Settings, dataset, task, feature: int, patc
     """Does this change, or the reference solution (None), pass the hidden tests of a feature?"""
     global _backend
     evaluator = upstream.load_evaluator()
-    _backend = Backend(client, images, settings)
-    result = evaluator.run_patch_test(
-        task.repo, task.number, feature, patch,
-        timeout=settings.eval_timeout_s, backend="docker", dataset_dir=dataset,
-    )  # fmt: skip
-    return bool(result["passed"])
+    error = ""
+    for _ in range(TRIES):
+        _backend = Backend(client, images, settings)
+        try:
+            result = evaluator.run_patch_test(
+                task.repo, task.number, feature, patch,
+                timeout=settings.eval_timeout_s, backend="docker", dataset_dir=dataset,
+            )  # fmt: skip
+        except containers.DOCKER_TROUBLE as e:
+            error = containers.trouble(e)
+            continue
+        if result["error"] in (None, "Agent patch is empty"):  # empty: it changes test files only
+            return bool(result["passed"])
+        error = f"evaluation: {result['error'][:300]}"
+    raise EvaluationError(error)  # says nothing about the feature: nothing is left out for it
 
 
 def _score(client, images, settings, dataset, task, features, condition, patches, resolved) -> dict:
