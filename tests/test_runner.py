@@ -110,6 +110,15 @@ def test_whole_chain_and_no_private_value_anywhere(work, capsys):
         assert not [p for p in files if value.encode() in p.read_bytes()], value
 
 
+def test_report_reads_the_rows_that_run_writes(work, capsys):
+    for command in (["pilot"], ["select"], ["run", "--allow-few-pairs"], ["report"]):
+        assert call(work, *command, "--mock", "reference") == 0
+    text = capsys.readouterr().out
+    assert "| parallel | 1 1 1 1 1 | 1 | 1 | 1 |" in text
+    assert text.count("are not distinguishable") == 3
+    assert "| separate | 5 | 40.0 | 10.0 | 10.0 | 1.0 | 200 | 10 |" in text
+
+
 def test_rows_hold_what_the_report_needs(work):
     call(work, "pilot")
     call(work, "select")

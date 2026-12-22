@@ -19,12 +19,12 @@ TRIED = {"pairs": 40, "eligible": 9}
 
 
 def result(key: tuple, passed: bool, seconds: float | None = 100.0, error: str = "") -> dict:
-    task, a, b, condition, repetition = key
+    task, a, b, condition, _ = key
     person = {"seconds": seconds, "stop_reason": "finished" if seconds else "time_limit"}
     combine = {"status": "clean" if passed else "conflicts", "seconds": 1.5}
     return {
         "key": ["run", *key], "task": task, "features": [a, b], "condition": condition,
-        "repetition": repetition, "passed": passed, "harness_error": error, "image": "sha256:1",
+        "passed": passed, "harness_error": error, "image": "sha256:1",
         "people": {"A": person, "B": person}, "both_finished_s": seconds, "confirmations": [],
         "questions": [], "config": digest(CONFIG), "harness": "h",
         "combine": combine if condition == "separate" else None,
@@ -71,7 +71,7 @@ def test_no_verdict_while_runs_are_missing_or_only_harness_errors_exist():
 
 
 def test_too_few_repetitions_or_pairs_give_no_comparison():
-    assert "No verdict:** 3 repetitions" in build([r for r in rows(WINS) if r["repetition"] < 4], {**CONFIG, "repetitions": 3})
+    assert "No verdict:** 3 repetitions" in build([r for r in rows(WINS) if r["key"][5] < 4], {**CONFIG, "repetitions": 3})
     few = build([r for r in rows(WINS) if r["task"] in ("a_task/task0", "a_task/task1")], pairs=PAIRS[:2])
     assert "No comparison." in few and "Only 2 pairs were left" in few and "## Pilot section" in few
     assert "| separate |" not in few and "distinguishable" not in few

@@ -113,10 +113,9 @@ def build(config: dict, pairs: list[tuple], rows: list[dict], pilot: list[str], 
         ]
         return "\n".join(lines + pilot) + "\n"
 
+    # A key is ("run", task, feature, feature, condition, repetition).
     by = {c: [r for k, r in sorted(done.items()) if k[4] == c] for c in CONDITIONS}
-    passing = {
-        c: [sum(r["passed"] for r in by[c] if r["repetition"] == n) for n in whole] for c in CONDITIONS
-    }
+    passing = {c: [sum(r["passed"] for r in by[c] if r["key"][5] == n) for n in whole] for c in CONDITIONS}
     lines += [f"## Pairs that passed, of {len(pairs)}", ""]
     lines += _table(
         ["condition", "each complete repetition", "min", "median", "max"],
