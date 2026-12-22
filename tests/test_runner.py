@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 import types
 from collections import Counter
+from pathlib import Path
 
 import pytest
 import requests
 
-from pairbench import cli, collect, containers, evaluate, hiding, plan, store, upstream
+from pairbench import cli, collect, containers, evaluate, hiding, plan, store, testoutput, upstream
+from pairbench.inroom import scan
 from pairbench.relay import Relay, RelayError
 from pairbench.settings import (
     CONDITIONS,
@@ -39,7 +44,7 @@ PREPARED = {
     "candidates": 1,
     "left_out": [],
     "usable_table": [["in the list", 2, 1], ["usable", 2, 1]],
-    "installs": {TASK: {"1": ["failed: pip install usual"]}},
+    "seen": {TASK: {"1": {"installs": ["failed: pip install usual"]}}},
 }
 
 
@@ -53,7 +58,8 @@ def work(tmp_path, monkeypatch):
         (folder / "feature.patch").write_text("patch")
     (tmp_path / "cooperbench/dataset/lib_task/task1/combined.patch").write_text("patch")
     (tmp_path / "prepared.json").write_text(json.dumps(PREPARED))
-    state = types.SimpleNamespace(path=tmp_path, errors=[], jobs=[], passed=True, merge="clean", scored="clean", late=1)
+    state = types.SimpleNamespace(path=tmp_path, errors=[], jobs=[], passed=True, merge="clean", scored="clean", late=1,
+                                  first=0.5, takes=10, further="finished")  # A sends half a second after the common start
 
     def session(client, image, volume, settings, jobs, access, keep, as_scored):
         state.jobs.append(jobs)
@@ -62,23 +68,23 @@ def work(tmp_path, monkeypatch):
         results = []
         for job in jobs:
             people = {
-                p["role"]: {"stop_reason": "finished", "detail": "named", "sent_s": p["delay_s"] * state.late, "turn": "turn-1",
-                            "ended_s": p["delay_s"] + 10, "named_s": 1, "stream_drops": 0}
+                p["role"]: {"stop_reason": "finished", "detail": "named", "sent_s": state.first + p["delay_s"] * state.late, "turn": "turn-1",
+                            "ended_s": state.first + p["delay_s"] + state.takes, "named_s": 1, "stream_drops": 0}
                 for p in job["people"]
             }  # fmt: skip
             tokens = {"calls": 2, "input": 100, "cached": 0, "output": 5, "unreported": 0}
             results.append({"failure": "", "patch_is_utf8": True, "patch_saved_as_is": True, "parallel": False, "way_ms": 1.5, "people": people, "further": {}, "confirmations": [],
-                            "questions": [], "tokens": tokens, "model_failures": []})  # fmt: skip
+                            "questions": [], "tokens": tokens, "model_failures": [], "model_failure_count": 0})  # fmt: skip
         merge = resolved = None
         if as_scored:
             merge = {"status": state.merge, "seconds": 2.0}
             if state.merge == "conflicts":
-                further = {"stop_reason": "finished", "detail": "named", "sent_s": 50.0, "ended_s": 57.0}
+                further = {"stop_reason": state.further, "detail": "named", "sent_s": 50.0, "ended_s": 57.0}
                 results[1]["further"], resolved = {"B": further}, "resolved"
         return containers.Outcome(results, ["diff"] * len(jobs), merge, resolved)
 
     def score(client, images, settings, dataset, task, features, condition, patches, resolved):
-        tests = [{"feature": f, "passed": state.passed, "ran": True, "output": "log"} for f in features]
+        tests = [{"feature": f, "passed": state.passed, "state": "tests ran", "output": "log"} for f in features]
         merge = {"status": state.scored, "applied": [], "passed_as_merged": state.scored == "clean"}
         return {"tests": tests, "passed": state.passed, "merge": merge if condition == SEPARATE else None,
                 "timed_out": False, "seconds": 1, "tries": 1, "installs": ["failed: pip install new", "failed: pip install usual"]}  # fmt: skip
@@ -166,12 +172,108 @@ def test_resolving_counts_for_both_but_not_for_a(work):
     assert row["resolution"]["seconds"] == 7
 
 
-def test_a_request_of_b_that_is_off_its_time_is_a_harness_error(work):
+def test_a_pair_whose_resolving_did_not_finish_is_not_finished(work):
+    work.merge, work.scored, work.further = "conflicts", "conflicts", "time_limit"
+    row = rows_by_condition(work)[SEPARATE]
+    assert row["both_finished_s"] is None and row["a_finished_s"] == 10
+    assert row["resolution"]["stop_reason"] == "time_limit"
+
+
+def test_without_overlap_the_run_says_so(work):
+    work.takes = 3  # B sends 4 s after A
+    assert not any(row["overlap"] for row in rows_by_condition(work).values())
+
+
+@pytest.mark.parametrize("late, off", [(0.5, -2.0), (0.85, -0.6), (1.15, 0.6), (0.9, None), (1.1, None)])
+def test_a_request_of_b_that_is_off_its_time_is_a_harness_error(work, late, off):
+    """Half a second is the most, too early or too late."""
     call(work, "pilot")
     call(work, "select")
-    work.late = 0.5  # 2 s instead of 4 s
-    assert call(work, "run", "--allow-few-pairs") == 2
-    assert rows(work, "run")[0]["harness_error"] == "B's request came 2.0 s after A's, not 4 s"
+    work.late = late
+    assert call(work, "run", "--allow-few-pairs") == (0 if off is None else 2)
+    row = rows(work, "run")[0]
+    assert row["harness_error"] == ("" if off is None else f"B's request came {4 + off:.1f} s after A's, not 4 s")
+    assert row["b_off_s"] == pytest.approx(4 * (late - 1), abs=0.001)
+
+
+def test_checks_are_done_again_when_anything_changes(tmp_path, monkeypatch):
+    asked = []
+    monkeypatch.setattr(hiding, "check", lambda *a: asked.append(a[6]) or {"left_out": [], "seen": {}})
+    (tmp_path / "cooperbench/dataset" / TASK).mkdir(parents=True)
+    args = types.SimpleNamespace(work=tmp_path)
+
+    def check(image="sha256:1", wheel="w1", packages="p1", second=2, task=TASK):
+        tools = {"glibc": {"wheel_sha256": wheel, "packages": packages, "volume": "v"}}
+        pairs = [(TASK, 1, second), ("other_task/task2", 1, 2)]
+        cli._checked(args, None, tools, {"id": image, "flavour": "glibc"}, "img:task1", task, pairs)
+        return len(asked)
+
+    assert (check(), check()) == (1, 1)  # known
+    assert (check(image="sha256:2"), check(wheel="w2"), check(packages="p2"), check(second=3)) == (2, 3, 4, 5)
+    assert check() == 5  # the first one is still known
+    for number, module in enumerate((hiding, scan, evaluate, testoutput), 6):
+        changed = tmp_path / f"{number}.py"
+        changed.write_text(Path(module.__file__).read_text("utf-8") + "# changed\n", "utf-8")
+        monkeypatch.setattr(module, "__file__", str(changed))
+        assert check() == number, module.__name__
+    (tmp_path / "known.json").write_text("[]")
+    monkeypatch.setattr(hiding, "KNOWN_UNSTABLE", tmp_path / "known.json")
+    assert check() == 10
+
+
+class Room:
+    """Stands in for a room in ``containers.session``; its people end at 5 and 40 s."""
+
+    merges_as, alive = "clean", True
+    asked: list[dict]
+
+    def __init__(self, client, image, volume, settings, job, access) -> None:
+        self.container, self.number, self.waited = None, job, []
+
+    def begin(self): ...
+    def read_line(self, timeout):
+        return "READY 100.0"
+
+    def say(self, text):
+        if text.startswith("MORE "):
+            Room.asked.append(json.loads(text.removeprefix("MORE ")))
+
+    def settled(self, timeout):
+        return {"people": {"AB"[self.number]: {"ended_s": (5.0, 40.0)[self.number]}}, "room_alive": self.alive}
+
+    def patch(self, keep, name):
+        return f"{self.number} {name}"
+
+    def merge(self, theirs, mine):
+        return {"status": self.merges_as, "seconds": 2.5}
+
+    def end(self): ...
+    def collect(self, keep):
+        return {}
+
+    def remove(self): ...
+
+
+@pytest.mark.parametrize(
+    "status, limit, alive, left",
+    [
+        ("conflicts", 100, True, 57.5),  # what the requests and the merge have used is gone
+        ("conflicts", 42, True, None),
+        ("conflicts", 100, False, None),
+        ("clean", 100, True, None),
+        ("missing_input", 100, True, None),
+    ],
+)
+def test_b_is_asked_again_only_after_conflicts_and_for_the_time_that_is_left(monkeypatch, status, limit, alive, left):
+    monkeypatch.setattr(containers, "RoomContainer", Room)
+    monkeypatch.setattr(containers, "sh", lambda *a: "")
+    monkeypatch.setattr(Room, "merges_as", status)
+    monkeypatch.setattr(Room, "alive", alive)
+    monkeypatch.setattr(Room, "asked", [], raising=False)
+    settings = Settings(model_profile=PROFILE, time_limit_s=limit)
+    done = containers.session(None, "i", "v", settings, [0, 1], {}, [None, None], lambda patch: patch)
+    assert [a["limit_s"] for a in Room.asked] == ([] if left is None else [left])
+    assert done.resolved == (None if left is None else "1 resolved.diff") and done.merge["status"] == status
 
 
 def test_the_change_is_tested_as_it_is_and_saved_without_private_values(tmp_path, monkeypatch):
@@ -363,13 +465,10 @@ def test_conditions_differ_only_in_the_contract():
 class Evaluator:
     """CooperBench's functions with fixed answers."""
 
-    def __init__(self, merge="clean", output="ok", control=True, passed=False, solo=True, errors=0):
+    def __init__(self, merge="clean", output="tests/a.py::b FAILED", control=True, passed=False, solo=True, errors=0):
         self.merge, self.output, self.control, self.passed = merge, output, control, passed
         self.solo, self.errors = solo, errors
         self.calls: list[str] = []
-
-    def _parse_results(self, output):
-        return {"passed": int("ok" in output), "failed": 0}
 
     def test_merged(self, *args, **kw):
         self.calls.append("merged")
@@ -424,6 +523,25 @@ def test_merged_changes_count_as_the_evaluator_says(monkeypatch, merge, passed):
     assert result["passed"] is result["merge"]["passed_as_merged"] is passed
 
 
+@pytest.mark.parametrize("failing", [1, 2])
+@pytest.mark.parametrize("condition", [SEPARATE, "resolved", "serial", PARALLEL])
+def test_a_run_with_one_of_its_two_features_does_not_pass(monkeypatch, condition, failing):
+    evaluator = Evaluator(merge="conflicts" if condition == "resolved" else "clean")
+
+    def one_fails(*args, **kw):
+        sides = {f"feature{f}": {"passed": f != failing, "test_output": evaluator.output} for f in (1, 2)}
+        return {"apply_status": {"agent1": "applied"}, "merge": {"status": evaluator.merge}, "error": None, **sides}
+
+    evaluator.test_merged = evaluator.test_solo = one_fails
+    monkeypatch.setattr(upstream, "load_evaluator", lambda folder=None: evaluator)
+    patches, resolved = (["a", "b"], None) if condition == SEPARATE else (["a", "b"], "whole")
+    condition, patches = (SEPARATE, patches) if condition in (SEPARATE, "resolved") else (condition, ["a"])
+    task, settings = types.SimpleNamespace(repo="lib_task", number=1), Settings(model_profile=PROFILE)
+    result = evaluate.score(None, {}, settings, None, task, [1, 2], condition, patches, resolved)
+    assert result["passed"] is False and [t["passed"] for t in result["tests"]] == [failing != 1, failing != 2]
+    assert not result["merge"] or result["merge"]["passed_as_merged"] is False
+
+
 def test_an_evaluation_error_is_scored_again(monkeypatch):
     evaluator = Evaluator(passed=True, errors=2)
     result = scored(monkeypatch, evaluator)
@@ -452,6 +570,70 @@ def test_docker_trouble_is_told_without_a_traceback(work, monkeypatch, capsys):
     monkeypatch.setattr(containers, "leftovers", stalled)
     assert call(work, "pilot") == 2
     assert capsys.readouterr().err.startswith("pairbench: docker: ReadTimeout: timed out")
+
+
+@pytest.mark.parametrize("control", [True, False])
+def test_tests_that_did_not_end_in_time_are_checked_with_the_reference_solution(monkeypatch, control):
+    """The change may hang, or the machine may be too slow today."""
+    evaluator = Evaluator(control=control)
+    run_patch_test = evaluator.run_patch_test
+
+    def slow(*args, **kw):
+        evaluate._backend.timed_out |= args[3] is not None
+        return run_patch_test(*args, **kw)
+
+    evaluator.run_patch_test = slow
+    if control:
+        result = scored(monkeypatch, evaluator, (1,), ("a",))
+        assert result["timed_out"] and result["tests"][0]["control_passed"] and not result["passed"]
+    else:
+        with pytest.raises(evaluate.EvaluationError, match="reference solution of feature 1 fails"):
+            scored(monkeypatch, evaluator, (1,), ("a",))
+
+
+def test_a_container_that_cannot_be_set_up_is_removed(monkeypatch):
+    theirs = types.SimpleNamespace(DockerExecResult=None, DockerSandbox=object)
+    for name in ("cooperbench", "cooperbench.eval", "cooperbench.eval.backends"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "cooperbench.eval.backends.docker", theirs)
+    removed = []
+    box = types.SimpleNamespace(remove=lambda **kw: removed.append(kw))
+
+    def broken(*args, **kw):
+        raise requests.exceptions.ConnectionError("gone")
+
+    monkeypatch.setattr(containers, "connect", lambda *a: None)
+    monkeypatch.setattr(containers, "start", lambda *a, **kw: box)
+    monkeypatch.setattr(containers, "sh", broken)
+    backend = evaluate.Backend(None, {"i": "sha256:1"}, Settings(model_profile=PROFILE))
+    with pytest.raises(requests.exceptions.ConnectionError):
+        backend.create_sandbox("i")
+    assert removed == [{"force": True, "v": True}]
+
+
+def installer(tmp_path, *command: str, fails: bool = False) -> tuple[int, str, str]:
+    """Run the stand-in for an installer; the real one is a script that prints its environment."""
+    shim, real = tmp_path / "shim", tmp_path / "real"
+    for folder in (shim, real):
+        folder.mkdir(exist_ok=True)
+    for name in ("pip", "uv"):
+        (shim / name).write_text(evaluate._INSTALLER.replace(evaluate.OFFLINE_DIR, str(shim)))
+        (real / name).write_text(f"#!/bin/sh\necho real $0; env\nexit {int(fails)}\n")
+        (shim / name).chmod(0o755)
+        (real / name).chmod(0o755)
+    done = subprocess.run(command, capture_output=True, text=True, env={"PATH": f"{shim}:{real}:{os.environ['PATH']}"})
+    log = shim / "log"
+    return done.returncode, done.stdout, log.read_text() if log.exists() else ""
+
+
+def test_an_installer_uses_what_is_there_and_its_failure_does_not_stop_the_tests(tmp_path):
+    for name in ("pip", "uv"):
+        code, printed, log = installer(tmp_path, name, "install", "x")
+        assert code == 0 and "real" in printed and log == ""
+        assert {"PIP_NO_INDEX=1", "UV_OFFLINE=1"} <= set(printed.splitlines())
+    assert installer(tmp_path, "pip", "uninstall", "-y", "x")[::2] == (0, "skipped: pip uninstall -y x\n")
+    code, _, log = installer(tmp_path, "uv", "pip", "install", "y", fails=True)
+    assert code == 0 and log.splitlines()[-1] == "failed: uv pip install y"
 
 
 def test_tests_that_never_ran_are_checked_with_the_reference_solution(monkeypatch):
@@ -500,8 +682,8 @@ def checked(monkeypatch, tests, found=None, copies=None) -> list[dict]:
     monkeypatch.setattr(hiding, "look", lambda *a: found)
     monkeypatch.setattr(evaluate, "trial", trial)
     result = hiding.check(None, {"img:task1": "x"}, "v", Settings(model_profile=PROFILE), None, CHECK, [1, 2])
-    assert all(lines == ["failed: pip solution"] for lines in result["installs"].values())
-    return [{k: v for k, v in e.items() if k != "detail"} for e in result["left_out"]]
+    assert all(seen["installs"] == ["failed: pip solution"] for seen in result["seen"].values())
+    return [{k: v for k, v in e.items() if k not in ("detail", "output")} for e in result["left_out"]]
 
 
 def test_a_feature_is_used_if_its_tests_need_the_solution_and_pass_with_it(monkeypatch):
@@ -551,6 +733,49 @@ def test_a_feature_whose_tests_pass_without_a_solution_is_not_used(monkeypatch, 
     assert checked(monkeypatch, tests) == [{"feature": 1, "reason": "passes without a solution"}]
 
 
+def test_a_feature_that_is_known_to_be_unstable_stays_out_whatever_three_runs_say(monkeypatch, tmp_path):
+    def tests(feature, change, run):
+        return {"new": change == "solution"}
+
+    known = tmp_path / "known.json"
+    known.write_text(json.dumps([{"task": TASK, "feature": f, "why": "map order", "evidence": "17 of 20"} for f in (2, 9)]))
+    monkeypatch.setattr(hiding, "KNOWN_UNSTABLE", known)
+    assert checked(monkeypatch, tests) == [{"feature": 2, "reason": "unstable", "evidence": "17 of 20"}]
+
+
+def test_the_file_of_unstable_features_can_be_used():
+    (entry,) = hiding.known_unstable("go_chi_task/task56").values()
+    assert entry["reason"] == hiding.UNSTABLE and "map" in entry["detail"] and entry["evidence"]
+
+
+def test_what_a_test_run_showed_is_kept_with_the_verdict(monkeypatch):
+    """Which kind of failure it was on the starting state, and what a failed reference run printed."""
+    outputs = {(None, 1): printed(old=True, new=True), (evaluate.NOTHING, 1): "FAIL\tx/y [build failed]",
+               (None, 2): "nothing at all"}  # fmt: skip
+
+    def trial(client, images, settings, dataset, task, feature, patch):
+        return {"passed": patch is None and feature == 1, "output": outputs[patch, feature], "installs": []}
+
+    monkeypatch.setattr(hiding, "look", lambda *a: {"answers": {}, "blocks": [], "copies": {}})
+    monkeypatch.setattr(evaluate, "trial", trial)
+    result = hiding.check(None, {"img:task1": "x"}, "v", Settings(model_profile=PROFILE), None, CHECK, [1, 2])
+    (left_out,), seen = result["left_out"], result["seen"]
+    assert (left_out["feature"], left_out["reason"], left_out["output"]) == (2, hiding.NO_TEST, "nothing at all")
+    assert hiding.in_words(seen["1"]) == "with its solution 2 passed, 0 failed; on the starting state tests could not start"
+    assert hiding.in_words(seen["2"]) == "with its solution no test result could be read; on the starting state not tried"
+    assert hiding.starting_states({TASK: seen}, [(TASK, 1)]) == [["- starting state: tests could not start", 1, "-"]]
+
+
+def test_no_test_that_needs_the_solution_is_an_error(monkeypatch):
+    def trial(client, images, settings, dataset, task, feature, patch):
+        return {"passed": patch is None, "output": printed(old=True), "installs": []}
+
+    monkeypatch.setattr(hiding, "look", lambda *a: {"answers": {}, "blocks": [], "copies": {}})
+    monkeypatch.setattr(evaluate, "trial", trial)
+    with pytest.raises(evaluate.EvaluationError, match="no test is known that needs the solution"):
+        hiding.check(None, {"img:task1": "x"}, "v", Settings(model_profile=PROFILE), None, CHECK, [1])
+
+
 def test_an_answer_that_the_search_finds_costs_its_feature(monkeypatch):
     form = {"share": 0.1, "own": 0.0, "place": "/x.py"}
     size = {"same": 80, "alike": 80}
@@ -564,21 +789,6 @@ def test_an_answer_that_the_search_finds_costs_its_feature(monkeypatch):
     assert checked(monkeypatch, tests, {"blocks": [block, known]}) == [{"feature": 2, **readable, "share": 0.9}]
     lines = {"solution 2": {"share": 0.6, "place": "/x.py"}, "tests 1": {"share": 0.4, "place": "/y.py"}}
     assert checked(monkeypatch, tests, {"answers": lines}) == [{"feature": 2, **readable, "share": 0.6}]
-
-
-@pytest.mark.parametrize(
-    "output, expected",
-    [
-        ("tests/a.py::t[a b] PASSED  [ 1%]\ntests/a.py::u FAILED\nFAILED tests/a.py::u - x", {"tests/a.py::t[a b]": True, "tests/a.py::u": False}),
-        ("[gw0] [ 50%] PASSED tests/a.py::t \n[gw1] [100%] ERROR tests/a.py::u ", {"tests/a.py::t": True, "tests/a.py::u": False}),
-        ("--- FAIL: TestX (0.00s)\n    --- PASS: TestX/a (0.00s)\nok  \tpkg", {"TestX": False, "TestX/a": True}),
-        ("test eval::x ... ok\ntest y ... FAILED\ntest result: FAILED. 1 passed", {"eval::x": True, "y": False}),
-        ("  ✓ adds (5 ms)\n  ✕ takes away", {"adds": True, "takes away": False}),
-        ("nothing ran", {}),
-    ],
-)  # fmt: skip
-def test_the_result_of_each_test_is_read_from_the_output(output, expected):
-    assert hiding.outcomes(output) == expected
 
 
 def test_trouble_with_docker_leaves_no_feature_out(monkeypatch):

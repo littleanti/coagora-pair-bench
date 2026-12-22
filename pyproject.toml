@@ -13,7 +13,7 @@ dynamic = ["version"]
 dependencies = ["docker>=7.0", "requests>=2.26", "rich>=13.0"]
 
 [project.optional-dependencies]
-dev = ["pytest>=7.0"]
+dev = ["pytest>=7.0", "ruff==0.17.8", "mypy==2.5.0"]
 
 [project.scripts]
 pairbench = "pairbench.cli:main"
@@ -21,8 +21,22 @@ pairbench = "pairbench.cli:main"
 [tool.setuptools]
 packages = ["pairbench", "pairbench.inroom"]
 
+[tool.setuptools.package-data]
+pairbench = ["known_unstable.json"]
+
 [tool.setuptools.dynamic]
 version = {attr = "pairbench.__version__"}
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP"]
+ignore = ["E501", "B010"]  # long texts stay in one piece; names set on another module are not ours
+
+[tool.mypy]
+packages = ["pairbench"]
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

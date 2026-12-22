@@ -33,6 +33,7 @@ def result(key: tuple, passed: bool, seconds: float | None = 100.0, error: str =
         "people": {"A": person, "B": person}, "both_finished_s": seconds, "a_finished_s": 40.0,
         "overlap": a == 1, "b_joined_a_turn": condition == "serial", "confirmations": [],
         "questions": [], "config": digest(CONFIG), "harness": "h",
+        "b_off_s": -0.02, "model_failure_count": 3 if separate else 0,
         "merge": merge if separate else None, "resolution": person if separate else None,
         "evaluation": {"timed_out": condition == "parallel" and a == 1,
                        "installs": [{"what": "x", "usual": condition == "serial"}]},
@@ -144,3 +145,29 @@ def test_attempts_that_do_not_count_are_told_per_condition():
     text = build(data + failed)
     assert f"| parallel | {30 + len(failed)} | {len(failed)} | 0 | container out of memory {len(failed)} |" in text
     assert "| serial | 31 | 0 | 1 | none | 0 |" in text  # one attempt was interrupted
+
+
+def test_what_must_be_alike_is_shown_for_every_condition():
+    """Failures of the model server, in counted and in discarded attempts, and B's time."""
+    data = rows(WINS)
+    last = next(r for r in data if r["condition"] == "parallel")
+    last["b_off_s"] = -0.42
+    lost = result(tuple(last["key"][1:]), False, error="model server: HTTP 429, still at the time limit")
+    lost["model_failure_count"], lost["b_off_s"] = 7, 9.0
+    gone = result(tuple(last["key"][1:]), False, error="docker: gone")
+    del gone["b_off_s"], gone["model_failure_count"]  # ended before anything was read from the room
+    text = build([*data, lost, gone])
+    assert "| separate | 30 of 30 | 90 | 0 of 0 | 0 | 0.02 | 0.02 |" in text
+    assert "| serial | 0 of 30 | 0 | 0 of 0 | 0 | 0.02 | 0.02 |" in text
+    assert "| parallel | 0 of 30 | 0 | 1 of 2 | 7 | 0.02 | 0.42 |" in text  # B's time: counted runs only
+
+
+def test_a_step_limit_is_told_with_its_effect():
+    limited = {**CONFIG, "options": {**CONFIG["options"], "step_limit": 40}}
+    assert "A step limit of 40 was set. It does not treat the conditions alike" in build(rows(WINS), limited)
+    assert "step limit none per turn" in build(rows(WINS)) and "treat the conditions" not in build(rows(WINS))
+
+
+def test_a_difference_that_cannot_be_seen_decides_nothing():
+    data = set_times(rows(WINS), {"separate": [9.0] * 5, "serial": [6.223] * 5, "parallel": [6.197] * 5})
+    assert "Both finished: parallel and serial are not distinguishable (6.2 to 6.2 and 6.2 to 6.2)." in build(data)

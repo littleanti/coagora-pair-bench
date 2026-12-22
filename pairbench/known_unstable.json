@@ -1,0 +1,8 @@
+[
+  {
+    "task": "go_chi_task/task56",
+    "feature": 1,
+    "why": "the solution lists the allowed methods in the random order of a Go map; the test expects GET before HEAD",
+    "evidence": "2026-12-23, CooperBench 5dc92519: the reference solution passed 17 of 20 scorings alone on the machine and 16 of 20 under heavy load, so the load is not the cause; with go test -count=200, TestMethodNotAllowed/Unregistered_Method failed 31 and 27 times: Received: [HEAD GET]"
+  }
+]

@@ -7,11 +7,12 @@ tests could not run at all today".
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
 
-from pairbench import containers, upstream
-from pairbench.settings import PARALLEL, SEPARATE, SERIAL, Settings
+from pairbench import containers, testoutput, upstream
+from pairbench.settings import PARALLEL, REPO, SEPARATE, SERIAL, Settings
 
 #: ``test_merged`` made one tree of the two changes (``identical``: both changes are the same).
 MERGED = ("clean", "identical")
@@ -39,6 +40,32 @@ case " $* " in
 esac
 "$name" "$@" || note "failed: $name $*"
 """
+
+#: Most test scripts begin with ``git clean -x``, which also deletes the files that the image's build made
+#: and git ignores (a generated ``_version.py``). Installing the project again brings them back, but not
+#: without a network. So they come back from a copy that is made before any change is applied; what a
+#: change or a test run made is gone. The same for every project.
+_IGNORED = f"{OFFLINE_DIR}/ignored"  # a list of the files, and .tar
+_GIT = f"""#!/bin/sh
+PATH=$(echo "$PATH" | sed 's#{OFFLINE_DIR}:##g')
+export PATH
+git "$@" || exit
+clean= all=
+for word do
+  case $word in clean) clean=1;; --*) ;; -*[xX]*) all=1;; esac
+done
+if [ "$clean$all" = 11 ] && [ "$(git rev-parse --show-toplevel)" = {REPO} ]; then
+  [ -f {_IGNORED} ] && {{ [ ! -s {_IGNORED} ] || tar -xf {_IGNORED}.tar -C {REPO}; }} ||
+    {{ echo "offline: the ignored files are lost"; exit 1; }}
+fi
+"""
+#: (Only if the project's script deletes them: some images have gigabytes of build output, which their
+#: scripts leave alone.)
+_KEEP_IGNORED = (
+    f"cd {REPO} && if grep -qE 'git clean -[a-zA-Z]*[xX]' /usr/local/bin/runner.sh; then "
+    f"git -c core.quotePath=off ls-files --others --ignored --exclude-standard > {_IGNORED} && "
+    f"{{ [ ! -s {_IGNORED} ] || tar -cf {_IGNORED}.tar -T {_IGNORED}; }}; fi"
+)
 
 #: A change that changes nothing: how the hidden tests do on the starting state.
 NOTHING = """diff --git a/pairbench.txt b/pairbench.txt
@@ -111,11 +138,18 @@ class Backend:
 
         client = containers.connect(self.settings.eval_timeout_s + 120)  # tests may be silent for long
         container = containers.start(client, self.images[image], self.settings, "evaluation", workdir)
-        containers.sh(container, f"mkdir -p {OFFLINE_DIR}")
-        containers.put(container, OFFLINE_DIR, dict.fromkeys(("pip", "pip3", "uv"), _INSTALLER.encode()), 0o755)
-        path = {"PATH": f"{OFFLINE_DIR}:" + containers.sh(container, 'printf %s "$PATH"')}
-        sandbox = Limited(container, workdir, timeout)
-        sandbox.exec("mkdir", "-p", "/patches")
+        try:
+            containers.sh(container, f"mkdir -p {OFFLINE_DIR}")
+            containers.sh(container, _KEEP_IGNORED)
+            tools = {**dict.fromkeys(("pip", "pip3", "uv"), _INSTALLER.encode()), "git": _GIT.encode()}
+            containers.put(container, OFFLINE_DIR, tools, 0o755)
+            path = {"PATH": f"{OFFLINE_DIR}:" + containers.sh(container, 'printf %s "$PATH"')}
+            sandbox = Limited(container, workdir, timeout)
+            sandbox.exec("mkdir", "-p", "/patches")
+        except BaseException:  # nobody else knows this container yet
+            with contextlib.suppress(*containers.DOCKER_TROUBLE):
+                container.remove(force=True, v=True)
+            raise
         return sandbox
 
 
@@ -207,9 +241,9 @@ def _score(client, images, settings, dataset, task, features, condition, patches
 
     for feature, test in zip(features, tests, strict=True):
         test["feature"] = feature
-        test["ran"] = _ran(test["output"])
-        if not test["passed"] and not test["ran"] and final:
-            # No test result at all: broken by the patch, or by the machine? The reference
+        test |= testoutput.read(test["output"]).numbers()
+        if not test["passed"] and final and (test["state"] != testoutput.RAN or timed_out):
+            # No test result, or not in time: because of the change, or of the machine? The reference
             # solution, tested now in the same way, tells.
             control = evaluator.run_patch_test(task.repo, task.number, feature, None, **common)
             if not control["passed"]:
@@ -222,11 +256,6 @@ def _score(client, images, settings, dataset, task, features, condition, patches
 def _check(result: dict) -> None:
     if result["error"]:
         raise EvaluationError(f"evaluation: {result['error'][:300]}")
-
-
-def _ran(output: str) -> bool:
-    parsed = upstream.load_evaluator()._parse_results(output)
-    return parsed["passed"] + parsed["failed"] > 0
 
 
 def _two(result: dict) -> list[dict]:

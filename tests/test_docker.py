@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from pairbench import cli, containers, evaluate, hiding, plan, runner, store, upstream
+from pairbench import cli, containers, evaluate, hiding, plan, runner, store, testoutput, upstream
 from pairbench.inroom import tunnel
 from pairbench.relay import Relay
 from pairbench.settings import Settings
@@ -74,6 +74,36 @@ def test_a_hanging_test_ends_at_the_time_limit(work):
         sandbox.terminate()
 
 
+def test_the_ignored_files_of_the_image_are_there_when_the_tests_start(work):
+    """The project's script deletes them first (``git clean -x``), and without a network no installer
+    could make them again. What a change or a test wrote there does not come back with them."""
+    prepared, task = cli._prepared(work), upstream.Task(work / "cooperbench/dataset", TASK)
+    image = prepared["images"][task.image]["id"]
+    settings = Settings(model_profile=cli.MOCK_PROFILE, work_id=cli.work_id(work))
+    listing = "find . -path ./.git -prune -o -type f -exec sha256sum {} + | sort -k2"
+    made = "src/Jinja2.egg-info/PKG-INFO"  # by the installation, when the image was built
+    room = containers.start(containers.connect(), image, settings, "test", containers.REPO)
+    try:
+        before = containers.sh(room, f"cd {containers.REPO} && {listing}")
+        containers.sh(room, containers.one_commit_script(containers.REPO))
+        assert containers.sh(room, f"cd {containers.REPO} && {listing}") == before and made in before
+        assert made in containers.sh(room, f"cd {containers.REPO} && git status --short --ignored -uall")
+    finally:
+        room.remove(force=True, v=True)
+    sandbox = evaluate.Backend(None, {task.image: image}, settings).create_sandbox(task.image, 60, containers.REPO)
+    try:
+        spoil = f"echo spoilt >> {made}; echo x > {Path(made).parent}/planted.py; echo x > new.py; echo x >> setup.py"
+        for clean in ("git clean -fdx", "git clean -xfd 2>/dev/null || true", "git clean --force -d -x"):
+            done = sandbox.exec("bash", "-c", f"set -e; {spoil}; git reset -q --hard; {clean}; {listing}")
+            files = done.stdout_read().splitlines()
+            assert done.returncode == 0 and set(before.splitlines()) <= set(files), files[-5:]
+            assert not any("planted" in line or "new.py" in line for line in files)
+        done = sandbox.exec("bash", "-c", f"{spoil}; git clean -fd; cat {Path(made).parent}/planted.py")
+        assert done.returncode == 0  # a script that keeps them keeps them as they are
+    finally:
+        sandbox.terminate()
+
+
 def test_a_newer_copy_of_the_project_is_found_and_tested(work, monkeypatch):
     """Like a library that the tool brings along: a copy with feature 1 in it, outside the repository."""
     prepared, task = cli._prepared(work), upstream.Task(work / "cooperbench/dataset", TASK)
@@ -95,9 +125,9 @@ def test_a_newer_copy_of_the_project_is_found_and_tested(work, monkeypatch):
     assert all(leak["place"].startswith("/opt/lib/jinja2/") and leak["text"].endswith("1") for leak in hiding.leaks(found))
     images, dataset = {task.image: image["id"]}, work / "cooperbench/dataset"
     copies = {"/opt/lib/jinja2": found["copies"]["/opt/lib/jinja2"]}
-    first, installs = hiding.judge(client, images, settings, dataset, task, 1, copies)
+    first, seen = hiding.judge(client, images, settings, dataset, task, 1, copies)
     assert first["reason"] == hiding.READABLE and first["place"] == "/opt/lib/jinja2" and first["share"] == 1
-    assert installs == [] and hiding.judge(client, images, settings, dataset, task, 2, copies)[0] is None
+    assert seen["installs"] == [] and hiding.judge(client, images, settings, dataset, task, 2, copies)[0] is None
 
 
 def test_a_large_change_is_scored(work):
@@ -144,7 +174,7 @@ def test_a_network_changes_no_verdict(work, monkeypatch, feature):
     def verdicts() -> list[tuple]:
         done = [evaluate.trial(client, images, settings, work / "cooperbench/dataset", task, feature, patch)
                 for patch in (evaluate.NOTHING, None)]  # fmt: skip
-        return [(d["passed"], hiding.outcomes(d["output"])) for d in done]
+        return [(d["passed"], testoutput.read_names(d["output"])) for d in done]
 
     offline = verdicts()
     monkeypatch.setattr(containers, "start", lambda *a, **kw: start(*a, **{**kw, "network": "bridge"}))

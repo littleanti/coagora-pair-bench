@@ -28,7 +28,7 @@ MOCKS = ("reference", "stubborn", "nothing", "hang", "crash")
 #: So many harness errors in a row mean that something is wrong with this machine.
 GIVE_UP_AFTER = 3
 #: How far the time between the two requests may be off.
-DELAY_TOLERANCE_S = 1.0
+DELAY_TOLERANCE_S = 0.5
 
 
 def _shell(command: str) -> dict:
@@ -165,8 +165,8 @@ class Lab:
         row.update(tests=scored["tests"], passed=scored["passed"])
         row["evaluation"] = {k: scored[k] for k in ("seconds", "tries", "timed_out")}
         # An installer that fails here but not with the reference solutions: a new dependency.
-        usual = self.prepared.get("installs", {}).get(task.id, {})
-        known = {line for f in features for line in usual.get(str(f), [])}
+        seen = self.prepared["seen"].get(task.id, {})
+        known = {line for f in features for line in seen.get(str(f), {}).get("installs", [])}
         row["evaluation"]["installs"] = [{"what": i, "usual": i in known} for i in scored["installs"]]
         if done.merge and scored["merge"]:
             row["merge"].update(scored["merge"])
@@ -247,6 +247,7 @@ def describe(
     row["confirmations"] = [c for r in results for c in r["confirmations"]]
     row["questions"] = [q for r in results for q in r["questions"]]
     row["model_failures"] = [f for r in results for f in r["model_failures"]]
+    row["model_failure_count"] = sum(r["model_failure_count"] for r in results)
     row["tokens"] = {k: sum(r["tokens"][k] for r in results) for k in results[0]["tokens"]}
     row["concurrency"] = collect.concurrency(folder)
     row["patch_bytes"] = [len(p.encode()) for p in done.patches]
@@ -256,8 +257,10 @@ def describe(
     row["way_ms"] = [r["way_ms"] for r in results]
 
     sent = {role: p["sent_s"] for role, p in people.items() if p["sent_s"] is not None}
-    if len(sent) == 2 and abs(sent["B"] - sent["A"] - b_delay_s) > DELAY_TOLERANCE_S:
-        trouble.append(f"B's request came {sent['B'] - sent['A']:.1f} s after A's, not {b_delay_s:g} s")
+    if len(sent) == 2:
+        row["b_off_s"] = round(sent["B"] - sent["A"] - b_delay_s, 3)
+        if abs(row["b_off_s"]) > DELAY_TOLERANCE_S:
+            trouble.append(f"B's request came {sent['B'] - sent['A']:.1f} s after A's, not {b_delay_s:g} s")
     further = results[-1]["further"].get("B")
     trouble += [further["detail"]] if further and further["stop_reason"] == HARNESS_ERROR else []
     row["harness_error"] = "; ".join(dict.fromkeys(t for t in trouble if t))

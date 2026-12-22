@@ -9,7 +9,7 @@ from collections import Counter
 from pathlib import Path
 from statistics import median
 
-from pairbench import __version__, containers, evaluate, hiding, plan, report, runner, store, toolbundle, upstream
+from pairbench import __version__, containers, evaluate, hiding, plan, report, runner, store, testoutput, toolbundle, upstream
 from pairbench.inroom import scan
 from pairbench.settings import CONDITIONS, Settings, UsageError, check_label, digest, make_job, read_access
 
@@ -65,7 +65,7 @@ def prepare(args) -> None:
         tools[flavour] = toolbundle.build(client, args.wheel, flavour)
         print(f"tool ({flavour}): agent-cli {tools[flavour]['version']} in volume {tools[flavour]['volume']}")
     images: dict[str, dict] = {}
-    installs: dict[str, dict] = {}
+    seen: dict[str, dict] = {}  # by task and feature: how the hidden tests did
     left_out: list[dict] = []
     for number, task in enumerate(tasks, 1):
         name = upstream.Task(dataset, task).image
@@ -75,8 +75,10 @@ def prepare(args) -> None:
         images[name] = {"id": image.id, "flavour": toolbundle.flavour_of(client, image.id)}
         print(f"[{number}/{len(tasks)}] {name}", flush=True)
         checked = _checked(args, client, tools, images[name], name, task, pairs)
-        installs[task] = checked["installs"]
+        seen[task] = checked["seen"]
         left_out += [{"task": task, **entry} for entry in checked["left_out"]]
+        for feature, what in seen[task].items():
+            print(f"  feature {feature}: {hiding.in_words(what)}", flush=True)
         for entry in checked["left_out"]:
             print(f"  left out: feature {entry['feature']}, {entry['reason']}: {entry['detail']}", flush=True)
     first = tools["glibc"]
@@ -90,8 +92,8 @@ def prepare(args) -> None:
         "features": features,
         "candidates": len(pairs),
         "left_out": left_out,
-        "usable_table": plan.usable_table(pairs, left_out, hiding.REASONS),
-        "installs": installs,
+        "usable_table": plan.usable_table(pairs, left_out, hiding.REASONS) + hiding.starting_states(seen, features),
+        "seen": seen,
     }
     path = args.work / "prepared.json"
     if path.exists():
@@ -101,7 +103,7 @@ def prepare(args) -> None:
     store.write(path, prepared, new=False)
     print()
     for what, count_features, count_pairs in prepared["usable_table"]:
-        print(f"{what:<28}{count_features:>4} features {count_pairs:>4} pairs")
+        print(f"{what:<58}{count_features:>4} features {count_pairs:>4} pairs")
     print("disk space used by Docker: docker system df")
 
 
@@ -112,7 +114,8 @@ def _checked(args, client, tools: dict, image: dict, name: str, task: str, pairs
     tool = tools[image["flavour"]]
     path = args.work / "checks.json"
     known = _json(path, "") if path.exists() else {}
-    code = [Path(module.__file__ or "").read_text("utf-8") for module in (hiding, scan, evaluate)]
+    code = [Path(module.__file__ or "").read_text("utf-8") for module in (hiding, scan, evaluate, testoutput)]
+    code.append(hiding.KNOWN_UNSTABLE.read_text("utf-8"))
     key = digest([image["id"], tool["wheel_sha256"], tool["packages"], sorted(features), code])
     if key not in known:
         settings = Settings(model_profile=MOCK_PROFILE, work_id=work_id(args.work))

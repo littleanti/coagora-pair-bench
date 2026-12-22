@@ -49,7 +49,8 @@ def _range(values: list[int]) -> str:
 
 
 def _middle(values: list[float | None]) -> float:
-    return median(math.inf if v is None else v for v in values)
+    """The median as it is shown: a difference that nobody can see decides nothing."""
+    return round(median(math.inf if v is None else v for v in values), 1)
 
 
 def _time(seconds: float) -> str:
@@ -116,6 +117,38 @@ def _left_out(tried: dict) -> list[str]:
     return lines
 
 
+def _step_limit(limit: int) -> list[str]:
+    if not limit:
+        return []
+    return [
+        "",
+        f"> **A step limit of {limit} was set. It does not treat the conditions alike:** it counts per turn, and in "
+        "`serial` one turn handles both requests if B's joins A's. Compare the conditions without a step limit.",
+    ]
+
+
+def _even(by: dict[str, list[dict]], errors: list[dict]) -> list[str]:
+    """What must be about the same in all conditions for them to be comparable."""
+
+    def failures(rows: list[dict]) -> list:
+        counts = [r.get("model_failure_count", 0) for r in rows]
+        return [f"{sum(n > 0 for n in counts)} of {len(rows)}", sum(counts)]
+
+    table = []
+    for condition, rows in by.items():
+        off = [abs(r["b_off_s"]) for r in rows]
+        lost = [e for e in errors if e["condition"] == condition]
+        times = [f"{median(off):.2f}", f"{max(off):.2f}"] if off else ["-", "-"]
+        table.append([condition, *failures(rows), *failures(lost), *times])
+    head = ["condition", "runs with failures of the model server", "failures", "discarded attempts with them",
+            "failures in these", "B's start off by, median (s)", "largest (s)"]  # fmt: skip
+    return [
+        "### Was it the same for every condition?", "", *_table(head, table), "",
+        "The tool repeats a call that fails at the server, so a run with failures can be a good one that took longer. "
+        "If the time limit comes while a turn's latest call has failed, the attempt is discarded.", "",
+    ]  # fmt: skip
+
+
 def build(
     config: dict, pairs: list[tuple], rows: list[dict], pilot: list[str], tried: dict, begun: dict[str, int]
 ) -> str:  # fmt: skip
@@ -143,6 +176,7 @@ def build(
         f"with both features solvable alone, {_added(tried)}{len(pairs)} kept. Runs: {len(plan) - len(left)} of {len(plan)} done, "
         f"{len(whole)} of {repetitions} repetitions complete.",
         f"Harness errors (repeated, not counted): {len(errors)}, see below.",
+        *_step_limit(options["step_limit"]),
         *_left_out(tried),
         "",
         LEGEND,
@@ -224,7 +258,7 @@ def build(
         ],
     )  # fmt: skip
     lines += ["", "Without overlap A was finished before B sent: such a run is a normal run, but says nothing about sharing."]
-    lines += ["", "### Attempts that do not count", ""]
+    lines += ["", *_even(by, errors), "### Attempts that do not count", ""]
     lines += _table(
         ["condition", "attempts", "harness errors", "interrupted", "reasons of the harness errors", "tests stopped at their time limit",
          "new packages not installed"],

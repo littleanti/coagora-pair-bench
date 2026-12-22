@@ -8,8 +8,11 @@ for every project. A feature is left out if
 * ``answer readable``: its solution or its hidden tests are in anything that a room can read, the
   tool's own files included - as they are, as one function in a file of any name, or in another copy
   of the project that makes tests pass which only the solution should;
-* ``fails without a network`` or ``unstable``: its reference solution does not pass every time;
-* ``passes without a solution``: its hidden tests do not fail every time on the starting state.
+* ``no test ran``, ``fails without a network`` or ``unstable``: its reference solution does not pass
+  every time;
+* ``passes without a solution``: its hidden tests do not fail every time on the starting state. They
+  also fail if they cannot start there, because they use what only the solution adds; the reference
+  solution, tested in the same way, shows that nothing else is wrong.
 """
 
 from __future__ import annotations
@@ -18,14 +21,14 @@ import json
 import re
 from pathlib import Path
 
-from pairbench import containers, evaluate
+from pairbench import containers, evaluate, testoutput
 from pairbench.inroom import scan
 from pairbench.settings import IN_DIR, REPO, TOOL_DIR, Settings
 from pairbench.upstream import Task
 
 #: Reasons, in the order in which they are looked at; a feature gets the first that applies.
-REASONS = READABLE, OFFLINE, UNSTABLE, NO_SOLUTION_NEEDED = (
-    "answer readable", "fails without a network", "unstable", "passes without a solution",
+REASONS = READABLE, NO_TEST, OFFLINE, UNSTABLE, NO_SOLUTION_NEEDED = (
+    "answer readable", "no test ran", "fails without a network", "unstable", "passes without a solution",
 )  # fmt: skip
 
 #: A place gives a text away if it holds at least this part of its lines.
@@ -150,54 +153,90 @@ def _as_change(box, ours: str, theirs: str) -> str:
     return containers.sh(box, command)
 
 
-def outcomes(output: str) -> dict[str, bool]:
-    """Which tests passed, by name, in what pytest, go test, cargo test or jest printed."""
-    found: dict[str, bool] = {}
-    for pattern in (
-        r"^(?P<name>\S+::.+?) (?P<result>PASSED|FAILED|ERROR)\b",  # pytest -v
-        r"^\[gw\d+\] \[ *\d+%\] (?P<result>PASSED|FAILED|ERROR) (?P<name>.+?)\s*$",  # with xdist
-        r"^\s*--- (?P<result>PASS|FAIL): (?P<name>\S+)",  # go test -v
-        r"^test (?P<name>.+?) \.\.\. (?P<result>ok|FAILED)\b",  # cargo test
-        r"^\s*(?P<result>[✓√✕×]) (?P<name>.+?)(?: \([\d.]+ m?s\))?\s*$",  # jest
-    ):
-        for match in re.finditer(pattern, output, re.M):
-            good = match["result"] in ("PASSED", "PASS", "ok", "✓", "√")
-            found[match["name"]] = found.get(match["name"], True) and good
-    return found
-
-
 def judge(client, images: dict[str, str], settings: Settings, dataset: Path, task: Task, feature: int,
-          copies: dict[str, str]) -> tuple[dict | None, list[str]]:  # fmt: skip
-    """Run the hidden tests: ``(why the feature is left out or None, installs that did not work)``."""
+          copies: dict[str, str]) -> tuple[dict | None, dict]:  # fmt: skip
+    """Run the hidden tests: ``(why the feature is left out or None, what was seen)``. The latter holds
+    the ``installs`` that did not work and, for every run, the state and the numbers of tests."""
 
     def trial(patch: str | None) -> dict:
         done = evaluate.trial(client, images, settings, dataset, task, feature, patch)
-        return {**done, "tests": outcomes(done["output"])}
+        try:
+            return {**done, "tests": testoutput.read_names(done["output"])}
+        except testoutput.Unreadable as e:
+            raise evaluate.EvaluationError(f"feature {feature}: {e}") from None
+
+    def numbers(runs: list[dict]) -> list[dict]:
+        return [{"ok": run["passed"], **run["tests"].numbers()} for run in runs]
 
     solved = [trial(None) for _ in range(RUNS)]
-    installs = sorted({line for run in solved for line in run["installs"]})
-    passes = sum(run["passed"] for run in solved)
-    if passes < RUNS:
-        failing = sorted({name for run in solved for name, good in run["tests"].items() if not good})
-        detail = f"its reference solution passes {passes} of {RUNS} times"
-        return _left_out(UNSTABLE if passes else OFFLINE, detail, tests=failing), installs
+    seen = {
+        "installs": sorted({line for run in solved for line in run["installs"]}),
+        "with_solution": numbers(solved),
+        "on_the_starting_state": [],
+    }
+    wrong = [run for run in solved if not run["passed"]]
+    if wrong:
+        none_ran = len(wrong) == RUNS and all(run["tests"].state != testoutput.RAN for run in wrong)
+        reason = NO_TEST if none_ran else OFFLINE if len(wrong) == RUNS else UNSTABLE
+        detail = f"its reference solution passes {RUNS - len(wrong)} of {RUNS} times"
+        failing = sorted({name for run in wrong for name in run["tests"].bad})
+        return _left_out(reason, detail, tests=failing, output=wrong[0]["output"][-4000:]), seen
     bare = [trial(evaluate.NOTHING) for _ in range(RUNS)]
+    seen["on_the_starting_state"] = numbers(bare)
     passes = sum(run["passed"] for run in bare)
     if passes:
         detail = f"its hidden tests pass on the starting state {passes} of {RUNS} times"
-        return _left_out(NO_SOLUTION_NEEDED, detail), installs
+        return _left_out(NO_SOLUTION_NEEDED, detail), seen
     # The tests that need the solution. Another release also breaks tests that have nothing to do with
     # the feature, so the verdict on the whole run would hide an answer.
-    decisive = {name for name in solved[0]["tests"] if all(run["tests"].get(name) for run in solved)}
-    decisive -= {name for run in bare for name, good in run["tests"].items() if good}
+    tests = [run["tests"] for run in solved]
+    names = {name for run in tests for name in run.good} | {n for run in bare for n in run["tests"].bad}
+    decisive = {name for name in names if all(run.passes(name) for run in tests)}
+    decisive -= {name for name in decisive if any(run["tests"].passes(name) for run in bare)}
+    if not decisive:
+        raise evaluate.EvaluationError(f"feature {feature}: no test is known that needs the solution")
     for patch, place in {patch: place for place, patch in copies.items() if patch}.items():
         run = trial(patch)
-        reached = {name for name in decisive if run["tests"].get(name)}
+        reached = {name for name in decisive if run["tests"].passes(name)}
         if reached or run["passed"]:
-            share = round(len(reached) / len(decisive), 3) if decisive else 1.0
+            share = round(len(reached) / len(decisive), 3)
             detail = f"with the copy of the project in {place}, {len(reached)} of the {len(decisive)} tests that need the solution pass"
-            return _left_out(READABLE, detail, place=place, share=share), installs
-    return None, installs
+            return _left_out(READABLE, detail, place=place, share=share), seen
+    return None, seen
+
+
+#: Features whose reference solution has failed for a reason in its own tests. They stay out, also when
+#: three runs happen to pass.
+KNOWN_UNSTABLE = Path(__file__).with_name("known_unstable.json")
+
+
+def known_unstable(task: str) -> dict[int, dict]:
+    entries = json.loads(KNOWN_UNSTABLE.read_text("utf-8"))
+    return {
+        e["feature"]: _left_out(UNSTABLE, f"known: {e['why']}", evidence=e["evidence"])
+        for e in entries
+        if e["task"] == task
+    }
+
+
+def in_words(seen: dict) -> str:
+    """How the hidden tests of one feature did, for people."""
+
+    def runs(what: str) -> str:
+        texts = [
+            f"{r['tests_passed']} passed, {r['tests_failed']} failed" if r["state"] == testoutput.RAN else r["state"]
+            for r in seen[what]
+        ]
+        return " / ".join(dict.fromkeys(texts)) or "not tried"  # one text if all three agree
+
+    return f"with its solution {runs('with_solution')}; on the starting state {runs('on_the_starting_state')}"
+
+
+def starting_states(seen: dict[str, dict], usable: list[tuple[str, int]]) -> list[list]:
+    """More lines for the table: how the hidden tests of the usable features fail without a solution."""
+    found = [seen[task][str(feature)]["on_the_starting_state"] for task, feature in usable]
+    states = [" / ".join(dict.fromkeys(run["state"] for run in runs)) for runs in found]
+    return [[f"- starting state: {state}", states.count(state), "-"] for state in sorted(set(states), reverse=True)]
 
 
 def _left_out(reason: str, detail: str, **more) -> dict:
@@ -206,8 +245,8 @@ def _left_out(reason: str, detail: str, **more) -> dict:
 
 def check(client, images: dict[str, str], volume: str, settings: Settings, dataset: Path, task: Task,
           features: list[int], say=lambda text: None) -> dict:  # fmt: skip
-    """``left_out``: ``[{"feature", "reason", "detail", ...}, ...]``; ``installs``: what an installer
-    could not do although the tests passed, by feature; and what the search found."""
+    """``left_out``: ``[{"feature", "reason", "detail", ...}, ...]``; ``seen``: what :func:`judge` saw,
+    by feature; and what the search found."""
     found = look(client, images[task.image], volume, settings, task, features)
     left_out: dict[int, dict] = {}
     for leak in leaks(found):
@@ -215,10 +254,11 @@ def check(client, images: dict[str, str], volume: str, settings: Settings, datas
         entry = _left_out(READABLE, leak["detail"], place=leak["place"], share=leak["share"])
         if entry["share"] > left_out.get(feature, {"share": 0})["share"]:
             left_out[feature] = entry
-    installs: dict[str, list[str]] = {}
+    seen: dict[str, dict] = {}
+    left_out = {**known_unstable(task.id), **left_out}
     for feature in features:
         if feature not in left_out:
-            why, installs[str(feature)] = judge(client, images, settings, dataset, task, feature, found["copies"])
+            why, seen[str(feature)] = judge(client, images, settings, dataset, task, feature, found["copies"])
             if why:
                 left_out[feature] = why
         say(f"  feature {feature}: {left_out[feature]['reason'] if feature in left_out else 'usable'}")
@@ -226,6 +266,6 @@ def check(client, images: dict[str, str], volume: str, settings: Settings, datas
         "answers": found["answers"],
         "blocks": found["blocks"],
         "copies": sorted(found["copies"]),
-        "installs": installs,
-        "left_out": [{"feature": f, **left_out[f]} for f in sorted(left_out)],
+        "seen": seen,
+        "left_out": [{"feature": f, **left_out[f]} for f in sorted(left_out) if f in features],
     }

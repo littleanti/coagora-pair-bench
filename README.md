@@ -20,7 +20,9 @@ with its `web` command.
 
 - Linux (or WSL) with Python 3.10 or newer and git
 - a Docker daemon this user can reach (`docker ps` works; `DOCKER_HOST` is respected)
-- a wheel of the `agent-cli` version to test: `python -m build --wheel` in its checkout
+- a wheel of the `agent-cli` version to test: `python -m build --wheel` in its checkout. Tested with
+  10.189.0+pt.26. (**Before publishing:** say here where `agent-cli` can be had.) Which version really ran is
+  read from the installed tool and written to every `config.json`, with the hash of the wheel
 - network access for `prepare`; nothing after it needs any, except the way to the model server
 
 ```sh
@@ -56,7 +58,7 @@ pairbench run $M                 # pairs x 3 conditions x 5 repetitions
 pairbench report --output report.md
 ```
 
-Every command can be stopped and started again; it goes on where it was. When `--limit` ends a
+If a command is cut off, start the same command again: it goes on where it was. When `--limit` ends a
 command it prints how long the rest would take at the mean time per run so far. A run takes at most
 `--time-limit` (3600 s) plus opening and testing. The pilot takes one run for each of the 77
 features and two more for each that passed. Choose `--time-limit` before the pilot: `run` insists
@@ -83,14 +85,24 @@ starts the same command as `serial`, twice. All of it is written to `config.json
 with anything different are refused, not mixed.
 
 **The people.** A gets the lower-numbered feature, B the other one, always. B sends a fixed time
-after the room has A's request (a run in which it is off by more than 1 s is repeated); the delay is set with `select`, after the pilot and before the comparison. A request is a
+after the room has A's request (a run in which it is off by more than 0.5 s is repeated, and the
+report shows for each condition how far it was off); the delay is set with `select`, after the pilot and before the comparison. A request is a
 fixed sentence and CooperBench's text of the feature. It mentions neither another person nor an
 experiment. Confirmations are approved after 2 seconds, questions get one fixed sentence
 (`pairbench/settings.py`); all are recorded.
 
-**Limits.** The time limit covers the whole run, including merging and resolving. The step limit
-(`--step-limit`, off by default) counts model calls per turn. At the time limit the agents are
-stopped at once and the code is tested as it is.
+**Limits.** The time limit covers the whole run, including merging and resolving. At the time limit the
+agents are stopped and the code is tested as it is. (A model call that is silent just then ends about 5 s
+later, because the tool takes that long to stop; the times in the results end at the limit.) There is a
+step limit (`--step-limit`), but it is off, and should stay off in a comparison: the tool counts the model
+calls of a turn, and in `serial` one turn handles both requests when B's joins A's. They would share the
+one limit, while in the other conditions each request has its own. The report says so if a limit was set.
+
+**When the model server fails.** The tool repeats a call that gets an error or loses its connection, for
+minutes if need be. If it gets an answer in the end, the run counts, with the time it took. If the tool
+gives up, or the time limit comes while the latest call of an unfinished request has failed, the run says
+nothing about the condition: it is a harness error and is run again. This is the same in every condition
+and while conflicts are resolved. The report shows how many runs had such failures.
 
 **No answers in the room.** CooperBench's images hold the project's whole git history, later commits
 with the features and their tests included. A room gets a repository with a single commit, the
@@ -105,12 +117,20 @@ report with the reason that was found first; a pair needs both of its features.
 | reason | when |
 | --- | --- |
 | `answer readable` | its solution or its hidden tests are within the agent's reach: see the three searches below |
+| `no test ran` | with its reference solution no test result can be read, in three runs |
 | `fails without a network` | its reference solution never passes its hidden tests, in three runs |
-| `unstable` | its reference solution passes only sometimes |
+| `unstable` | its reference solution passes only sometimes, or is known to: `pairbench/known_unstable.json` names such features with the evidence, and they stay out even if three runs happen to pass |
 | `passes without a solution` | its hidden tests do not fail three times out of three on the starting state |
 
+On the starting state the tests of some features cannot even start, because they use what only the solution
+adds. That counts as failing, since the reference solution passes three times by the same path. The table
+of `prepare` and the report say how many features fail in which way: `tests ran`, `tests could not start`
+(the build or the import failed) or `no test result could be read` (the script of `chi` prints nothing when
+`go test` fails, whatever the reason). `prepared.json` has the number of tests for each run, under `seen`.
+If tests ran but the harness cannot read which, or finds none that needs the solution, `prepare` stops.
+
 The searches cover everything that a room can read: files of the image and of the tool, members of
-archives, objects of git repositories. A library that the tool brings along may hold a solution, so
+archives (also of an archive in an archive), objects of git repositories. A library that the tool brings along may hold a solution, so
 the result depends on the tool's libraries: `prepare` installs their releases as of a fixed day
 (`RELEASED_BEFORE` in `pairbench/toolbundle.py`), the full list is in every `config.json`, and results
 made with other ones are refused.
@@ -134,6 +154,16 @@ made with other ones are refused.
 A block search can be wrong in both directions. A feature left out by mistake costs a pair; one that
 is missed would spoil the comparison, so the limits are on the careful side. Compiled code without its
 source is only covered by the search for lines.
+
+Two of these limits were changed on 2026-12-22, after the first results of this check, and before any run
+with a model:
+
+- *The smallest block that is searched for by its content* went from 40 to 20 tokens after three of the 20
+  images, because short solutions had no block that was large enough. An independent count found 7 more
+  features covered, 72 instead of 65.
+- *What is repeated in a block counts once* since the fifth image: a table of ten equal rows in a hidden
+  test of `chi` 56 "matched" the Go compiler by its shape alone. The same count found no feature that lost
+  its cover (59 of 59 with all names changed).
 
 On 2026-12-23, with `agent-cli` 10.189.0+pt.16, 59 of the 77 features and 37 of the 50 pairs were usable:
 
@@ -171,8 +201,11 @@ words (`RESOLVE` in `pairbench/settings.py`), if there is time left.
 
 **Scoring.** With CooperBench's own functions at the pinned commit, and without a network, like the
 rooms. Its test scripts, which stay as they are, first install packages that the images already have;
-`pip` and `uv` therefore work with what is there, and if they cannot, the tests run all the same. **So a
-change that needs a new package fails, in every condition**; `evaluation.installs` shows it. A change is
+`pip` and `uv` therefore work with what is there, and if they cannot, the tests run all the same. (The
+scripts of the 20 tasks use no other installers; `go` and `cargo` find their packages in the image.) **So a
+change that needs a new package fails, in every condition**; `evaluation.installs` shows it. Many scripts
+also delete the files that git ignores, such as a version file that the image's build made. Those come back
+as they were in the image, before the tests start; what a change or a test wrote there does not. A change is
 the difference between the working folder before and after, whatever the agent committed.
 
 | outcome | scored by | counts as |
@@ -184,12 +217,13 @@ the difference between the working folder before and after, whatever the agent c
 | evaluation error | again, up to 3 times, then a harness error | - |
 
 After a failed merge `test_merged` tests A's change alone against both features, and may call the
-pair passed. That result is not used. If no test ran at all, the reference solution is tested in the
-same way: if that fails too, it is an evaluation error, otherwise the change is to blame.
+pair passed. That result is not used. If no test result can be read, or the tests did not end in time, the
+reference solution is tested in the same way: if that fails too, it is an evaluation error, otherwise the
+change is to blame and the feature has failed. `tests[].state` says which kind of failure it was.
 
 **Verdict.** One condition passed more pairs than another only if each of its repetitions is above
 every repetition of the other. It was faster only if the median of each of its repetitions is below
-the median of every repetition of the other. Otherwise they are "not distinguishable". For
+the median of every repetition of the other, in tenths of a second as shown. Otherwise they are "not distinguishable". For
 `separate` the number after resolving counts; the one before is shown too. There is no verdict with
 runs missing, with fewer than 5 repetitions or with fewer than 6 pairs.
 
@@ -200,7 +234,9 @@ appended to. `work/*/raw/` keeps each attempt's patch, test output, room log and
 
 | field | meaning |
 | --- | --- |
-| `passed`, `tests` | both features' tests pass on the final code; each feature's result |
+| `passed`, `tests` | both features' tests pass on the final code; each feature's result, with `state`, `tests_passed` and `tests_failed` as read from the output |
+| `b_off_s` | how much later (or earlier) than planned B's request came |
+| `model_failures`, `model_failure_count` | calls that failed at the model server: the last 20, and how many |
 | `a_finished_s`, `both_finished_s` | seconds from A's request; empty if something did not finish |
 | `overlap`, `b_joined_a_turn` | B sent before A was finished; B's message was taken up by A's turn |
 | `people.A`, `people.B` | `sent_s`, `ended_s` (seconds after the common start), `named_s` (when an answer named the request), `turn`, `stop_reason`, `detail` |
@@ -223,7 +259,7 @@ appended to. `work/*/raw/` keeps each attempt's patch, test output, room log and
 | `time_limit` | not finished in time. `detail` names confirmations nobody answered |
 | `step_limit` | the turn used up its model calls |
 | `tool_error` | the tool crashed, gave up, or ended without an answer |
-| `harness_error` | Docker, memory limit, model server or connection trouble; a wrong mode of the room; B's request more than 1 s off its time |
+| `harness_error` | Docker, memory limit, model server or connection trouble; a wrong mode of the room; B's request more than 0.5 s off its time; the latest call failed at the server when the time limit came |
 
 ## The address and the key
 
@@ -263,8 +299,9 @@ the time of a small call that the relay answers itself, before the run starts.
 
 ```sh
 pip install .[dev]
-pytest                                               # no Docker, half a minute
-PAIRBENCH_TOOL=/path/to/agent-cli pytest             # also a real room with a scripted model, a minute
+ruff check . && mypy                                 # their versions and settings are in pyproject.toml
+pytest                                               # no Docker, a minute
+PAIRBENCH_TOOL=/path/to/agent-cli pytest             # also a real room with a scripted model, three minutes
 PAIRBENCH_DOCKER_TESTS=1 PAIRBENCH_WHEEL=agent_cli-*.whl pytest tests/test_docker.py
 ```
 
