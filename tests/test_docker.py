@@ -267,6 +267,49 @@ def test_our_merge_agrees_with_the_conflicts_that_cooperbench_records(work):
     assert len(known) == 45 and sum(known.values()) == 8 and found == known
 
 
+def joined(box, base: str, theirs: str, mine: str) -> tuple[str, str]:
+    """Merge like in B's copy: ``(status, all changes there)``."""
+    containers.put(box, "/tmp", {"mine.patch": mine.encode()})
+    containers.put(box, "/tmp", {f"{n}.patch": evaluate.as_scored(p).encode() for n, p in (("a", theirs), ("b", mine))})
+    containers.sh(box, f"cd {containers.REPO} && git reset -q --hard {base} && git clean -fdq && git apply /tmp/mine.patch")
+    status = containers.sh(box, containers.merge_script(containers.REPO, "/tmp", base)).split()[-2]
+    return status, containers.sh(box, f"cd {containers.REPO} && git add -A && git diff --binary --cached {base}")
+
+
+def test_a_merged_change_with_a_binary_file_is_scored_like_any_other(work):
+    """test_merged loses the content of binary files and then cannot apply the change. Without such a
+    file, its verdict and ours are the same, for good changes and for incomplete ones."""
+    prepared, dataset = cli._prepared(work), work / "cooperbench/dataset"
+    task, client = upstream.Task(dataset, TASK), containers.connect()
+    images = {name: entry["id"] for name, entry in prepared["images"].items()}
+    settings, evaluator = Settings(model_profile=cli.MOCK_PROFILE, work_id=cli.work_id(work)), upstream.load_evaluator()
+    a, b = task.reference(1), task.reference(4)
+    box = containers.start(client, images[task.image], settings, "test", containers.REPO)
+    try:
+        base = containers.sh(box, f"cd {containers.REPO} && git rev-parse HEAD").strip()
+        containers.put(box, "/tmp", {"r.patch": a.encode()})
+        picture = f"cd {containers.REPO} && git apply /tmp/r.patch && head -c 3000 /dev/urandom > src/jinja2/x.bin"
+        containers.sh(box, picture)
+        with_binary = containers.sh(box, f"cd {containers.REPO} && git add -A && git diff --binary --cached {base}")
+        cases = {name: (pair, joined(box, base, *pair)) for name, pair in
+                 {"good": (a, b), "incomplete": (evaluate.NOTHING, b), "binary": (with_binary, b)}.items()}  # fmt: skip
+    finally:
+        box.remove(force=True, v=True)
+    assert "GIT binary patch" in cases["binary"][1][1]
+    verdicts, original = {}, evaluator.test_merged
+    for name, (patches, (status, whole)) in cases.items():
+        theirs: list[dict] = []
+        evaluator.test_merged = lambda *a, seen=theirs, **k: seen.append(original(*a, **k)) or seen[-1]
+        try:
+            ours = evaluate.score(client, images, settings, dataset, task, [1, 4], "separate", list(patches), whole)
+        finally:
+            evaluator.test_merged = original
+        assert status == ours["merge"]["status"] == "clean", name
+        verdicts[name] = ([theirs[0][f"feature{n}"]["passed"] for n in (1, 2)], [t["passed"] for t in ours["tests"]])
+    assert verdicts == {"good": ([True, True], [True, True]), "incomplete": ([False, True], [False, True]),
+                        "binary": ([False, False], [True, True])}  # fmt: skip
+
+
 def test_the_scoring_trap_is_real_and_avoided(work):
     """A's change alone holds both features and conflicts with B's. The evaluator reports the pair
     as passed; for us two changes that do not merge are not a pass."""

@@ -211,13 +211,16 @@ the difference between the working folder before and after, whatever the agent c
 | outcome | scored by | counts as |
 | --- | --- | --- |
 | `serial`, `parallel` | `test_solo` on the final code | what it says |
-| `separate`, merge `clean` or `identical` | `test_merged` | what it says |
+| `separate`, merge `clean` or `identical` | `test_solo` on B's copy after the merge | what it says |
 | `separate`, merge `conflicts` | `test_solo` on B's copy after resolving | not passed before resolving; afterwards what it says |
 | `separate`, merge `missing_input` (a change does not apply) | - | not passed |
 | evaluation error | again, up to 3 times, then a harness error | - |
 
-After a failed merge `test_merged` tests A's change alone against both features, and may call the
-pair passed. That result is not used. If no test result can be read, or the tests did not end in time, the
+So the final code is scored in one way in all conditions. Only whether two changes merge is taken from
+`test_merged`; what it says about the tests is never used. After a failed merge it tests A's change alone
+against both features, and may call the pair passed. After a clean one it loses the content of binary
+files, so a change with a new picture would fail in `separate` alone. Where neither is the case, both
+ways agree (`tests/test_docker.py`). If no test result can be read, or the tests did not end in time, the
 reference solution is tested in the same way: if that fails too, it is an evaluation error, otherwise the
 change is to blame and the feature has failed. `tests[].state` says which kind of failure it was.
 

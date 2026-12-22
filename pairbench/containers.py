@@ -162,10 +162,11 @@ class Outcome:
 
     results: list[dict]
     patches: list[str]
-    #: ``separate`` only: ``{"status", "seconds"}`` of the merge in B's copy, and B's whole change
-    #: after the further request if there was one.
+    #: ``separate`` only: ``{"status", "seconds"}`` of the merge in B's copy, and everything that is
+    #: changed there in the end: with A's change merged, after conflicts as B's agent left it. None if
+    #: there is no such copy (the merge failed, and B's agent was not asked).
     merge: dict | None = None
-    resolved: str | None = None
+    joined: str | None = None
 
 
 class Process:
@@ -356,17 +357,19 @@ def session(client, image: str, volume: str, settings: Settings, jobs: list[dict
             states = [None]
             for room, line in zip(rooms, ready, strict=True):
                 room._done = line == "DONE"
-        merge = resolved = None
+        merge = joined = None
         whole = all(states)
         patches = [r.patch(k, "patch.diff") for r, k in zip(rooms, keep, strict=True)] if whole else []
         if whole and as_scored:
             merge = rooms[1].merge(as_scored(patches[0]), as_scored(patches[1]))
-            if merge["status"] == "conflicts" and _ask_again(rooms[1], states, merge, settings):
-                resolved = rooms[1].patch(keep[1], "resolved.diff")
+            if merge["status"] == "clean":
+                joined = rooms[1].patch(keep[1], "merged.diff")
+            elif merge["status"] == "conflicts" and _ask_again(rooms[1], states, merge, settings):
+                joined = rooms[1].patch(keep[1], "resolved.diff")
         for room in rooms:
             room.end()
         results = [r.collect(k) for r, k in zip(rooms, keep, strict=True)]
-        return Outcome(results, patches, merge, resolved)
+        return Outcome(results, patches, merge, joined)
     except RelayError as e:
         raise RoomError(scrub(str(e), access)) from None
     except DOCKER_TROUBLE as e:

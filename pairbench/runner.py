@@ -158,7 +158,7 @@ class Lab:
         images = {name: entry["id"] for name, entry in self.prepared["images"].items()}
         scored = evaluate.score(
             self.client, images, self.settings, self.dataset, task, features, condition,
-            done.patches, done.resolved,
+            done.patches, done.joined,
         )  # fmt: skip
         for test in scored["tests"]:
             (folder / f"tests-{test['feature']}.txt").write_text(test.pop("output"), encoding="utf-8")

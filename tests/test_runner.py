@@ -75,15 +75,15 @@ def work(tmp_path, monkeypatch):
             tokens = {"calls": 2, "input": 100, "cached": 0, "output": 5, "unreported": 0}
             results.append({"failure": "", "patch_is_utf8": True, "patch_saved_as_is": True, "parallel": False, "way_ms": 1.5, "people": people, "further": {}, "confirmations": [],
                             "questions": [], "tokens": tokens, "model_failures": [], "model_failure_count": 0})  # fmt: skip
-        merge = resolved = None
+        merge = joined = None
         if as_scored:
-            merge = {"status": state.merge, "seconds": 2.0}
+            merge, joined = {"status": state.merge, "seconds": 2.0}, "merged"
             if state.merge == "conflicts":
                 further = {"stop_reason": state.further, "detail": "named", "sent_s": 50.0, "ended_s": 57.0}
-                results[1]["further"], resolved = {"B": further}, "resolved"
-        return containers.Outcome(results, ["diff"] * len(jobs), merge, resolved)
+                results[1]["further"], joined = {"B": further}, "resolved"
+        return containers.Outcome(results, ["diff"] * len(jobs), merge, joined)
 
-    def score(client, images, settings, dataset, task, features, condition, patches, resolved):
+    def score(client, images, settings, dataset, task, features, condition, patches, joined):
         tests = [{"feature": f, "passed": state.passed, "state": "tests ran", "output": "log"} for f in features]
         merge = {"status": state.scored, "applied": [], "passed_as_merged": state.scored == "clean"}
         return {"tests": tests, "passed": state.passed, "merge": merge if condition == SEPARATE else None,
@@ -273,7 +273,7 @@ def test_b_is_asked_again_only_after_conflicts_and_for_the_time_that_is_left(mon
     settings = Settings(model_profile=PROFILE, time_limit_s=limit)
     done = containers.session(None, "i", "v", settings, [0, 1], {}, [None, None], lambda patch: patch)
     assert [a["limit_s"] for a in Room.asked] == ([] if left is None else [left])
-    assert done.resolved == (None if left is None else "1 resolved.diff") and done.merge["status"] == status
+    assert done.joined == ({"clean": "1 merged.diff"}.get(status) if left is None else "1 resolved.diff") and done.merge["status"] == status
 
 
 def test_the_change_is_tested_as_it_is_and_saved_without_private_values(tmp_path, monkeypatch):
@@ -491,12 +491,12 @@ class Evaluator:
         return {"passed": ok, "output": self.output, "error": error}
 
 
-def scored(monkeypatch, evaluator, features=(1, 2), patches=("a", "b"), resolved=None) -> dict:
+def scored(monkeypatch, evaluator, features=(1, 2), patches=("a", "b"), joined=None) -> dict:
     monkeypatch.setattr(upstream, "load_evaluator", lambda folder=None: evaluator)
     task = types.SimpleNamespace(repo="lib_task", number=1)
     settings = Settings(model_profile=PROFILE)
     condition = SEPARATE if len(features) == 2 else "alone"
-    return evaluate.score(None, {}, settings, None, task, list(features), condition, list(patches), resolved)
+    return evaluate.score(None, {}, settings, None, task, list(features), condition, list(patches), joined)
 
 
 @pytest.mark.parametrize("merge", ["conflicts", "missing_input"])
@@ -511,16 +511,19 @@ def test_a_failed_merge_never_passes_even_if_the_evaluator_says_so(monkeypatch, 
 @pytest.mark.parametrize("solved", [True, False])
 def test_the_resolved_copy_is_tested_as_one_change(monkeypatch, solved):
     evaluator = Evaluator(merge="conflicts", passed=True, solo=solved)
-    result = scored(monkeypatch, evaluator, resolved="whole")
+    result = scored(monkeypatch, evaluator, joined="whole")
     assert result["passed"] is solved and not result["merge"]["passed_as_merged"]
     assert evaluator.calls == ["merged", "solo whole"]
 
 
 @pytest.mark.parametrize("merge", ["clean", "identical"])
 @pytest.mark.parametrize("passed", [True, False])
-def test_merged_changes_count_as_the_evaluator_says(monkeypatch, merge, passed):
-    result = scored(monkeypatch, Evaluator(merge=merge, passed=passed))
+def test_the_merged_copy_is_tested_like_the_code_of_a_shared_room(monkeypatch, merge, passed):
+    """What test_merged says about the tests does not count: it cannot apply changes of binary files."""
+    evaluator = Evaluator(merge=merge, passed=not passed, solo=passed)
+    result = scored(monkeypatch, evaluator, joined="whole")
     assert result["passed"] is result["merge"]["passed_as_merged"] is passed
+    assert evaluator.calls == ["merged", "solo whole"]
 
 
 @pytest.mark.parametrize("failing", [1, 2])
@@ -534,18 +537,19 @@ def test_a_run_with_one_of_its_two_features_does_not_pass(monkeypatch, condition
 
     evaluator.test_merged = evaluator.test_solo = one_fails
     monkeypatch.setattr(upstream, "load_evaluator", lambda folder=None: evaluator)
-    patches, resolved = (["a", "b"], None) if condition == SEPARATE else (["a", "b"], "whole")
-    condition, patches = (SEPARATE, patches) if condition in (SEPARATE, "resolved") else (condition, ["a"])
+    if separate := condition in (SEPARATE, "resolved"):
+        condition = SEPARATE
+    patches, joined = (["a", "b"], "whole") if separate else (["a"], None)
     task, settings = types.SimpleNamespace(repo="lib_task", number=1), Settings(model_profile=PROFILE)
-    result = evaluate.score(None, {}, settings, None, task, [1, 2], condition, patches, resolved)
+    result = evaluate.score(None, {}, settings, None, task, [1, 2], condition, patches, joined)
     assert result["passed"] is False and [t["passed"] for t in result["tests"]] == [failing != 1, failing != 2]
-    assert not result["merge"] or result["merge"]["passed_as_merged"] is False
+    assert not separate or result["merge"]["passed_as_merged"] is False
 
 
 def test_an_evaluation_error_is_scored_again(monkeypatch):
     evaluator = Evaluator(passed=True, errors=2)
-    result = scored(monkeypatch, evaluator)
-    assert result["passed"] and result["tries"] == 3 and evaluator.calls == ["merged"] * 3
+    result = scored(monkeypatch, evaluator, joined="whole")
+    assert result["passed"] and result["tries"] == 3 and evaluator.calls == ["merged"] * 3 + ["solo whole"]
     with pytest.raises(evaluate.EvaluationError, match="no container"):
         scored(monkeypatch, Evaluator(passed=True, errors=3))
 
@@ -637,10 +641,10 @@ def test_an_installer_uses_what_is_there_and_its_failure_does_not_stop_the_tests
 
 
 def test_tests_that_never_ran_are_checked_with_the_reference_solution(monkeypatch):
-    broken_patch = scored(monkeypatch, Evaluator(output="", control=True))
+    broken_patch = scored(monkeypatch, Evaluator(output="", control=True, solo=False), joined="whole")
     assert not broken_patch["passed"] and broken_patch["tests"][0]["control_passed"]
     with pytest.raises(evaluate.EvaluationError, match="reference solution of feature 1 fails"):
-        scored(monkeypatch, Evaluator(output="", control=False))
+        scored(monkeypatch, Evaluator(output="", control=False, solo=False), joined="whole")
 
 
 def test_an_empty_patch_is_a_failed_feature(monkeypatch):

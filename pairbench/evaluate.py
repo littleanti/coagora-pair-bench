@@ -164,15 +164,15 @@ def as_scored(patch: str) -> str:
 
 
 def score(client, images, settings: Settings, dataset, task, features: list[int], condition: str,
-          patches: list[str], resolved: str | None = None) -> dict:  # fmt: skip
+          patches: list[str], joined: str | None = None) -> dict:  # fmt: skip
     """Test the outcome of one run; an evaluation that went wrong is repeated.
 
-    ``patches`` holds one patch per room; ``resolved``, for ``separate``, B's whole change after
-    B's agent was asked to resolve the conflicts."""
+    ``patches`` holds one patch per room; ``joined``, for ``separate``, all changes in B's copy after
+    the merge and, if there were conflicts, after B's agent was asked to resolve them."""
     started = time.monotonic()
     for tries in range(1, TRIES + 1):
         try:
-            scored = _score(client, images, settings, dataset, task, features, condition, patches, resolved)
+            scored = _score(client, images, settings, dataset, task, features, condition, patches, joined)
         except (EvaluationError, *containers.DOCKER_TROUBLE) as e:
             if tries == TRIES:
                 raise EvaluationError(str(e) if isinstance(e, EvaluationError) else containers.trouble(e)) from None
@@ -203,7 +203,7 @@ def trial(client, images, settings: Settings, dataset, task, feature: int, patch
     raise EvaluationError(error)  # says nothing about the feature: nothing is left out for it
 
 
-def _score(client, images, settings, dataset, task, features, condition, patches, resolved) -> dict:
+def _score(client, images, settings, dataset, task, features, condition, patches, joined) -> dict:
     global _backend
     evaluator = upstream.load_evaluator()
     _backend = backend = Backend(client, images, settings)
@@ -222,15 +222,14 @@ def _score(client, images, settings, dataset, task, features, condition, patches
         if status not in (*MERGED, "conflicts", "missing_input"):
             raise EvaluationError(f"evaluation: unknown merge status {status}")
         merge = {"status": status, "applied": list(result["apply_status"].values())}
-        # Without one merged tree, test_merged tests A's change alone against both features. That
-        # may even pass, and says nothing about the two changes together: it is never used.
-        tests = _two(result) if status in MERGED else [{"passed": False, "output": ""} for _ in features]
-        merge["passed_as_merged"] = all(t["passed"] for t in tests)
-        final = "".join(patches) if status in MERGED else None
-        if status == "conflicts" and resolved is not None:
-            final = resolved
-            result = evaluator.test_solo(task.repo, task.number, *features, resolved, **common)
+        # What test_merged says about the tests is never used. After a failed merge it tests A's change
+        # alone against both features, and that can pass; after a clean one it loses binary files.
+        _backend = backend = Backend(client, images, settings)
+        final, tests = joined, [{"passed": False, "output": ""} for _ in features]
+        if joined is not None:
+            result = evaluator.test_solo(task.repo, task.number, *features, joined, **common)
             tests = _two(result)
+        merge["passed_as_merged"] = status in MERGED and all(t["passed"] for t in tests)
     elif condition in (SERIAL, PARALLEL):
         result = evaluator.test_solo(task.repo, task.number, *features, final, **common)
         tests = _two(result)
@@ -259,6 +258,4 @@ def _check(result: dict) -> None:
 
 
 def _two(result: dict) -> list[dict]:
-    # For identical patches the evaluator returns the output under another name.
-    both = (result["feature1"], result["feature2"])
-    return [{"passed": f["passed"], "output": f.get("test_output", f.get("output", ""))} for f in both]
+    return [{"passed": f["passed"], "output": f["test_output"]} for f in (result["feature1"], result["feature2"])]
