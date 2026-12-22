@@ -13,11 +13,13 @@ CONFIG = {
     "pair_list": "c" * 64,
     "repetitions": 5,
     "b_delay_s": 30.0,
-    "options": {"time_limit_s": 3600.0, "step_limit": 0},
+    "options": {"time_limit_s": 3600.0, "step_limit": 0, "memory": "4g", "cpus": 4.0},
     "mock": "",
 }
 TRIED = {"pairs_offered": 50, "pairs_tried": 40, "pairs_left": 9, "pairs_added": 0,
-         "pairs_left_with_added": 9, "left_out": [], "candidates": 53}  # fmt: skip
+         "pairs_left_with_added": 9, "candidates": 53,
+         "left_out": [{"task": "a_task/task9", "feature": 3, "reason": "unstable", "detail": "2 of 3"}],
+         "usable_table": [["in the list", 80, 53], ["unstable", 1, 3], ["usable", 79, 50]]}  # fmt: skip
 
 
 def result(key: tuple, passed: bool, seconds: float | None = 100.0, error: str = "") -> dict:
@@ -32,7 +34,8 @@ def result(key: tuple, passed: bool, seconds: float | None = 100.0, error: str =
         "overlap": a == 1, "b_joined_a_turn": condition == "serial", "confirmations": [],
         "questions": [], "config": digest(CONFIG), "harness": "h",
         "merge": merge if separate else None, "resolution": person if separate else None,
-        "evaluation": {"timed_out": condition == "parallel" and a == 1},
+        "evaluation": {"timed_out": condition == "parallel" and a == 1,
+                       "installs": [{"what": "x", "usual": condition == "serial"}]},
         "tokens": {"input": 1000, "output": 10, "unreported": 0},
         "concurrency": {"refused_writes": {"changed": 1}, "lock_waits": 2, "lock_wait_ms": 1500.0},
     }  # fmt: skip

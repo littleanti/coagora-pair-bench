@@ -38,9 +38,21 @@ def features_of(pairs: list[Pair]) -> list[Feature]:
 
 
 def usable_features(pairs: list[Pair], left_out: list[dict]) -> list[Feature]:
-    """The features of these pairs without those, or those of tasks, that were left out."""
+    """The features of these pairs without those that were left out."""
     gone = {(e["task"], e["feature"]) for e in left_out}
-    return [f for f in features_of(pairs) if f not in gone and (f[0], None) not in gone]
+    return [f for f in features_of(pairs) if f not in gone]
+
+
+def usable_table(pairs: list[Pair], left_out: list[dict], reasons: tuple[str, ...]) -> list[list]:
+    """``[what, features, pairs]``: all, left out by reason, left. A pair whose features were left out
+    for two reasons counts for the first of them."""
+    why = {(e["task"], e["feature"]): reasons.index(e["reason"]) for e in left_out}
+    of_pairs = [min((why[f] for f in ((t, a), (t, b)) if f in why), default=None) for t, a, b in pairs]
+    of_features = [why.get(f) for f in features_of(pairs)]
+    rows = [(name, n) for n, name in enumerate(reasons)] + [("usable", None)]
+    return [["in the list", len(of_features), len(pairs)]] + [
+        [name, of_features.count(n), of_pairs.count(n)] for name, n in rows
+    ]
 
 
 def of_features(pairs: list[Pair], features: list[Feature]) -> list[Pair]:

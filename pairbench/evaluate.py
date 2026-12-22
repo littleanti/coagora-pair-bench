@@ -21,18 +21,30 @@ TRIES = 3
 #: CooperBench's test scripts install packages before they test, most of them with ``set -e``. The
 #: evaluation has no network, like the rooms, and the images have the packages. So an installer works
 #: with what is there, and if it cannot, the tests run all the same. The same for every project;
-#: whether a feature can be tested like this is checked with its reference solution (hiding.py).
+#: whether a feature can be tested like this is checked with its reference solution (hiding.py). What
+#: was not installed is written down: a change that needs a new package fails, and one can see why.
 OFFLINE_DIR = "/opt/pairbench-offline"
+_LOG = f"{OFFLINE_DIR}/log"
 _INSTALLER = f"""#!/bin/sh
 name=${{0##*/}}
+note() {{ echo "offline: $*"; echo "$*" >> {_LOG}; }}
 PATH=$(echo "$PATH" | sed 's#{OFFLINE_DIR}:##g')
 # (For pip, 0 means: no separate build environment.)
 export PATH PIP_NO_INDEX=1 PIP_NO_BUILD_ISOLATION=0 PIP_DISABLE_PIP_VERSION_CHECK=1
 export UV_OFFLINE=1 UV_NO_BUILD_ISOLATION=1
 case " $* " in
-  *" uninstall "*) echo "offline: skipped $name $*"; exit 0;;  # it could not be put back
+  *" uninstall "*) note "skipped: $name $*"; exit 0;;  # it could not be put back
 esac
-"$name" "$@" || echo "offline: went on without $name $*"
+"$name" "$@" || note "failed: $name $*"
+"""
+
+#: A change that changes nothing: how the hidden tests do on the starting state.
+NOTHING = """diff --git a/pairbench.txt b/pairbench.txt
+new file mode 100644
+--- /dev/null
++++ b/pairbench.txt
+@@ -0,0 +1 @@
++no change
 """
 
 _backend = None
@@ -48,6 +60,7 @@ class Backend:
     def __init__(self, client, images: dict[str, str], settings: Settings) -> None:
         self.client, self.images, self.settings = client, images, settings
         self.timed_out = False
+        self.installs: list[str] = []  # what the installers could not do
 
     def create_sandbox(self, image: str, timeout: int = 600, workdir: str = "/workspace"):
         from cooperbench.eval.backends.docker import DockerExecResult, DockerSandbox
@@ -80,6 +93,15 @@ class Backend:
                     backend.timed_out = True
                     return DockerExecResult(-1, (output or b"") + b"\ntime limit reached")
                 return DockerExecResult(code, output or b"")
+
+            def terminate(self) -> None:
+                try:
+                    code, output = self._container.exec_run(["cat", _LOG])
+                    backend.installs += output.decode("utf-8", "replace").splitlines() if code == 0 else []
+                except containers.DOCKER_TROUBLE:
+                    backend.installs.append("not known: the container was gone")
+                finally:
+                    super().terminate()
 
         client = containers.connect(self.settings.eval_timeout_s + 120)  # tests may be silent for long
         container = containers.start(client, self.images[image], self.settings, "evaluation", workdir)
@@ -119,13 +141,14 @@ def score(client, images, settings: Settings, dataset, task, features: list[int]
     return {**scored, "tries": tries, "seconds": round(time.monotonic() - started, 3)}
 
 
-def passes(client, images, settings: Settings, dataset, task, feature: int, patch: str | None) -> bool:
-    """Does this change, or the reference solution (None), pass the hidden tests of a feature?"""
+def trial(client, images, settings: Settings, dataset, task, feature: int, patch: str | None) -> dict:
+    """The hidden tests of a feature with this change, or with the reference solution (None):
+    ``{"passed", "output", "installs"}``. The same way as a run is scored."""
     global _backend
     evaluator = upstream.load_evaluator()
     error = ""
     for _ in range(TRIES):
-        _backend = Backend(client, images, settings)
+        _backend = backend = Backend(client, images, settings)
         try:
             result = evaluator.run_patch_test(
                 task.repo, task.number, feature, patch,
@@ -135,7 +158,7 @@ def passes(client, images, settings: Settings, dataset, task, feature: int, patc
             error = containers.trouble(e)
             continue
         if result["error"] in (None, "Agent patch is empty"):  # empty: it changes test files only
-            return bool(result["passed"])
+            return {"passed": bool(result["passed"]), "output": result["output"], "installs": backend.installs}
         error = f"evaluation: {result['error'][:300]}"
     raise EvaluationError(error)  # says nothing about the feature: nothing is left out for it
 
@@ -174,7 +197,7 @@ def _score(client, images, settings, dataset, task, features, condition, patches
     else:
         raise ValueError(condition)
     _check(result)
-    timed_out = backend.timed_out
+    timed_out, installs = backend.timed_out, list(dict.fromkeys(backend.installs))
 
     for feature, test in zip(features, tests, strict=True):
         test["feature"] = feature
@@ -186,7 +209,8 @@ def _score(client, images, settings, dataset, task, features, condition, patches
             if not control["passed"]:
                 raise EvaluationError(f"the reference solution of feature {feature} fails here too")
             test["control_passed"] = True
-    return {"tests": tests, "passed": all(t["passed"] for t in tests), "merge": merge, "timed_out": timed_out}
+    passed = all(t["passed"] for t in tests)
+    return {"tests": tests, "passed": passed, "merge": merge, "timed_out": timed_out, "installs": installs}
 
 
 def _check(result: dict) -> None:

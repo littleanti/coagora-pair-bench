@@ -141,6 +141,7 @@ class Lab:
         ]
         rooms = [[r] for r in requests] if condition == SEPARATE else [requests]
         jobs = [make_job(self.settings, self.label, people, condition) for people in rooms]
+        row["commands"] = [" ".join(job["room_cmd"]) for job in jobs]
         keep = [folder / f"room-{n}" for n in range(1, len(rooms) + 1)]
         steps = {
             person["name"]: mock_steps(self.mock, task, feature)
@@ -163,6 +164,10 @@ class Lab:
             (folder / f"tests-{test['feature']}.txt").write_text(test.pop("output"), encoding="utf-8")
         row.update(tests=scored["tests"], passed=scored["passed"])
         row["evaluation"] = {k: scored[k] for k in ("seconds", "tries", "timed_out")}
+        # An installer that fails here but not with the reference solutions: a new dependency.
+        usual = self.prepared.get("installs", {}).get(task.id, {})
+        known = {line for f in features for line in usual.get(str(f), [])}
+        row["evaluation"]["installs"] = [{"what": i, "usual": i in known} for i in scored["installs"]]
         if done.merge and scored["merge"]:
             row["merge"].update(scored["merge"])
             in_copy, by_evaluator = done.merge["status"], scored["merge"]["status"]
@@ -248,6 +253,7 @@ def describe(
     for name in ("patch_is_utf8", "patch_saved_as_is"):
         row[name] = all(r[name] for r in results)
     row["parallel_seen"] = [r["parallel"] for r in results]
+    row["way_ms"] = [r["way_ms"] for r in results]
 
     sent = {role: p["sent_s"] for role, p in people.items() if p["sent_s"] is not None}
     if len(sent) == 2 and abs(sent["B"] - sent["A"] - b_delay_s) > DELAY_TOLERANCE_S:
@@ -297,7 +303,7 @@ def summary(row: dict) -> str:
 
 def make_config(prepared: dict, settings: Settings, label: str, mock: str, **more) -> dict:
     tool = {k: v for k, v in prepared["tool"].items() if k in ("version", "wheel_sha256")}
-    packages = {f: digest(t["packages"]) for f, t in prepared["tools"].items()}
+    packages = {f: t["packages"] for f, t in prepared["tools"].items()}
     return {
         "cooperbench": prepared["cooperbench"],
         "tool": {**tool, "packages": packages},

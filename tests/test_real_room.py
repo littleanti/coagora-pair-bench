@@ -9,7 +9,7 @@ import time
 import pytest
 from local import ACCESS, PARALLEL, SERIAL, drive, job_for, model_server
 
-from pairbench import collect, store
+from pairbench import collect, mock_model, store
 
 TOOL = os.environ.get("PAIRBENCH_TOOL")
 pytestmark = pytest.mark.skipif(not TOOL, reason="set PAIRBENCH_TOOL to an agent-cli executable")
@@ -40,6 +40,29 @@ def test_two_people_each_get_their_own_steps(tmp_path, condition):
         assert a["turn"] != b["turn"] and a["ended_s"] != b["ended_s"]
     for name in ("alder", "birch"):  # every step ran exactly once, in order
         assert (tmp_path / "repo" / f"{name}.txt").read_text().split() == [f"{name}-{i}" for i in range(3)]
+
+
+@pytest.mark.parametrize("condition", [SERIAL, PARALLEL])
+def test_answers_are_streamed_to_two_turns_at_once_only_in_parallel(tmp_path, condition, monkeypatch):
+    """What the experiment is about: neither the tool nor the way out makes one person's call wait."""
+    calls: list[tuple[str, float, float]] = []
+    stream = mock_model.Handler._stream
+
+    class Slowly:
+        def __init__(self, out) -> None:
+            self.write, self.flush = lambda data: (time.sleep(0.15), out.write(data)), out.flush
+
+    def slow_stream(self, text, usage):
+        begun, self.wfile = time.monotonic(), Slowly(self.wfile)
+        stream(self, text, usage)
+        calls.append((text.split("/")[0].split()[-1], begun, time.monotonic()))
+
+    monkeypatch.setattr(mock_model.Handler, "_stream", slow_stream)
+    access = model_server({"alder": steps("alder"), "birch": steps("birch")})
+    result = drive(tmp_path, job_for(tmp_path, None, condition, tool=TOOL), access)
+    assert {p["stop_reason"] for p in result["people"].values()} == {"finished"} and result["way_ms"] < 100
+    together = [min(a[2], b[2]) - max(a[1], b[1]) for a in calls for b in calls if (a[0], b[0]) == ("alder", "birch")]
+    assert len(together) >= 9 and (max(together) > 0.3) is (condition == PARALLEL), calls
 
 
 def test_no_private_value_reaches_the_room(tmp_path):

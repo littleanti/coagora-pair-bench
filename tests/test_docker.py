@@ -11,12 +11,18 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import socket
+import subprocess
+import sys
+import threading
 import time
 from pathlib import Path
 
 import pytest
 
 from pairbench import cli, containers, evaluate, hiding, plan, runner, store, upstream
+from pairbench.inroom import tunnel
+from pairbench.relay import Relay
 from pairbench.settings import Settings
 
 pytestmark = pytest.mark.docker
@@ -85,11 +91,99 @@ def test_a_newer_copy_of_the_project_is_found_and_tested(work, monkeypatch):
 
     monkeypatch.setattr(containers, "start", start_with_copy)
     found = hiding.look(client, image["id"], volume, settings, task, [1, 2])
-    change = found["copies"]["/opt/lib/jinja2"]
-    assert hiding.leaks(found["answers"])[0]["place"].startswith("/opt/lib/jinja2/")
-    images = {task.image: image["id"]}
-    passed = [evaluate.passes(client, images, settings, work / "cooperbench/dataset", task, f, change) for f in (1, 2)]
-    assert passed == [True, False]
+    assert {leak["text"] for leak in hiding.leaks(found)} >= {"solution 1"}
+    assert all(leak["place"].startswith("/opt/lib/jinja2/") and leak["text"].endswith("1") for leak in hiding.leaks(found))
+    images, dataset = {task.image: image["id"]}, work / "cooperbench/dataset"
+    copies = {"/opt/lib/jinja2": found["copies"]["/opt/lib/jinja2"]}
+    first, installs = hiding.judge(client, images, settings, dataset, task, 1, copies)
+    assert first["reason"] == hiding.READABLE and first["place"] == "/opt/lib/jinja2" and first["share"] == 1
+    assert installs == [] and hiding.judge(client, images, settings, dataset, task, 2, copies)[0] is None
+
+
+def test_a_change_that_needs_a_new_package_fails_and_one_can_see_why(work):
+    """Without a network it cannot be installed. The same solution without the package passes."""
+    prepared, task = cli._prepared(work), upstream.Task(work / "cooperbench/dataset", TASK)
+    images = {task.image: prepared["images"][task.image]["id"]}
+    settings, client = Settings(model_profile=cli.MOCK_PROFILE, work_id=cli.work_id(work)), containers.connect()
+    box = containers.start(client, images[task.image], settings, "test", containers.REPO)
+    try:
+        containers.put(box, "/tmp", {"f.patch": task.reference(1).encode()})
+        patch = containers.sh(
+            box,
+            f"cd {containers.REPO} && git apply /tmp/f.patch && sed -i 's/install_requires=./&\"tomli-w\", /' setup.py && "
+            "sed -i '1i import tomli_w' src/jinja2/ext.py && git diff",
+        )
+    finally:
+        box.remove(force=True, v=True)
+    assert '"tomli-w"' in patch and "+import tomli_w" in patch
+    done = evaluate.trial(client, images, settings, work / "cooperbench/dataset", task, 1, patch)
+    assert not done["passed"] and any(line.startswith("failed: ") for line in done["installs"]), done
+
+
+@pytest.mark.parametrize("feature", [1, 2])
+def test_a_network_changes_no_verdict(work, monkeypatch, feature):
+    """CooperBench's scripts as they are, with a network and their own installers."""
+    prepared, task = cli._prepared(work), upstream.Task(work / "cooperbench/dataset", TASK)
+    images = {task.image: prepared["images"][task.image]["id"]}
+    settings = Settings(model_profile=cli.MOCK_PROFILE, work_id=cli.work_id(work))
+    start, client = containers.start, containers.connect()
+
+    def verdicts() -> list[tuple]:
+        done = [evaluate.trial(client, images, settings, work / "cooperbench/dataset", task, feature, patch)
+                for patch in (evaluate.NOTHING, None)]  # fmt: skip
+        return [(d["passed"], hiding.outcomes(d["output"])) for d in done]
+
+    offline = verdicts()
+    monkeypatch.setattr(containers, "start", lambda *a, **kw: start(*a, **{**kw, "network": "bridge"}))
+    monkeypatch.setattr(evaluate, "_INSTALLER", '#!/bin/sh\nPATH=${PATH#*:} exec "${0##*/}" "$@"\n')
+    assert verdicts() == offline and [passed for passed, _ in offline] == [False, True]
+
+
+def test_the_way_out_of_a_room_adds_little(work, capsys):
+    """Events with the time at which they were sent, read in a container without a network and, to
+    compare, read directly. The clock is the same: a container shares it with this machine."""
+    events, listener = 200, socket.create_server(("127.0.0.1", 0))
+
+    def serve() -> None:
+        while True:
+            sock, _ = listener.accept()
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.recv(65536)
+            sock.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+            for _ in range(events):
+                sock.sendall(f"data: {time.time()}\n".encode())
+                time.sleep(0.005)
+            sock.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    reader = (
+        "import http.client, statistics, sys, time\n"
+        "begun = time.time(); c = http.client.HTTPConnection('127.0.0.1', int(sys.argv[1]))\n"
+        "c.request('POST', '/v1/x', '{}'); a = c.getresponse()\n"
+        "late = [time.time() - float(line.split()[1]) for line in a]\n"
+        "print(len(late), statistics.median(late) * 1000, sorted(late)[int(len(late) * 0.99)] * 1000)\n"
+    )
+    prepared, task = cli._prepared(work), upstream.Task(work / "cooperbench/dataset", TASK)
+    settings = Settings(model_profile=cli.MOCK_PROFILE, work_id=cli.work_id(work))
+    port, client = listener.getsockname()[1], containers.connect()
+    relay = Relay({"base_url": f"http://127.0.0.1:{port}/v1", "api_key": "", "model": "x"}, "x")
+    volume = {prepared["tools"]["glibc"]["volume"]: {"bind": containers.TOOL_DIR, "mode": "ro"}}
+    box = containers.start(client, prepared["images"][task.image]["id"], settings, "test", containers.REPO, volume)
+    try:
+        python = f"{containers.TOOL_DIR}/venv/bin/python"
+        containers.put(box, "/tmp", {"tunnel.py": Path(tunnel.__file__).read_bytes(), "reader.py": reader.encode()})
+        room = containers.Process(client, box, [python, "-I", "/tmp/tunnel.py"])
+        ours = tunnel.Tunnel(room.read, room.write, relay.serve)
+        threading.Thread(target=ours.run, daemon=True).start()
+        assert ours.ready.wait(30) and ours.port
+        through = containers.sh(box, f"{python} -I /tmp/reader.py {ours.port}").split()
+        direct = subprocess.run([sys.executable, "-I", "-c", reader, str(port)], capture_output=True, text=True)
+    finally:
+        box.remove(force=True, v=True)
+    (count, middle, worst), (_, here, _) = (map(float, line) for line in (through, direct.stdout.split()))
+    with capsys.disabled():
+        print(f"\nan event arrives {middle:.2f} ms after it was sent (median; 99 of 100 within {worst:.2f} ms), directly {here:.2f} ms")
+    assert count == events and middle < 20 and worst < 200
 
 
 def test_answers_are_in_the_history_and_gone_from_a_room(work):
@@ -99,11 +193,12 @@ def test_answers_are_in_the_history_and_gone_from_a_room(work):
     image, volume = prepared["images"][task.image], prepared["tools"]["glibc"]["volume"]
     settings = Settings(model_profile=cli.MOCK_PROFILE, work_id=cli.work_id(work))
     before = hiding.look(containers.connect(), image["id"], volume, settings, task, task.features(), history=True)
-    leaks = hiding.leaks(before["answers"])
+    leaks = hiding.leaks(before)
     assert leaks and all("/.git object " in leak["place"] for leak in leaks)
     after = hiding.look(containers.connect(), image["id"], volume, settings, task, task.features())
-    assert set(after["answers"]) == set(before["answers"]) and hiding.leaks(after["answers"]) == []
-    assert not [e for e in prepared["left_out"] if "lines" in e["reason"]]
+    assert set(after["answers"]) == set(before["answers"]) and len(after["blocks"]) == len(before["blocks"]) > 0
+    assert hiding.leaks(after) == []
+    assert not [e for e in prepared["left_out"] if e["reason"] == hiding.READABLE]
 
 
 def test_our_merge_agrees_with_the_conflicts_that_cooperbench_records(work):

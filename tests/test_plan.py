@@ -59,10 +59,14 @@ def test_other_pairs_are_those_of_the_same_features_in_the_same_task():
 
 
 def test_what_was_left_out_takes_its_pairs_along_but_not_its_partner():
-    out = [{"task": T1, "feature": 1, "reason": "x"}, {"task": T7, "feature": None, "reason": "y"}]
+    out = [{"task": T1, "feature": 1, "reason": "second"}, {"task": T7, "feature": 2, "reason": "first"}]
     features = plan.usable_features(PAIRS, out)
-    assert features == [(T1, 2), (T1, 3)] and plan.of_features(PAIRS, features) == [(T1, 2, 3)]
+    assert features == [(T1, 2), (T1, 3), (T7, 1)] and plan.of_features(PAIRS, features) == [(T1, 2, 3)]
     assert plan.usable_features(PAIRS, []) == plan.features_of(PAIRS)
+    both = [*out, {"task": T1, "feature": 2, "reason": "first"}]
+    assert plan.usable_table(PAIRS, both, ("first", "second", "third")) == [
+        ["in the list", 5, 3], ["first", 2, 3], ["second", 1, 0], ["third", 0, 0], ["usable", 2, 0]
+    ]  # fmt: skip
 
 
 def test_all_that_are_left_are_kept_or_a_number_spread_over_repositories():

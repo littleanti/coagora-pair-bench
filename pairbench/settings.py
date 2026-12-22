@@ -33,6 +33,10 @@ IN_DIR = "/pairbench/in"
 REPO = "/workspace/repo"  # where CooperBench's images have the project
 OUT_DIR = "/pairbench/out"
 
+#: The one difference between ``serial`` and ``parallel``: the tool's option for turns that overlap.
+#: Everything else of the parallel mode (locks, number of turns) is as the tool sets it.
+PARALLEL_OPTIONS = ("--concurrency-contract", "parallel")
+
 ACCESS_VARIABLES = {
     "base_url": "AGENT_CLI_BASE_URL",
     "api_key": "AGENT_CLI_API_KEY",
@@ -43,7 +47,7 @@ ACCESS_VARIABLES = {
 _RESERVED = {
     "--api-key", "--base-url", "--concurrency-contract", "--concurrency-metrics", "--endpoint",
     "--host", "--idle-timeout", "--lock-scope", "--max-concurrent-turns", "--max-turns", "--model", "--port", "--provider", "--resume",
-    "--token", "-m", "-n", "-p",
+    "--no-turn-scoping", "--token", "--turn-scoping", "-m", "-n", "-p",
 }  # fmt: skip
 
 
@@ -133,7 +137,7 @@ def make_job(
         "--token", "{token}", "--no-browser", "--concurrency-metrics",
         *(["--max-turns", str(settings.step_limit)] if settings.step_limit else []),
         *settings.tool_args,
-        *(["--concurrency-contract", "parallel"] if parallel else []),
+        *(PARALLEL_OPTIONS if parallel else ()),
     ]  # fmt: skip
     return {
         "room_cmd": command,

@@ -12,7 +12,6 @@ import requests
 from pairbench import cli, collect, containers, evaluate, hiding, plan, store, upstream
 from pairbench.relay import Relay, RelayError
 from pairbench.settings import (
-    TOOL_DIR,
     CONDITIONS,
     PARALLEL,
     SEPARATE,
@@ -39,6 +38,8 @@ PREPARED = {
     "features": [[TASK, 1], [TASK, 2]],
     "candidates": 1,
     "left_out": [],
+    "usable_table": [["in the list", 2, 1], ["usable", 2, 1]],
+    "installs": {TASK: {"1": ["failed: pip install usual"]}},
 }
 
 
@@ -66,7 +67,7 @@ def work(tmp_path, monkeypatch):
                 for p in job["people"]
             }  # fmt: skip
             tokens = {"calls": 2, "input": 100, "cached": 0, "output": 5, "unreported": 0}
-            results.append({"failure": "", "patch_is_utf8": True, "patch_saved_as_is": True, "parallel": False, "people": people, "further": {}, "confirmations": [],
+            results.append({"failure": "", "patch_is_utf8": True, "patch_saved_as_is": True, "parallel": False, "way_ms": 1.5, "people": people, "further": {}, "confirmations": [],
                             "questions": [], "tokens": tokens, "model_failures": []})  # fmt: skip
         merge = resolved = None
         if as_scored:
@@ -80,7 +81,7 @@ def work(tmp_path, monkeypatch):
         tests = [{"feature": f, "passed": state.passed, "ran": True, "output": "log"} for f in features]
         merge = {"status": state.scored, "applied": [], "passed_as_merged": state.scored == "clean"}
         return {"tests": tests, "passed": state.passed, "merge": merge if condition == SEPARATE else None,
-                "timed_out": False, "seconds": 1, "tries": 1}  # fmt: skip
+                "timed_out": False, "seconds": 1, "tries": 1, "installs": ["failed: pip install new", "failed: pip install usual"]}  # fmt: skip
 
     monkeypatch.setattr(containers, "session", session)
     monkeypatch.setattr(containers, "connect", lambda: None)
@@ -235,7 +236,7 @@ def four_features(work, left_out: list | None = None) -> None:
 
 
 def test_a_feature_whose_partner_was_left_out_is_still_tried(work, capsys):
-    four_features(work, [{"task": TASK, "feature": 4, "reason": "a copy passes its hidden tests"}])
+    four_features(work, [{"task": TASK, "feature": 4, "reason": "answer readable", "detail": "in /lib"}])
     assert call(work, "pilot") == call(work, "select") == 0  # (2, 4) and (3, 4) are gone
     assert {r["key"][2] for r in rows(work, "pilot")} == {1, 2, 3}
     frozen = json.loads((work.path / "pairs.json").read_text())
@@ -244,11 +245,11 @@ def test_a_feature_whose_partner_was_left_out_is_still_tried(work, capsys):
     assert call(work, "report") == 0
     text = capsys.readouterr().out
     assert "3 candidates, 1 usable, 1 tried" in text
-    assert f"- {TASK}, feature 4: a copy passes its hidden tests" in text
+    assert f"- {TASK}, feature 4: answer readable; in /lib" in text
 
 
 def test_too_few_pairs_add_the_other_pairs_of_the_same_features(work, capsys):
-    four_features(work, [{"task": "app_task/task9", "feature": None, "reason": "100% of the lines"}])
+    four_features(work, [{"task": "app_task/task9", "feature": 1, "reason": "unstable", "detail": "2 of 3"}])
     assert call(work, "pilot") == call(work, "select") == 0
     frozen = json.loads((work.path / "pairs.json").read_text())
     assert [p["features"] for p in frozen["pairs"]] == [[2, 4], [1, 2], [3, 4], [1, 3], [1, 4], [2, 3]]
@@ -258,7 +259,7 @@ def test_too_few_pairs_add_the_other_pairs_of_the_same_features(work, capsys):
     assert call(work, "run", "--limit", "1") == call(work, "report") == 0  # six pairs are enough
     text = capsys.readouterr().out
     assert "fewer than 6, so the 3 other pairs of the same features were added: 6 left, 6 kept" in text
-    assert "- app_task/task9, the whole task: 100% of the lines" in text
+    assert "- app_task/task9, feature 1: unstable; 2 of 3" in text
 
 
 def test_pairs_are_added_only_after_all_candidates_were_tried(work, capsys):
@@ -338,7 +339,8 @@ def test_an_address_that_cannot_be_used_is_refused_without_naming_it():
 
 
 def test_options_of_the_harness_cannot_be_overridden():
-    for arg in ("--model=x", "--api-key", "-m", "--max-concurrent-turns=1", "--lock-scope=off"):
+    for arg in ("--model=x", "--api-key", "-m", "--max-concurrent-turns=1", "--lock-scope=off",
+                "--turn-scoping", "--no-turn-scoping", "--concurrency-contract=parallel", "--resume=x"):  # fmt: skip
         with pytest.raises(UsageError, match="set by the harness"):
             Settings(tool_args=(arg,), model_profile=PROFILE)
 
@@ -476,44 +478,107 @@ def test_lock_waits_and_refused_writes_are_counted(tmp_path):
 
 
 CHECK = types.SimpleNamespace(image="img:task1", id=TASK, repo="lib_task", number=1)
+OLD, NEW = "tests/t.py::test_old", "tests/t.py::test_new"
 
 
-def checked(monkeypatch, answers: dict, passing) -> list[dict]:
-    """``passing(feature, patch, run)`` stands in for the hidden tests; ``patch`` None is the reference."""
+def printed(**passed: bool) -> str:
+    names = {"old": OLD, "new": NEW}
+    return "\n".join(f"{names.get(n, n)} {'PASSED' if good else 'FAILED'}  [ 50%]" for n, good in passed.items())
+
+
+def checked(monkeypatch, tests, found=None, copies=None) -> list[dict]:
+    """``tests(feature, change, run)`` stands in for the hidden tests and says what each did."""
     runs: Counter = Counter()
-    found = {"answers": answers, "copies": {"/tool/lib": "newer", "/other": "", "/old": "older"}}
 
-    def passes(client, images, settings, dataset, task, feature, patch):
+    def trial(client, images, settings, dataset, task, feature, patch):
         runs[feature, patch] += 1
-        return passing(feature, patch, runs[feature, patch])
+        change = {None: "solution", evaluate.NOTHING: "nothing"}.get(patch, patch)
+        result = tests(feature, change, runs[feature, patch])
+        return {"passed": all(result.values()), "output": printed(**result), "installs": [f"failed: pip {change}"]}
 
+    found = {"answers": {}, "blocks": [], "copies": copies or {}, **(found or {})}
     monkeypatch.setattr(hiding, "look", lambda *a: found)
-    monkeypatch.setattr(evaluate, "passes", passes)
-    return hiding.check(None, {"img:task1": "x"}, "v", Settings(model_profile=PROFILE), None, CHECK, [1, 2, 3])["left_out"]
+    monkeypatch.setattr(evaluate, "trial", trial)
+    result = hiding.check(None, {"img:task1": "x"}, "v", Settings(model_profile=PROFILE), None, CHECK, [1, 2])
+    assert all(lines == ["failed: pip solution"] for lines in result["installs"].values())
+    return [{k: v for k, v in e.items() if k != "detail"} for e in result["left_out"]]
 
 
-def test_features_that_another_copy_solves_or_that_cannot_be_tested_are_left_out(monkeypatch):
-    def passing(feature, patch, run):
-        if patch is None:
-            return not (feature == 2 and run == 3)
-        return feature == 1 and patch == "newer"
+def test_a_feature_is_used_if_its_tests_need_the_solution_and_pass_with_it(monkeypatch):
+    assert checked(monkeypatch, lambda feature, change, run: {"old": True, "new": change == "solution"}) == []
 
-    assert checked(monkeypatch, {}, passing) == [
-        {"feature": 1, "reason": "the copy of the project in /tool/lib passes its hidden tests"},
-        {"feature": 2, "reason": "its reference solution fails without a network (run 3 of 3)"},
+
+def test_a_copy_that_solves_the_feature_but_breaks_another_test_holds_the_answer(monkeypatch):
+    """Judged test by test: the run as a whole fails with such a copy."""
+
+    def tests(feature, change, run):
+        if change == "newer release":
+            return {"old": False, "new": feature == 1}
+        return {"old": change != "older release", "new": change == "solution"}
+
+    copies = {"/old": "older release", "/same": "", "/tool/lib": "newer release"}
+    assert checked(monkeypatch, tests, copies=copies) == [
+        {"feature": 1, "reason": "answer readable", "place": "/tool/lib", "share": 1.0}
     ]
 
 
-def test_answers_in_the_image_cost_the_task_and_in_the_tool_the_feature(monkeypatch):
-    def always(feature, patch, run):
-        return patch is None
+def test_a_copy_that_makes_some_of_the_tests_pass_is_enough(monkeypatch):
+    def tests(feature, change, run):
+        return {"old": True, "new": change == "solution", "x::other": change != "nothing" and feature == 2}
 
-    in_tool = {"solution 3": {"share": 0.6, "place": f"{TOOL_DIR}/venv/x.py"}}
-    assert checked(monkeypatch, in_tool, always) == [
-        {"feature": 3, "reason": f"60% of the lines of solution 3 are in {TOOL_DIR}/venv/x.py"}
+    assert checked(monkeypatch, tests, copies={"/lib": "copy"})[-1] == {
+        "feature": 2, "reason": "answer readable", "place": "/lib", "share": 0.5
+    }  # fmt: skip
+
+
+def test_reasons_are_told_apart(monkeypatch):
+    def tests(feature, change, run):
+        if change == "solution":
+            return {"old": True, "new": feature == 1 and run != 2}
+        return {"old": True, "new": False}
+
+    assert checked(monkeypatch, tests) == [
+        {"feature": 1, "reason": "unstable", "tests": [NEW]},
+        {"feature": 2, "reason": "fails without a network", "tests": [NEW]},
     ]
-    in_image = {**in_tool, "tests 2": {"share": 1.0, "place": "/cache/y.py"}}
-    assert None in [e["feature"] for e in checked(monkeypatch, in_image, always)]
+
+
+@pytest.mark.parametrize("lucky", [1, 3])
+def test_a_feature_whose_tests_pass_without_a_solution_is_not_used(monkeypatch, lucky):
+    def tests(feature, change, run):
+        return {"new": change == "solution" or (feature == 1 and run <= lucky)}
+
+    assert checked(monkeypatch, tests) == [{"feature": 1, "reason": "passes without a solution"}]
+
+
+def test_an_answer_that_the_search_finds_costs_its_feature(monkeypatch):
+    form = {"share": 0.1, "own": 0.0, "place": "/x.py"}
+    size = {"same": 80, "alike": 80}
+    block = {"text": "solution 2", "block": 0, "size": size, "same": {**form, "share": 0.9}, "alike": form}
+    known = {"text": "solution 1", "block": 0, "size": size, "same": {**form, "share": 1.0, "own": 0.7}, "alike": form}
+
+    def tests(feature, change, run):
+        return {"new": change == "solution"}
+
+    readable = {"reason": "answer readable", "place": "/x.py"}
+    assert checked(monkeypatch, tests, {"blocks": [block, known]}) == [{"feature": 2, **readable, "share": 0.9}]
+    lines = {"solution 2": {"share": 0.6, "place": "/x.py"}, "tests 1": {"share": 0.4, "place": "/y.py"}}
+    assert checked(monkeypatch, tests, {"answers": lines}) == [{"feature": 2, **readable, "share": 0.6}]
+
+
+@pytest.mark.parametrize(
+    "output, expected",
+    [
+        ("tests/a.py::t[a b] PASSED  [ 1%]\ntests/a.py::u FAILED\nFAILED tests/a.py::u - x", {"tests/a.py::t[a b]": True, "tests/a.py::u": False}),
+        ("[gw0] [ 50%] PASSED tests/a.py::t \n[gw1] [100%] ERROR tests/a.py::u ", {"tests/a.py::t": True, "tests/a.py::u": False}),
+        ("--- FAIL: TestX (0.00s)\n    --- PASS: TestX/a (0.00s)\nok  \tpkg", {"TestX": False, "TestX/a": True}),
+        ("test eval::x ... ok\ntest y ... FAILED\ntest result: FAILED. 1 passed", {"eval::x": True, "y": False}),
+        ("  ✓ adds (5 ms)\n  ✕ takes away", {"adds": True, "takes away": False}),
+        ("nothing ran", {}),
+    ],
+)  # fmt: skip
+def test_the_result_of_each_test_is_read_from_the_output(output, expected):
+    assert hiding.outcomes(output) == expected
 
 
 def test_trouble_with_docker_leaves_no_feature_out(monkeypatch):
@@ -521,10 +586,37 @@ def test_trouble_with_docker_leaves_no_feature_out(monkeypatch):
 
     def run_patch_test(*args, **kw):
         error = next(outcomes)
-        return {"passed": error is None, "error": error}
+        return {"passed": error is None, "output": "", "error": error}
 
     monkeypatch.setattr(upstream, "load_evaluator", lambda: types.SimpleNamespace(run_patch_test=run_patch_test))
     settings = Settings(model_profile=PROFILE)
-    assert evaluate.passes(None, {}, settings, None, CHECK, 1, None) is True  # the second try
+    assert evaluate.trial(None, {}, settings, None, CHECK, 1, None)["passed"]  # the second try
     with pytest.raises(evaluate.EvaluationError, match="no container"):
-        evaluate.passes(None, {}, settings, None, CHECK, 1, None)
+        evaluate.trial(None, {}, settings, None, CHECK, 1, None)
+
+
+def test_a_change_that_holds_the_real_key_is_never_saved_or_tested(tmp_path, monkeypatch):
+    monkeypatch.setattr(containers, "sh", lambda *a: "tree")
+    for key, stops in (("sk-real-key-123", True), ("EMPTY", False)):
+        room = object.__new__(containers.RoomContainer)
+        room.container, room.access, room.before = None, {"api_key": key}, "tree"
+        room.patch_is_utf8 = room.patch_saved_as_is = True
+        monkeypatch.setattr(containers, "sh_bytes", lambda *a, key=key: f"+x = {key}\n".encode())
+        if stops:
+            with pytest.raises(containers.RoomError) as error:
+                room.patch(tmp_path / "room", "patch.diff")
+            assert key not in str(error.value) and not (tmp_path / "room").exists()
+        else:
+            assert room.patch(tmp_path / "room", "patch.diff") == f"+x = {key}\n"
+
+
+def test_a_row_holds_the_command_the_delay_of_the_way_and_new_packages(work, capsys):
+    assert call(work, "pilot") == call(work, "select") == call(work, "run", "--allow-few-pairs", "--repetitions", "1") == 0
+    for row in rows(work, "run"):
+        assert len(row["commands"]) == len(row["way_ms"]) == (2 if row["condition"] == SEPARATE else 1)
+        assert all(c.split()[1] == "web" and "--concurrency-metrics" in c for c in row["commands"])
+        assert ("--concurrency-contract parallel" in row["commands"][0]) is (row["condition"] == PARALLEL)
+        assert row["evaluation"]["installs"] == [
+            {"what": "failed: pip install new", "usual": False}, {"what": "failed: pip install usual", "usual": True}
+        ]  # fmt: skip
+    assert "parallel: /opt/pairbench-tool/venv/bin/agent-cli web" in capsys.readouterr().out

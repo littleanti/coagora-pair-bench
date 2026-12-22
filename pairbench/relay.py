@@ -15,7 +15,6 @@ import socket
 import ssl
 import threading
 import time
-from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -59,7 +58,6 @@ def scrub(text: str, access: dict, words: bool = True) -> str:
     return text
 
 
-
 def read_usage(line: bytes, seen: dict[str, int]) -> None:
     """Token counts of one line of an answer (OpenAI or Anthropic form, streamed or not).
 
@@ -94,8 +92,9 @@ class Relay:
         relay = self
 
         class Handler(BaseHTTPRequestHandler):
-            # Read-until-close framing: no buffering differences between streamed answers.
-            protocol_version = "HTTP/1.0"
+            # Answers go out in chunks (1.1), so that one that breaks off looks broken to the tool,
+            # as it would without us, and not like a short answer.
+            protocol_version = "HTTP/1.1"
 
             def log_message(self, *args) -> None:
                 pass
@@ -117,6 +116,7 @@ class Relay:
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(body)
 
@@ -202,52 +202,82 @@ class Relay:
             self.usage["calls"] += 1
             self.usage["unreported"] += 1  # until its token counts arrive
         handler.close_connection = True
-        try:
-            conn = self._connect(None)
-            conn.request("POST", self._path(handler.path), raw, {**headers, **self._auth()})
-            answer = conn.getresponse()
-        except (OSError, http.client.HTTPException) as e:
-            # Close without an answer: the tool sees the same broken connection it would without us.
-            self._failed(f"connection failed ({type(e).__name__})")
-            return
+        conn, hung_up = self._connect(None), threading.Event()
         seen: dict[str, int] = {}
         try:
-            self._answer(handler, answer, seen)
-        except (BrokenPipeError, ConnectionResetError):
-            pass  # the tool hung up (a stopped run)
+            conn.connect()
+            _end_together(handler.connection, conn.sock, hung_up)
+            conn.request("POST", self._path(handler.path), raw, {**headers, **self._auth()})
+            self._answer(handler, conn.getresponse(), seen)
+        except _Tool:
+            pass  # it does not want the rest (a stopped turn)
+        except (OSError, http.client.HTTPException) as e:
+            # The connection closes without an end: the tool sees what it would see without us.
+            if not hung_up.is_set():
+                self._failed(f"connection failed ({type(e).__name__})")
         finally:
             conn.close()
-            self._count(seen)
-
-    def _count(self, seen: dict[str, int]) -> None:
-        with self._lock:
-            self.usage["unreported"] -= bool(seen)
-            for name, value in seen.items():
-                self.usage[name] += value
+            with self._lock:
+                self.usage["unreported"] -= bool(seen)
+                for name, value in seen.items():
+                    self.usage[name] += value
 
     def _answer(self, handler: BaseHTTPRequestHandler, answer, seen: dict[str, int]) -> None:
+        """Pass on each line as it comes, in chunks; the last chunk only if the answer is whole."""
+        good = answer.status == 200
+        lines = answer if good else [scrub(answer.read().decode("utf-8", "replace"), self.access).encode()]
+        if answer.status in SERVER_TROUBLE or answer.status >= 500:
+            self._failed(f"HTTP {answer.status}")
         handler.send_response(answer.status)
         for name in ("Content-Type", "Retry-After"):
             if answer.getheader(name):
                 handler.send_header(name, answer.getheader(name))
-        handler.end_headers()
-        if answer.status != 200:
-            text = answer.read().decode("utf-8", "replace")
-            handler.wfile.write(scrub(text, self.access).encode())
-            if answer.status in SERVER_TROUBLE or answer.status >= 500:
-                self._failed(f"HTTP {answer.status}")
-            return
+        handler.send_header("Transfer-Encoding", "chunked")
+        handler.send_header("Connection", "close")
+
+        def pass_on(data: bytes) -> None:
+            try:
+                handler.wfile.write(data)
+            except OSError:
+                raise _Tool from None
+
+        try:
+            handler.end_headers()
+        except OSError:
+            raise _Tool from None
         real = re.compile(rb'("model"\s*:\s*)' + re.escape(json.dumps(self.access["model"]).encode()))
         label = json.dumps(self.label).encode()
-        for line in self._lines(answer):
+        for line in lines:
             if b'"usage"' in line:
                 read_usage(line, seen)
-            handler.wfile.write(real.sub(lambda m: m.group(1) + label, line))
-            handler.wfile.flush()
+            line = real.sub(lambda m: m.group(1) + label, line)
+            pass_on(b"%x\r\n%s\r\n" % (len(line), line) if line else b"")
+        # http.client does not mind an answer that ends between two chunks or before its announced length.
+        if good and (answer.length or (answer.chunked and answer.chunk_left is not None)):
+            raise http.client.IncompleteRead(b"")
+        pass_on(b"0\r\n\r\n")
 
-    def _lines(self, answer) -> Iterator[bytes]:
-        """The server's answer; what goes wrong here is the server's trouble, not the tool hanging up."""
+
+class _Tool(Exception):
+    """The tool ended the call."""
+
+
+def _end_together(tool: socket.socket, server: socket.socket, hung_up: threading.Event) -> None:
+    """End the call at the model server as soon as the tool ends it, also while the server is silent.
+    Otherwise the server would go on for nobody and slow down the next run."""
+
+    def wait() -> None:
         try:
-            yield from answer
-        except (http.client.HTTPException, OSError) as e:
-            self._failed(f"answer broke off ({type(e).__name__})")
+            while tool.recv(4096):  # the request is read; nothing more is expected
+                pass
+        except OSError:
+            pass
+        hung_up.set()
+        try:
+            # The plain socket's method: that of a TLS socket would take the layer away from under the
+            # thread that is reading.
+            socket.socket.shutdown(server, socket.SHUT_RDWR)
+        except OSError:
+            pass  # over already
+
+    threading.Thread(target=wait, daemon=True).start()

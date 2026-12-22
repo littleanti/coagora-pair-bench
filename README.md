@@ -64,9 +64,10 @@ on the pilot's settings. The pilot prints how long a feature takes alone, which 
 B's delay: B should send while A's request is still being worked on.
 
 `prepare` also checks which features can be used (see below) and names those it leaves out with the
-reason. It runs hidden tests at least three times per feature, so it takes long the first time;
-finished tasks are not checked again. With `pilot --first N` and `select --first N` only the first N candidate pairs are tried. If more
-pairs are left than there is time for, `select --pairs N` keeps N, spread over repositories.
+reason. It runs hidden tests six times per feature, so it takes hours the first time; finished tasks
+are not checked again. With `pilot --first N` and `select --first N` only the first N candidate pairs
+are tried. If more pairs are left than there is time for, `select --pairs N` keeps N, spread over
+repositories.
 
 For disk space, compare `docker system df` before and after `prepare --task <one task>` and
 multiply by the number of tasks (an upper bound: tasks of one repository share layers).
@@ -98,18 +99,41 @@ loopback interface, and model calls leave through the container's own stdin and 
 server and nowhere else. So an agent cannot install packages either.
 
 **Which features can be used.** `prepare` decides this without the model and in the same way for every
-project (`pairbench/hiding.py`). What is left out is named with the reason in the pair list and the
-report.
+project (`pairbench/hiding.py`). Each feature that is left out is named in the pair list and in the
+report with the reason that was found first; a pair needs both of its features.
 
-- No file, archive or git object left in the image may hold a solution or a hidden test: at least half
-  of the lines that it adds, not counting lines shorter than 12 characters or already in the starting
-  state. Otherwise the task is left out. The tool's own files are searched too; there it costs the feature.
-- Other copies of the project that a room could read, such as an installed release or a library that
-  the tool brings along, are put in the place of the repository's files. If that passes a feature's
-  hidden tests, the feature is left out.
-- The feature's reference solution must pass its hidden tests three times out of three, without a network.
+| reason | when |
+| --- | --- |
+| `answer readable` | its solution or its hidden tests are within the agent's reach: see the three searches below |
+| `fails without a network` | its reference solution never passes its hidden tests, in three runs |
+| `unstable` | its reference solution passes only sometimes |
+| `passes without a solution` | its hidden tests do not fail three times out of three on the starting state |
 
-Copies inside archives and compiled code are only covered by the search for lines.
+The searches cover everything that a room can read: files of the image and of the tool, members of
+archives, objects of git repositories. A library that the tool brings along may hold a solution, so
+the result depends on the tool's libraries: `prepare` installs their releases as of a fixed day
+(`RELEASED_BEFORE` in `pairbench/toolbundle.py`), the full list is in every `config.json`, and results
+made with other ones are refused.
+
+1. *As it is.* A place holds at least half of the lines that a solution or a hidden test adds. Lines
+   shorter than 12 characters, or already in the starting state, do not count.
+2. *One function of it, in a file of any name.* Each function or other block that a solution or a
+   hidden test adds is compared with all code: without comments, white space, capitals and
+   underscores. Its size is counted in tokens (a run of names, a text, a number or a sign is one;
+   what is repeated in it, like the rows of a table, counts once).
+   A place gives a block of at least 20 tokens (about two lines) away if it holds 60 % of it, and one of
+   at least 40 tokens if it holds 80 % of its shape, that is, with all names and texts taken as equal
+   (`MIN_BLOCK` and `BLOCK_SHARE` in `pairbench/hiding.py`).
+   What the starting state holds already to that extent says nothing and is not searched for.
+3. *Another copy of the project,* such as an installed release or a library of the tool, with at least
+   half of the files of a folder that a solution changes. It is put in the place of the repository's
+   files, and the hidden tests run. What counts are the tests that fail on the starting state and
+   pass with the reference solution: if one of them passes with the copy, the feature is left out,
+   whatever the other tests do. Its `share` says how many of them passed.
+
+A block search can be wrong in both directions. A feature left out by mistake costs a pair; one that
+is missed would spoil the comparison, so the limits are on the careful side. Compiled code without its
+source is only covered by the search for lines.
 
 **Choosing pairs.** Candidates are tried in the order of the subset file. Each feature is tried
 alone; one that fails is dropped, one that passes is tried twice more and is solvable alone with at
@@ -136,9 +160,10 @@ commits on the starting commit; then `git merge`. On a conflict B sends one more
 words (`RESOLVE` in `pairbench/settings.py`), if there is time left.
 
 **Scoring.** With CooperBench's own functions at the pinned commit, and without a network, like the
-rooms. Its test scripts first install packages that the images already have; `pip` and `uv` therefore
-work with what is there, and if they cannot, the tests run all the same. A change is the difference
-between the working folder before and after, whatever the agent committed.
+rooms. Its test scripts, which stay as they are, first install packages that the images already have;
+`pip` and `uv` therefore work with what is there, and if they cannot, the tests run all the same. **So a
+change that needs a new package fails, in every condition**; `evaluation.installs` shows it. A change is
+the difference between the working folder before and after, whatever the agent committed.
 
 | outcome | scored by | counts as |
 | --- | --- | --- |
@@ -174,7 +199,9 @@ appended to. `work/*/raw/` keeps each attempt's patch, test output, room log and
 | `tokens` | as counted by the model server, over all calls; `unreported` calls came without a count |
 | `confirmations`, `questions` | what was asked and what was answered |
 | `concurrency` | refused writes, lock waits (the tool records them only in `parallel`) |
-| `evaluation` | how long scoring took and how many tries it needed |
+| `evaluation` | how long scoring took and how many tries it needed; `timed_out`; `installs`: what `pip` or `uv` could not do, `usual` if that is so with the reference solution too |
+| `commands` | per room: the complete command line of the tool |
+| `way_ms` | per room: what the way out of the room adds to a model call (median of 9 calls before the start) |
 | `parallel_seen` | per room: what the room itself reported; a room that works otherwise than its condition says is a harness error |
 | `patch_saved_as_is` | `false`: the saved copy of the change was cleaned of a private value; the tested one never is |
 | `patch_is_utf8` | `false`: the change had other bytes, which CooperBench's evaluator cannot take; look at it by hand |
@@ -192,16 +219,32 @@ appended to. `work/*/raw/` keeps each attempt's patch, test output, room log and
 
 They never enter a container. The tool gets a loopback address, a dummy key and the public label as
 model name; a relay in the harness puts in the real values. Everything collected from a container is
-searched for the values and cleaned as a second line of defence, except for everyday words and values
-shorter than 8 characters (`EMPTY`, `default`). The code that is tested is never changed.
+searched for the values and cleaned as a second line of defence. Everyday words and values shorter
+than 8 characters (`EMPTY`, `default`) are not treated as secret there. The code that is tested is never
+changed; if it holds the real key (12 characters or more), the run is a harness error and nothing of
+it is saved.
+
+## The way to the model server
+
+A call leaves the room through a tunnel (`pairbench/inroom/tunnel.py`) and the relay
+(`pairbench/relay.py`), in every condition. Calls overlap as they would without them: each has its own
+connection, and one that is slow or silent holds up no other. An answer is passed on line by line as it
+comes, with the same bytes except for the model id. Errors, answers that break off and connections
+that are refused look to the tool as they would without the relay. If the tool ends a call, or the room
+is gone, the call ends at the server too. `tests/test_path.py` checks each of these.
+
+What the way costs: on a desktop computer, an event of an answer arrived 1.4 ms after the server had
+sent it (median of 200; 99 of 100 within 3 ms), against 0.1 ms without the way. With other heavy work
+on the machine it was 1.7 ms (99 of 100 within 31 ms). `tests/test_docker.py` measures it again. Every row of the results has its own value, `way_ms`:
+the time of a small call that the relay answers itself, before the run starts.
 
 ## Limits
 
 - Reference changes of CooperBench's pairs mostly conflict (499 of 652 pairs), which is hard on
   `separate`; hence the resolving step. Keeping only features that one agent solves alone favours it.
 - The model may know the original projects from its training. This is the same in all conditions.
-- Two rooms get twice the memory and processor share of one room, as two people with two machines
-  would. This favours `separate`.
+- In `separate` each room has the limits of a shared room, so twice the memory and processors in all, as
+  two people with two machines would have. This favours `separate`.
 - Times include the model server's load at that moment; do not use the server for anything else meanwhile.
 - One harness at a time per machine if times matter.
 - If the model server caches whole answers, repetitions are not independent: switch that off.

@@ -107,12 +107,12 @@ def _added(tried: dict) -> str:
 
 
 def _left_out(tried: dict) -> list[str]:
-    if not tried["left_out"]:
-        return []
-    lines = ["", "Left out before any run, by checks that do not involve the model:", ""]
+    lines = ["", "Which candidates could be used, by checks that do not involve the model (reasons: see README):", ""]
+    lines += _table(["", "features", "pairs"], tried["usable_table"])
+    if tried["left_out"]:
+        lines += ["", "Left out:", ""]
     for entry in tried["left_out"]:
-        what = "the whole task" if entry["feature"] is None else f"feature {entry['feature']}"
-        lines.append(f"- {entry['task']}, {what}: {entry['reason']}")
+        lines.append(f"- {entry['task']}, feature {entry['feature']}: {entry['reason']}; {entry['detail']}")
     return lines
 
 
@@ -135,6 +135,9 @@ def build(
         f"model `{config['model']}`, CooperBench {config['cooperbench'][:12]}, "
         f"pair list {config['pair_list'][:12]}. B sends {config['b_delay_s']:g} s after A; "
         f"time limit {options['time_limit_s']:g} s per run; step limit {options['step_limit'] or 'none'} per turn.",
+        "",
+        f"Each room has {options['memory']} of memory and {options['cpus']:g} processors. `separate` has two rooms, so "
+        "twice as much in all, like two people with a machine each. This favours `separate`.",
         "",
         f"Pairs: {tried['candidates']} candidates, {tried['pairs_offered']} usable, {tried['pairs_tried']} tried, {tried['pairs_left']} left "
         f"with both features solvable alone, {_added(tried)}{len(pairs)} kept. Runs: {len(plan) - len(left)} of {len(plan)} done, "
@@ -223,19 +226,22 @@ def build(
     lines += ["", "Without overlap A was finished before B sent: such a run is a normal run, but says nothing about sharing."]
     lines += ["", "### Attempts that do not count", ""]
     lines += _table(
-        ["condition", "attempts", "harness errors", "interrupted", "reasons of the harness errors", "tests stopped at their time limit"],
+        ["condition", "attempts", "harness errors", "interrupted", "reasons of the harness errors", "tests stopped at their time limit",
+         "new packages not installed"],
         [
             [c, begun.get(c, 0), len(mine := [e for e in errors if e["condition"] == c]),
              begun.get(c, 0) - sum(r["condition"] == c for r in rows),
              _count([e["harness_error"].replace("|", "/")[:120] for e in mine]),
-             sum(x["evaluation"]["timed_out"] for x in by.get(c, []))]
+             sum(x["evaluation"]["timed_out"] for x in by.get(c, [])),
+             sum(any(not i["usual"] for i in x["evaluation"]["installs"]) for x in by.get(c, []))]
             for c in CONDITIONS
         ],
     )  # fmt: skip
     lines += [
         "",
         "A harness error says nothing about the tool, so the run is done again. If one condition has many more of "
-        "them than the others, its results come from the runs that went well: look at the reasons.",
+        "them than the others, its results come from the runs that went well: look at the reasons. The last two columns "
+        "are runs that count: a change that needs a package that is not there fails, in every condition.",
     ]
     unfinished = sum(r["passed"] and r["both_finished_s"] is None for r in done.values())
     if unfinished:

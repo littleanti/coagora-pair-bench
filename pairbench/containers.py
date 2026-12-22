@@ -24,6 +24,9 @@ WORK_LABEL = f"{LABEL}.work"
 #: Longer than anything the driver does after the time limit (stopping, closing the room).
 GRACE_S = 240
 
+#: A shorter key (``EMPTY``, ``default``) may stand in any code.
+MIN_KEY = 12
+
 _INROOM = Path(driver.__file__).parent
 #: The state of the working folder as a git tree, whatever the agent did with branches or commits.
 _TREE = (
@@ -275,6 +278,9 @@ class RoomContainer:
         after = sh(self.container, _TREE).strip()
         command = f"cd {REPO} && git diff --binary --no-color --no-ext-diff {self.before} {after}"
         raw = sh_bytes(self.container, command)
+        key = self.access.get("api_key") or ""
+        if len(key) >= MIN_KEY and key.encode() in raw:  # it never was in the room, so something is wrong
+            raise RoomError("the change contains the model server's key; nothing was saved or tested")
         # The evaluator takes patches as text. Bytes that are not UTF-8 are lost there, so say it.
         patch = raw.decode("utf-8", "replace")
         self.patch_is_utf8 &= patch.encode() == raw

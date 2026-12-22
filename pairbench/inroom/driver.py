@@ -455,8 +455,10 @@ class Session:
         self.answers: dict[str, dict] = {}
         self.start = 0.0
         self.rounds: list[dict] = []  # state(): after the requests, after the further one
+        self.way: float | None = None
 
     def open(self) -> None:
+        self.way = self.way_ms()
         self.room = Room(self.job, self.model_port)
         self.room.wait_ready(self.job["ready_timeout_s"])
         for spec in self.job["people"]:
@@ -481,6 +483,22 @@ class Session:
             return f"the way to it is broken ({type(e).__name__})"
         finally:
             conn.close()
+
+    def way_ms(self) -> float:
+        """What the way out of the room adds to a model call: a question that the relay answers itself."""
+        times = []
+        for _ in range(9):
+            begun = time.monotonic()
+            conn = http.client.HTTPConnection("127.0.0.1", self.model_port, timeout=20)
+            try:
+                conn.request("GET", "/v1/models")
+                conn.getresponse().read()
+            except (OSError, http.client.HTTPException) as e:
+                raise HarnessError(f"the way out of the room is broken ({type(e).__name__})") from None
+            finally:
+                conn.close()
+            times.append(time.monotonic() - begun)
+        return round(sorted(times)[len(times) // 2] * 1000, 2)
 
     def _event(self, person: Person, event: str, raw: str, t: float) -> None:
         if person is self.people[0]:  # everyone sees the same events; one stream is enough
@@ -614,6 +632,7 @@ class Session:
         return {
             "failure": failure,
             "parallel": w.is_parallel,
+            "way_ms": self.way,
             "people": self.rounds[0]["people"] if self.rounds else {},
             "further": self.rounds[1]["people"] if len(self.rounds) > 1 else {},
             "confirmations": tray(w.confirms, "command"),

@@ -19,6 +19,9 @@ from pairbench.settings import TOOL_DIR, UsageError
 BUILDERS = {"glibc": "python:3.12-slim", "musl": "python:3.12-alpine"}
 PYTHON = "3.12"
 UV = "uv==0.9.18"
+#: Newer releases of the tool's libraries are not looked at, so that every machine gets the same ones.
+#: They matter: a library may hold the solution of a task (hiding.py).
+RELEASED_BEFORE = "2026-12-22T00:00:00Z"
 _DONE = f"{TOOL_DIR}/READY"
 #: Left out where no build of it exists. The tool only imports it if Python has no SQLite; ours has.
 _NO_MUSL_BUILD = "pysqlite3-binary; sys_platform == 'never'"
@@ -33,7 +36,7 @@ def describe(wheel: Path) -> dict:
 
 
 def volume_name(tool: dict, flavour: str) -> str:
-    key = f"{tool['wheel_sha256']} {UV} {PYTHON} {BUILDERS[flavour]}"
+    key = f"{tool['wheel_sha256']} {UV} {PYTHON} {BUILDERS[flavour]} {RELEASED_BEFORE}"
     return f"pairbench-tool-{flavour}-{hashlib.sha256(key.encode()).hexdigest()[:12]}"
 
 
@@ -56,7 +59,7 @@ def build(client, wheel: Path, flavour: str) -> dict:
     except docker.errors.NotFound:
         client.volumes.create(name, labels={containers.LABEL: "tool"})
     builder = client.containers.run(
-        BUILDERS[flavour], ["infinity"], entrypoint=["sleep"], detach=True, init=True,
+        BUILDERS[flavour], ["7200"], entrypoint=["sleep"], detach=True, init=True,
         labels={containers.LABEL: "prepare"}, mem_limit="2g",
         volumes={name: {"bind": TOOL_DIR, "mode": "rw"}},
     )  # fmt: skip
@@ -71,6 +74,7 @@ def build(client, wheel: Path, flavour: str) -> dict:
                 builder,
                 f"pip install -q --root-user-action=ignore {UV} && cd {TOOL_DIR} && "
                 f"export UV_PYTHON_INSTALL_DIR={TOOL_DIR}/python UV_LINK_MODE=copy UV_NO_CACHE=1 && "
+                f"export UV_EXCLUDE_NEWER={RELEASED_BEFORE} && "
                 f"uv python install -q {PYTHON} && "
                 f"uv venv -q --managed-python -p {PYTHON} venv && "
                 f"uv pip install -q -p venv/bin/python --overrides /wheel/overrides.txt '/wheel/{wheel.name}[web]' && "

@@ -10,7 +10,8 @@ from pathlib import Path
 from statistics import median
 
 from pairbench import __version__, containers, evaluate, hiding, plan, report, runner, store, toolbundle, upstream
-from pairbench.settings import Settings, UsageError, check_label, digest, read_access
+from pairbench.inroom import scan
+from pairbench.settings import CONDITIONS, Settings, UsageError, check_label, digest, make_job, read_access
 
 MOCK_PROFILE = {
     "provider": "openai",
@@ -64,6 +65,7 @@ def prepare(args) -> None:
         tools[flavour] = toolbundle.build(client, args.wheel, flavour)
         print(f"tool ({flavour}): agent-cli {tools[flavour]['version']} in volume {tools[flavour]['volume']}")
     images: dict[str, dict] = {}
+    installs: dict[str, dict] = {}
     left_out: list[dict] = []
     for number, task in enumerate(tasks, 1):
         name = upstream.Task(dataset, task).image
@@ -71,14 +73,15 @@ def prepare(args) -> None:
             client.images.pull(*name.split(":"))
         image = client.images.get(name)
         images[name] = {"id": image.id, "flavour": toolbundle.flavour_of(client, image.id)}
-        checked = _checked(args, client, tools, images[name], name, task, pairs)
-        left_out += [{"task": task, **entry} for entry in checked["left_out"]]
         print(f"[{number}/{len(tasks)}] {name}", flush=True)
+        checked = _checked(args, client, tools, images[name], name, task, pairs)
+        installs[task] = checked["installs"]
+        left_out += [{"task": task, **entry} for entry in checked["left_out"]]
         for entry in checked["left_out"]:
-            print(f"  left out: {_what(entry)}: {entry['reason']}")
+            print(f"  left out: feature {entry['feature']}, {entry['reason']}: {entry['detail']}", flush=True)
     first = tools["glibc"]
     features = plan.usable_features(pairs, left_out)
-    prepared = {
+    prepared: dict = {
         "cooperbench": upstream.COMMIT,
         "tool": {"version": first["version"], "wheel_sha256": first["wheel_sha256"]},
         "tools": {f: {"volume": t["volume"], "packages": t["packages"]} for f, t in tools.items()},
@@ -87,6 +90,8 @@ def prepare(args) -> None:
         "features": features,
         "candidates": len(pairs),
         "left_out": left_out,
+        "usable_table": plan.usable_table(pairs, left_out, hiding.REASONS),
+        "installs": installs,
     }
     path = args.work / "prepared.json"
     if path.exists():
@@ -94,30 +99,29 @@ def prepare(args) -> None:
         old = _json(path, "")
         prepared["images"] = {**old["images"], **images}
     store.write(path, prepared, new=False)
-    print(
-        f"{len(pairs)} candidate pairs with {len(plan.features_of(pairs))} features; usable: "
-        f"{len(plan.of_features(pairs, features))} pairs, {len(features)} features"
-    )
+    print()
+    for what, count_features, count_pairs in prepared["usable_table"]:
+        print(f"{what:<28}{count_features:>4} features {count_pairs:>4} pairs")
     print("disk space used by Docker: docker system df")
 
 
-def _what(entry: dict) -> str:
-    return "the task" if entry["feature"] is None else f"feature {entry['feature']}"
-
-
 def _checked(args, client, tools: dict, image: dict, name: str, task: str, pairs: list) -> dict:
-    """The checks of :mod:`pairbench.hiding`; done once for an image, a tool and a set of features."""
+    """The checks of :mod:`pairbench.hiding`; done once for an image, a tool, a set of features and the
+    code that checks (so a changed limit never meets an old result)."""
     features = [f for t, f in plan.features_of(pairs) if t == task]
     tool = tools[image["flavour"]]
     path = args.work / "checks.json"
     known = _json(path, "") if path.exists() else {}
-    key = digest([image["id"], tool["wheel_sha256"], tool["packages"], sorted(features)])
+    code = [Path(module.__file__ or "").read_text("utf-8") for module in (hiding, scan, evaluate)]
+    key = digest([image["id"], tool["wheel_sha256"], tool["packages"], sorted(features), code])
     if key not in known:
         settings = Settings(model_profile=MOCK_PROFILE, work_id=work_id(args.work))
         dataset = args.work / "cooperbench" / "dataset"
         source = upstream.Task(dataset, task)
         images = {name: image["id"]}
-        known[key] = hiding.check(client, images, tool["volume"], settings, dataset, source, sorted(features))
+        known[key] = hiding.check(
+            client, images, tool["volume"], settings, dataset, source, sorted(features), lambda t: print(t, flush=True)
+        )
         store.write(path, known, new=False)
     return known[key]
 
@@ -126,7 +130,7 @@ def _checked(args, client, tools: dict, image: dict, name: str, task: str, pairs
 
 
 #: What the pilot takes over from ``prepare``, besides the settings.
-FROM_PREPARE = ("candidates", "pairs", "features", "left_out")
+FROM_PREPARE = ("candidates", "pairs", "features", "left_out", "usable_table")
 
 
 def _lab(args, folder: Path, **more) -> runner.Lab:
@@ -241,7 +245,8 @@ def select(args) -> None:
             "b_delay_s": args.b_delay,
             "tried": {
                 **tally, "pairs_offered": len(config["pairs"]), "pairs_added": len(more),
-                "pairs_left_with_added": len(left), "pairs_kept": len(chosen), "left_out": config["left_out"], "candidates": config["candidates"],
+                "pairs_left_with_added": len(left), "pairs_kept": len(chosen), "left_out": config["left_out"],
+                "candidates": config["candidates"], "usable_table": config["usable_table"],
             },
             "asked_for": args.pairs,
             "pilot": {k: v for k, v in config.items() if k not in FROM_PREPARE},
@@ -274,6 +279,8 @@ def run(args) -> None:
             for p in plan.schedule(pairs, args.repetitions)
             if ("run", *p) not in done
         ]
+        for condition in CONDITIONS:
+            print(f"{condition}: {' '.join(make_job(lab.settings, lab.label, [], condition)['room_cmd'])}")
         count, complete = lab.work_through(todo, args.limit)
         if complete:
             print("all runs done; next: pairbench report")
