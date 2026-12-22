@@ -1,6 +1,6 @@
 """A scripted model server (OpenAI-compatible) - for checking the harness, never for results.
 
-Standard library only; runs inside the task container next to the room. The script says what each
+Runs in the harness, where the relay finds it like a real server. The script says what each
 person's request makes the "model" do::
 
     {"key_sha256": "...", "model": "...", "people": {"alder": [step, ...], "birch": [...]},
@@ -31,10 +31,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 
 OPEN_ITEMS = "## Open Items"
 _REQUEST = re.compile(r"\[(u-\d+)\] \(([^)\n]+)\)[ \"]*([^\n]*)")
@@ -162,13 +160,3 @@ def serve(script: dict, port: int) -> ThreadingHTTPServer:
     server = ThreadingHTTPServer(("127.0.0.1", port), handler)
     server.daemon_threads = True
     return server
-
-
-def main() -> None:
-    server = serve(json.loads(Path(sys.argv[1]).read_text(encoding="utf-8")), int(sys.argv[2]))
-    print("LISTENING", flush=True)
-    server.serve_forever()
-
-
-if __name__ == "__main__":
-    main()

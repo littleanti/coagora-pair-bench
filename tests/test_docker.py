@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from pairbench import cli, containers, evaluate, plan, runner, store, upstream
+from pairbench import cli, containers, evaluate, hiding, plan, runner, store, upstream
 from pairbench.settings import Settings
 
 pytestmark = pytest.mark.docker
@@ -39,7 +39,7 @@ def run_pairs(work: Path, mock: str, pairs: list[tuple[int, int]], *more: str, d
     body = {
         "pairs": [{"task": TASK, "features": list(p)} for p in pairs],
         "b_delay_s": delay,
-        "pilot": {k: v for k, v in config.items() if k != "pairs"},
+        "pilot": {k: v for k, v in config.items() if k not in ("pairs", "left_out")},
     }
     store.write(folder / "pairs.json", plan.freeze(body))
     assert cli.main(["run", *base, "--repetitions", "1", "--allow-few-pairs", "--limit", str(limit)]) == 0
@@ -50,6 +50,18 @@ def run_pairs(work: Path, mock: str, pairs: list[tuple[int, int]], *more: str, d
 
 def stops(rows: dict) -> set[str]:
     return {p["stop_reason"] for r in rows.values() for p in r["people"].values()}
+
+
+def test_answers_are_in_the_history_and_gone_from_a_room(work):
+    """The image as it is gives answers away; the room does not. The first half shows that the
+    search finds what is there."""
+    prepared, task = cli._prepared(work), upstream.Task(work / "cooperbench/dataset", TASK)
+    image, volume = prepared["images"][task.image], prepared["tools"]["glibc"]["volume"]
+    settings = Settings(model_profile=cli.MOCK_PROFILE, work_id=cli.work_id(work))
+    before = hiding.look(containers.connect(), image["id"], volume, settings, task, task.features(), history=True)
+    assert hiding.leaks(before) and all("/.git object " in leak["place"] for leak in hiding.leaks(before))
+    assert set(image["answers"]) == set(before) and hiding.leaks(image["answers"]) == []
+    assert prepared["left_out"] == {}
 
 
 def test_our_merge_agrees_with_the_conflicts_that_cooperbench_records(work):
@@ -97,6 +109,8 @@ def test_the_scoring_trap_is_real_and_avoided(work):
 
 def test_reference_solutions(work, monkeypatch):
     seen: list[str] = []
+    networks: list[list[str]] = []
+    inside: list[str] = []
     remove = containers.RoomContainer.remove
 
     def inspect_and_remove(self):
@@ -105,6 +119,10 @@ def test_reference_solutions(work, monkeypatch):
         seen.append(str(self.container.attrs) + str(execs))
         # The copy has a settings folder of its own, and that is not part of the patch.
         containers.sh(self.container, f"test -d {containers.REPO}/.agent-cli")
+        networks.append(containers.sh(self.container, "ls /sys/class/net").split())
+        # (The brackets keep the pattern from finding this very command.)
+        places = "/pairbench /root /tmp /workspace /proc/[0-9]*/environ /proc/[0-9]*/cmdline"
+        inside.append(containers.sh(self.container, f"grep -rlaE 'pairbench-moc[k]' {places} 2>/dev/null; true"))
         remove(self)
 
     monkeypatch.setattr(containers.RoomContainer, "remove", inspect_and_remove)
@@ -129,12 +147,13 @@ def test_reference_solutions(work, monkeypatch):
     assert collision["both_finished_s"] == pytest.approx(max(ends) + used - collision["people"]["A"]["sent_s"], abs=0.01)
     assert not [p for p in work.rglob("*.diff") if ".agent-cli" in p.read_text(encoding="utf-8")]
 
-    secret = [runner.MOCK_ACCESS["api_key"], runner.MOCK_ACCESS["model"], "pairbench-mock.invalid"]
+    secret = [runner.MOCK_ACCESS["api_key"], runner.MOCK_ACCESS["model"], "pairbench-mock-path"]
     files = [p for p in work.rglob("*") if p.is_file() and "cooperbench" not in p.relative_to(work).parts[0]]
     assert len(files) > 50
     for value in secret:
         assert not [p for p in files if value.encode() in p.read_bytes()], value
-    assert len(seen) == 9 and not any(v in text for text in seen for v in secret[:2])
+    assert len(seen) == 9 and not any(v in text for text in seen for v in secret)
+    assert inside == [""] * 9 and networks == [["lo"]] * 9  # nothing private in a room, and no way out
 
 
 def test_a_conflict_that_stays_unresolved_is_a_failed_pair(work):

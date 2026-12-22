@@ -75,6 +75,9 @@ class Task:
         path = self.folder / f"feature{feature}" / "feature.patch"
         return path.read_bytes().decode("utf-8")
 
+    def hidden_tests(self, feature: int) -> str:
+        return (self.folder / f"feature{feature}" / "tests.patch").read_bytes().decode("utf-8", "replace")
+
     def solution(self) -> str:
         """CooperBench's own change with every feature of the task in one tree."""
         return (self.folder / "combined.patch").read_bytes().decode("utf-8")

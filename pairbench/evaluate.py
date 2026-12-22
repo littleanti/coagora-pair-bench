@@ -42,7 +42,7 @@ class Backend:
                 backend.timed_out |= result.returncode == -1
                 return result
 
-        container = containers.start(self.client, self.images[image], self.settings, "evaluation", workdir)
+        container = containers.start(self.client, self.images[image], self.settings, "evaluation", workdir, network="bridge")
         sandbox = Watched(container, workdir, timeout)
         sandbox.exec("mkdir", "-p", "/patches")
         return sandbox

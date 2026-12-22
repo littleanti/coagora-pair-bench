@@ -8,7 +8,8 @@ import sys
 import pytest
 from local import ACCESS, FAKE_ROOM, drive, job_for, model_server
 
-from pairbench.inroom.driver import Watcher, scrub
+from pairbench.inroom.driver import Watcher
+from pairbench.relay import Relay, RelayError, scrub
 
 
 def person_a(tmp_path, scenario: str, **over) -> dict:
@@ -50,12 +51,11 @@ def test_stop_reason(tmp_path, scenario, reason, detail):
         ({"model": "vendor/other-model"}, "does not serve"),
     ],
 )
-def test_model_server_trouble_is_a_harness_error_that_names_no_value(tmp_path, change, detail):
+def test_model_server_trouble_is_named_without_any_value(change, detail):
     access = {**model_server({}), **change}
-    job = job_for(tmp_path, [sys.executable, str(FAKE_ROOM), "answer", "{port}"], people=1)
-    result = drive(tmp_path, job, access)
-    assert detail in result["failure"]
-    assert not any(value in json.dumps(result) for value in access.values())
+    with pytest.raises(RelayError, match=detail) as e:
+        Relay(access, "label").preflight()
+    assert not any(value in str(e.value) for value in access.values())
 
 
 # ----------------------------------------------------------------------- the event reader

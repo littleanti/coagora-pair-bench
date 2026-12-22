@@ -97,6 +97,21 @@ def check_rows(rows: list[dict], config_sha: str) -> None:
         raise UsageError(f"results of {', '.join(mixed)} come from different images; refusing to mix them")
 
 
+def _added(tried: dict) -> str:
+    if not tried["pairs_added"]:
+        return ""
+    return (
+        f"fewer than {MIN_PAIRS}, so the {tried['pairs_added']} other pairs of the same features were added: "
+        f"{tried['pairs_left_with_added']} left, "
+    )
+
+
+def _left_out(tried: dict) -> list[str]:
+    if not (tasks := tried["tasks_left_out"]):
+        return []
+    return [f"Tasks left out because their image holds a solution or a hidden test: {', '.join(tasks)}."]
+
+
 def build(config: dict, pairs: list[tuple], rows: list[dict], pilot: list[str], tried: dict) -> str:
     done = usable(rows)
     repetitions = config["repetitions"]
@@ -116,9 +131,10 @@ def build(config: dict, pairs: list[tuple], rows: list[dict], pilot: list[str], 
         f"time limit {options['time_limit_s']:g} s per run; step limit {options['step_limit'] or 'none'} per turn.",
         "",
         f"Pairs: {tried['pairs_tried']} tried (of {tried['pairs_offered']} candidates), {tried['pairs_left']} left "
-        f"with both features solvable alone, {len(pairs)} kept. Runs: {len(plan) - len(left)} of {len(plan)} done, "
+        f"with both features solvable alone, {_added(tried)}{len(pairs)} kept. Runs: {len(plan) - len(left)} of {len(plan)} done, "
         f"{len(whole)} of {repetitions} repetitions complete.",
         f"Harness errors (repeated, not counted): {len(errors)}.",
+        *_left_out(tried),
         "",
         LEGEND,
         "",
@@ -128,7 +144,7 @@ def build(config: dict, pairs: list[tuple], rows: list[dict], pilot: list[str], 
     if len(pairs) < MIN_PAIRS and not config["mock"]:
         lines += [
             f"**No comparison.** Only {len(pairs)} pairs were left, and {MIN_PAIRS} are needed. Reason: of "
-            f"{tried['pairs_tried']} pairs tried only {tried['pairs_left']} had two features that the model solves "
+            f"{tried['pairs_tried'] + tried['pairs_added']} pairs only {tried['pairs_left_with_added']} had two features that the model solves "
             "alone in at least 2 of 3 runs. The pilot results follow.",
             "",
         ]

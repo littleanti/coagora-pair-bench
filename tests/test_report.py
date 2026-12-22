@@ -16,7 +16,8 @@ CONFIG = {
     "options": {"time_limit_s": 3600.0, "step_limit": 0},
     "mock": "",
 }
-TRIED = {"pairs_offered": 50, "pairs_tried": 40, "pairs_left": 9}
+TRIED = {"pairs_offered": 50, "pairs_tried": 40, "pairs_left": 9, "pairs_added": 0,
+         "pairs_left_with_added": 9, "tasks_left_out": {}}  # fmt: skip
 
 
 def result(key: tuple, passed: bool, seconds: float | None = 100.0, error: str = "") -> dict:

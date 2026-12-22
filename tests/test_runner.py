@@ -8,7 +8,8 @@ import types
 import pytest
 import requests
 
-from pairbench import cli, collect, containers, evaluate, runner, store, upstream
+from pairbench import cli, collect, containers, evaluate, store, upstream
+from pairbench.relay import Relay, RelayError
 from pairbench.settings import (
     CONDITIONS,
     PARALLEL,
@@ -33,6 +34,7 @@ PREPARED = {
     "tools": {"glibc": {"volume": "v", "packages": ["x-1"]}},
     "images": {"img:task1": {"id": "sha256:1", "flavour": "glibc"}},
     "pairs": [[TASK, 1, 2]],
+    "left_out": {},
 }
 
 
@@ -48,7 +50,7 @@ def work(tmp_path, monkeypatch):
     (tmp_path / "prepared.json").write_text(json.dumps(PREPARED))
     state = types.SimpleNamespace(path=tmp_path, errors=[], jobs=[], passed=True, merge="clean", scored="clean")
 
-    def session(client, image, volume, settings, jobs, access, keep, mocks, as_scored):
+    def session(client, image, volume, settings, jobs, access, keep, as_scored):
         state.jobs.append(jobs)
         if state.errors:
             raise containers.RoomError(state.errors.pop(0))
@@ -195,6 +197,52 @@ def test_run_needs_the_settings_of_the_pilot(work, capsys):
     assert "options.time_limit_s" in capsys.readouterr().err
 
 
+def four_features(work, left_out: dict | None = None) -> None:
+    """Three candidate pairs that name four features: three other pairs exist."""
+    for feature in (3, 4):
+        folder = work.path / "cooperbench/dataset/lib_task/task1" / f"feature{feature}"
+        folder.mkdir()
+        (folder / "feature.md").write_text(f"feature {feature}")
+        (folder / "feature.patch").write_text("patch")
+    pairs = [[TASK, 2, 4], [TASK, 1, 2], [TASK, 3, 4]]
+    (work.path / "prepared.json").write_text(json.dumps({**PREPARED, "pairs": pairs, "left_out": left_out or {}}))
+
+
+def test_too_few_pairs_add_the_other_pairs_of_the_same_features(work, capsys):
+    four_features(work, {"app_task/task9": [{"text": "tests 1", "share": 1.0, "place": "/x"}]})
+    assert call(work, "pilot") == call(work, "select") == 0
+    frozen = json.loads((work.path / "pairs.json").read_text())
+    assert [p["features"] for p in frozen["pairs"]] == [[2, 4], [1, 2], [3, 4], [1, 3], [1, 4], [2, 3]]
+    tried = frozen["tried"]
+    assert (tried["pairs_tried"], tried["pairs_left"], tried["pairs_added"], tried["pairs_kept"]) == (3, 3, 3, 6)
+    assert "3 other pairs of the same features added, 6 left" in capsys.readouterr().out
+    assert call(work, "run", "--limit", "1") == call(work, "report") == 0  # six pairs are enough
+    text = capsys.readouterr().out
+    assert "fewer than 6, so the 3 other pairs of the same features were added: 6 left, 6 kept" in text
+    assert "Tasks left out because their image holds a solution or a hidden test: app_task/task9." in text
+
+
+def test_pairs_are_added_only_after_all_candidates_were_tried(work, capsys):
+    four_features(work)
+    assert call(work, "pilot", "--first", "2") == 0 and call(work, "select", "--first", "2") == 2
+    assert "try all candidates first" in capsys.readouterr().err
+
+
+def test_a_mock_run_starts_and_stops_its_own_model(work):
+    seen = []
+    original = containers.session
+
+    def session(client, image, volume, settings, jobs, access, *rest):
+        Relay(access, "label").preflight()  # answers, takes the key and serves the model
+        seen.append(access)
+        return original(client, image, volume, settings, jobs, access, *rest)
+
+    containers.session = session  # the fixture's patch is undone afterwards
+    assert call(work, "pilot", "--mock", "reference", "--limit", "1") == 0
+    with pytest.raises(RelayError, match="unreachable"):
+        Relay(seen[0], "label").preflight()
+
+
 def test_the_delay_is_frozen_with_the_list(work, capsys):
     call(work, "pilot")
     assert call(work, "select", "--b-delay", "3600") == 2  # not shorter than the time limit
@@ -235,12 +283,6 @@ def test_access_comes_from_the_environment_only():
     with pytest.raises(UsageError, match="never written") as e:
         check_label("abcd", {"model": "abcd"})
     assert "abcd" not in str(e.value)
-
-
-def test_local_address_is_translated_for_containers():
-    moved = runner.in_container({"base_url": "http://127.0.0.1:8000/v1", "api_key": "k"})
-    assert moved == {"base_url": "http://host.docker.internal:8000/v1", "api_key": "k"}
-    assert runner.in_container(moved) == moved
 
 
 def test_options_of_the_harness_cannot_be_overridden():

@@ -28,6 +28,8 @@ QUESTION_ANSWER = "Please use your own judgement and go on. I have nothing to ad
 
 #: Where the tool lives in a task container (a read-only volume; see toolbundle.py).
 TOOL_DIR = "/opt/pairbench-tool"
+IN_DIR = "/pairbench/in"
+REPO = "/workspace/repo"  # where CooperBench's images have the project
 OUT_DIR = "/pairbench/out"
 
 ACCESS_VARIABLES = {

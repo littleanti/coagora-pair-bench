@@ -42,7 +42,8 @@ def test_two_people_each_get_their_own_steps(tmp_path, condition):
         assert (tmp_path / "repo" / f"{name}.txt").read_text().split() == [f"{name}-{i}" for i in range(3)]
 
 
-def test_no_private_value_in_any_output_even_when_the_agent_prints_its_environment(tmp_path):
+def test_no_private_value_reaches_the_room(tmp_path):
+    """The agent prints its environment and settings; nothing is removed from this output."""
     people = {"alder": [shell("env; cat $HOME/.agent-cli/*.json; cat /proc/$PPID/environ | tr '\\0' '\\n'")]}
     access = model_server(people)
     result = drive(tmp_path, job_for(tmp_path, None, people=1, tool=TOOL), access)

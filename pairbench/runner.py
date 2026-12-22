@@ -4,20 +4,22 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
-from pairbench import collect, containers, evaluate, store
+from pairbench import collect, containers, evaluate, mock_model, store
 from pairbench.inroom.driver import FINISHED, HARNESS_ERROR
 from pairbench.settings import RESOLVE, SEPARATE, Settings, UsageError, digest, make_job
 from pairbench.upstream import Task
 
+#: The address is that of a scripted model that each run starts for itself.
 MOCK_ACCESS = {
-    "base_url": "http://pairbench-mock.invalid:18080/v1",
+    "base_url": "http://127.0.0.1:{port}/pairbench-mock-path/v1",
     "api_key": "sk-pairbench-mock-7c1e55d0",
     "model": "pairbench-mock/scripted-model",
 }
@@ -25,15 +27,6 @@ MOCK_ACCESS = {
 MOCKS = ("reference", "stubborn", "nothing", "hang", "crash")
 #: So many harness errors in a row mean that something is wrong with this machine.
 GIVE_UP_AFTER = 3
-
-
-def in_container(access: dict) -> dict:
-    """An address on this machine is reached from a container under another name."""
-    parts = urlsplit(access["base_url"])
-    if parts.hostname not in ("localhost", "127.0.0.1", "0.0.0.0", "::1"):
-        return access
-    port = f":{parts.port}" if parts.port else ""
-    return {**access, "base_url": parts._replace(netloc=f"host.docker.internal{port}").geturl()}
 
 
 def _shell(command: str) -> dict:
@@ -151,11 +144,11 @@ class Lab:
             person["name"]: mock_steps(self.mock, task, feature)
             for person, feature in zip((p for j in jobs for p in j["people"]), features, strict=True)
         }
-        mocks = [self._mock(steps, task) if self.mock else None for _ in jobs]
-        done = containers.session(
-            self.client, image["id"], volume, self.settings, jobs, self.access, keep, mocks,
-            evaluate.as_scored if condition == SEPARATE else None,
-        )  # fmt: skip
+        with self._model(steps, task) as access:
+            done = containers.session(
+                self.client, image["id"], volume, self.settings, jobs, access, keep,
+                evaluate.as_scored if condition == SEPARATE else None,
+            )  # fmt: skip
         describe(row, folder, features, done)
         if row["harness_error"]:
             return
@@ -177,15 +170,27 @@ class Lab:
                     f"the merge in B's copy ({in_copy}) and test_merged ({by_evaluator}) disagree"
                 )
 
-    def _mock(self, steps: dict, task: Task) -> dict:
-        script = {
-            "key_sha256": hashlib.sha256(self.access["api_key"].encode()).hexdigest(),
-            "model": self.access["model"],
-            "people": steps,
-            "further": {"head": RESOLVE[:40], "steps": mock_resolution(self.mock, task)},
-        }
-        address = urlsplit(self.access["base_url"])
-        return {"host": address.hostname, "port": address.port, "script": script}
+    @contextmanager
+    def _model(self, steps: dict, task: Task) -> Iterator[dict]:
+        """The model server's address, key and model id; for a mock, of one that runs meanwhile."""
+        if not self.mock:
+            yield self.access
+            return
+        server = mock_model.serve(
+            {
+                "key_sha256": hashlib.sha256(self.access["api_key"].encode()).hexdigest(),
+                "model": self.access["model"],
+                "people": steps,
+                "further": {"head": RESOLVE[:40], "steps": mock_resolution(self.mock, task)},
+            },
+            0,
+        )
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            yield {**self.access, "base_url": self.access["base_url"].format(port=server.server_address[1])}
+        finally:
+            server.shutdown()
+            server.server_close()
 
     # ------------------------------------------------------------------ many runs
 

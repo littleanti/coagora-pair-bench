@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from itertools import combinations
+
 from pairbench.settings import CONDITIONS, UsageError, digest
 
 Pair = tuple[str, int, int]  # task, A's feature, B's feature
@@ -13,7 +15,9 @@ RULE = (
     "Candidate pairs are tried in the order of CooperBench's subset file. Each of their features is "
     "tried alone once; one that fails is dropped, one that passes is tried twice more and counts as "
     "solvable alone if at least 2 of the 3 runs pass. A pair is kept if both features are solvable "
-    "alone. If fewer pairs are asked for than are left, they are taken in rounds, one per repository, "
+    "alone. If fewer than 6 of the subset's pairs are left, CooperBench's other pairs of the same "
+    "features are added, after them. If fewer pairs are asked for than are left, they are taken in "
+    "rounds, one per repository, "
     "repositories and pairs in the order of the file. Paired results are not looked at."
 )
 
@@ -30,6 +34,14 @@ def usable(rows: list[dict]) -> dict[tuple, dict]:
 def features_of(pairs: list[Pair]) -> list[tuple[str, int]]:
     """The features of these pairs, each once, in the order in which the pairs name them."""
     return list(dict.fromkeys((t, f) for t, a, b in pairs for f in (a, b)))
+
+
+def other_pairs(pairs: list[Pair]) -> list[Pair]:
+    """CooperBench's other pairs of the same features: any two features of one task are a pair."""
+    features = features_of(pairs)
+    tasks = dict.fromkeys(t for t, _, _ in pairs)
+    every = [(t, a, b) for t in tasks for a, b in combinations(sorted(f for u, f in features if u == t), 2)]
+    return [p for p in every if p not in set(pairs)]
 
 
 def _passes(done: dict[tuple, dict], task: str, feature: int) -> tuple[int, int]:

@@ -1,9 +1,9 @@
-"""Runs inside a task container: one room, the people in it, and the way to the model.
+"""Runs inside a task container: one room and the people in it.
 
-Standard library only. The harness copies this file in, starts it with the tool's own Python and
-speaks a small protocol over stdin and stdout::
+Standard library only. The harness copies this file in, starts it with the tool's own Python
+(``driver.py <job.json> <port of the model relay>``) and speaks a small protocol over stdin and
+stdout::
 
-    stdin  line 1   {"base_url": ..., "api_key": ..., "model": ...}     (never written anywhere)
     stdout          READY <wall clock>
     stdin           GO <wall clock at which person A sends>
     stdout          SETTLED {...}            every request is over and the room is at rest
@@ -11,12 +11,9 @@ speaks a small protocol over stdin and stdout::
     stdin           END
     stdout          DONE                     also if something failed on the way
 
-Everything else goes to ``<out>/driver.json``. Three parts:
+Everything else goes to ``<out>/driver.json``. Nothing in here knows the model server: the tool gets
+the relay's port (see :mod:`pairbench.inroom.tunnel`), a dummy key and the public model label. Parts:
 
-* :class:`Relay` - a loopback HTTP server between the tool and the model server. The tool is
-  configured with the relay's address, a dummy key and the public model label, so neither the tool
-  nor a command the agent runs (``env``, ``cat ~/.agent-cli/config.json``) can see the real address,
-  key or model id.
 * :class:`Watcher` - turns the room's event stream into "whose request is over, when and how".
 * :class:`Person` - one scripted person: an event stream, requests, fixed answers.
 """
@@ -26,19 +23,15 @@ from __future__ import annotations
 import http.client
 import json
 import os
-import re
 import secrets as _secrets
 import signal
 import socket
-import ssl
 import subprocess
 import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 FINISHED = "finished"
 TIME_LIMIT = "time_limit"
@@ -46,234 +39,11 @@ STEP_LIMIT = "step_limit"
 TOOL_ERROR = "tool_error"
 HARNESS_ERROR = "harness_error"
 
-RELAY_KEY = "relay"
-#: An upstream answer with one of these is the server's trouble, not the tool's.
-_OUTAGE = {401, 403, 404, 408, 429}
+RELAY_KEY = "relay"  # what the tool has for a key; the relay puts the real one in its place
 
 
 class HarnessError(Exception):
     """The run says nothing about the tool: report it and run it again."""
-
-
-# --------------------------------------------------------------------------- secrets
-
-
-def secret_strings(access: dict) -> list[tuple[str, str]]:
-    """``(value, replacement)`` pairs to remove from any text, longest first."""
-    pairs = []
-    base = access.get("base_url") or ""
-    parts = urlsplit(base)
-    host = parts.hostname or ""
-    generic = {"", "localhost", "127.0.0.1", "0.0.0.0", "::1", "host.docker.internal"}
-    for value, name in (
-        (base, "address"),
-        (base.rstrip("/"), "address"),
-        (parts.netloc if host not in generic or parts.port else "", "address"),
-        (host if host not in generic else "", "address"),
-        (access.get("api_key") or "", "key"),
-        (access.get("model") or "", "model"),
-    ):
-        if len(value) >= 4:
-            pairs.append((value, f"[redacted-{name}]"))
-    return sorted(set(pairs), key=lambda p: -len(p[0]))
-
-
-def scrub(text: str, access: dict) -> str:
-    for value, replacement in secret_strings(access):
-        text = text.replace(value, replacement)
-    return text
-
-
-# --------------------------------------------------------------------------- relay
-
-
-def read_usage(line: bytes, seen: dict[str, int]) -> None:
-    """Token counts of one line of an answer (OpenAI or Anthropic form, streamed or not).
-
-    ``input`` includes the cached part. Servers that repeat the counts while streaming send running
-    totals, so the largest value of a call is its count."""
-    try:
-        data = json.loads(line.strip().removeprefix(b"data:"))
-        usage = data.get("usage") or (data.get("message") or {}).get("usage") or {}
-        cached = usage.get("cache_read_input_tokens") or 0
-        read = {
-            "input": usage.get("prompt_tokens")
-            or (usage.get("input_tokens") or 0) + cached + (usage.get("cache_creation_input_tokens") or 0),
-            "cached": cached or (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0,
-            "output": usage.get("completion_tokens") or usage.get("output_tokens") or 0,
-        }
-    except (ValueError, AttributeError, TypeError):
-        return
-    for name, value in read.items():
-        if value:
-            seen[name] = max(seen.get(name, 0), value)
-
-
-class Relay:
-    """Loopback server the tool talks to; forwards to the real model server."""
-
-    def __init__(self, access: dict, label: str) -> None:
-        self.access = access
-        self.label = label
-        self.usage = {"calls": 0, "input": 0, "cached": 0, "output": 0, "unreported": 0}
-        self.last_ok = 0.0
-        self.last_failure = 0.0
-        self.failures: list[str] = []
-        self._lock = threading.Lock()
-        relay = self
-
-        class Handler(BaseHTTPRequestHandler):
-            # Read-until-close framing: no buffering differences between streamed answers.
-            protocol_version = "HTTP/1.0"
-
-            def log_message(self, *args) -> None:
-                pass
-
-            def do_GET(self) -> None:
-                if self.path.rstrip("/").endswith("/models"):
-                    # Checked against the real server in preflight(); the tool only sees the label.
-                    self._json({"object": "list", "data": [{"id": relay.label, "object": "model"}]})
-                else:
-                    self.send_error(404)
-
-            def do_POST(self) -> None:
-                relay.forward(self)
-
-            def _json(self, value: dict) -> None:
-                body = json.dumps(value).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self._server.daemon_threads = True
-        self.port = self._server.server_address[1]
-        threading.Thread(target=self._server.serve_forever, daemon=True).start()
-
-    # -- upstream ----------------------------------------------------------
-
-    def _connect(self, timeout: float | None):
-        parts = urlsplit(self.access["base_url"])
-        if parts.scheme == "https":
-            context = ssl.create_default_context()
-            try:
-                import certifi
-
-                context.load_verify_locations(certifi.where())
-            except ImportError:
-                pass
-            return http.client.HTTPSConnection(
-                parts.hostname, parts.port, timeout=timeout, context=context
-            )
-        return http.client.HTTPConnection(parts.hostname, parts.port, timeout=timeout)
-
-    def _path(self, tool_path: str) -> str:
-        """The tool calls ``/v1/<rest>`` here; the server's own prefix may differ."""
-        return urlsplit(self.access["base_url"]).path.rstrip("/") + tool_path.removeprefix("/v1")
-
-    def _auth(self) -> dict:
-        key = self.access.get("api_key") or ""
-        return {"Authorization": f"Bearer {key}", "x-api-key": key} if key else {}
-
-    def preflight(self) -> None:
-        """The model server answers and serves the model - checked before anything is timed."""
-        try:
-            conn = self._connect(20)
-            conn.request("GET", self._path("/v1/models"), headers=self._auth())
-            answer = conn.getresponse()
-            status, body = answer.status, answer.read()
-        except (OSError, http.client.HTTPException) as e:
-            raise HarnessError(f"model server unreachable ({type(e).__name__})") from None
-        if status in (401, 403):
-            raise HarnessError(f"model server refused the key (HTTP {status})")
-        if status != 200:
-            return  # no model list on this server: the first call will tell
-        try:
-            ids = {m.get("id") for m in json.loads(body).get("data", [])}
-        except (ValueError, AttributeError):
-            return
-        if ids and self.access["model"] not in ids:
-            raise HarnessError("the model server does not serve the requested model")
-
-    def _failed(self, what: str) -> None:
-        with self._lock:
-            self.last_failure = time.monotonic()
-            self.failures.append(what)
-
-    def outage(self) -> str:
-        """Why the last model call failed for reasons outside the tool, or ``""``."""
-        with self._lock:
-            return self.failures[-1] if self.last_failure > self.last_ok else ""
-
-    def forward(self, handler: BaseHTTPRequestHandler) -> None:
-        raw = handler.rfile.read(int(handler.headers.get("Content-Length") or 0))
-        try:
-            body = json.loads(raw)
-            body["model"] = self.access["model"]
-            raw = json.dumps(body).encode()
-        except (ValueError, TypeError):
-            pass
-        headers = {"Content-Type": "application/json", "Content-Length": str(len(raw))}
-        for name in ("Accept", "anthropic-version", "anthropic-beta"):
-            if handler.headers.get(name):
-                headers[name] = handler.headers[name]
-        with self._lock:
-            self.usage["calls"] += 1
-            self.usage["unreported"] += 1  # until its token counts arrive
-        handler.close_connection = True
-        try:
-            conn = self._connect(None)
-            conn.request("POST", self._path(handler.path), raw, {**headers, **self._auth()})
-            answer = conn.getresponse()
-        except (OSError, http.client.HTTPException) as e:
-            # Close without an answer: the tool sees the same broken connection it would without us.
-            self._failed(f"connection failed ({type(e).__name__})")
-            return
-        seen: dict[str, int] = {}
-        try:
-            self._answer(handler, answer, seen)
-        except (BrokenPipeError, ConnectionResetError):
-            pass  # the tool hung up (a stopped run)
-        finally:
-            conn.close()
-            self._count(seen)
-
-    def _count(self, seen: dict[str, int]) -> None:
-        with self._lock:
-            self.usage["unreported"] -= bool(seen)
-            for name, value in seen.items():
-                self.usage[name] += value
-
-    def _answer(self, handler: BaseHTTPRequestHandler, answer, seen: dict[str, int]) -> None:
-        handler.send_response(answer.status)
-        for name in ("Content-Type", "Retry-After"):
-            if answer.getheader(name):
-                handler.send_header(name, answer.getheader(name))
-        handler.end_headers()
-        if answer.status != 200:
-            text = answer.read().decode("utf-8", "replace")
-            handler.wfile.write(scrub(text, self.access).encode())
-            if answer.status in _OUTAGE or answer.status >= 500:
-                self._failed(f"HTTP {answer.status}")
-            return
-        real = re.compile(rb'("model"\s*:\s*)' + re.escape(json.dumps(self.access["model"]).encode()))
-        label = json.dumps(self.label).encode()
-        try:
-            for line in answer:
-                if b'"usage"' in line:
-                    read_usage(line, seen)
-                handler.wfile.write(real.sub(lambda m: m.group(1) + label, line))
-                handler.wfile.flush()
-        except (http.client.HTTPException, TimeoutError) as e:
-            self._failed(f"answer broke off ({type(e).__name__})")
-            return
-        with self._lock:
-            self.last_ok = time.monotonic()
-
-
-# --------------------------------------------------------------------------- watching the room
 
 
 class Watcher:
@@ -419,8 +189,8 @@ class Watcher:
                 self._judge(name, FINISHED, t, "named")
             elif error is not None and error.startswith("Max turns ("):
                 self._judge(name, STEP_LIMIT, t, error)
-            elif error is not None and self.outage():
-                self._judge(name, HARNESS_ERROR, t, f"model server: {self.outage()}")
+            elif error is not None and (outage := self.outage()):
+                self._judge(name, HARNESS_ERROR, t, f"model server: {outage}")
             elif error is not None:
                 self._judge(name, TOOL_ERROR, t, error[:500])
             elif final:
@@ -656,13 +426,9 @@ class Person:
 
 
 class Session:
-    def __init__(self, job: dict, access: dict) -> None:
-        self.job = job
-        self.access = access
-        self.relay = Relay(access, job["model_label"])
-        self.watcher = Watcher(
-            [p["name"] for p in job["people"]], job["parallel"], self.relay.outage
-        )
+    def __init__(self, job: dict, model_port: int) -> None:
+        self.job, self.model_port = job, model_port
+        self.watcher = Watcher([p["name"] for p in job["people"]], job["parallel"], self._outage)
         self.lock = threading.RLock()
         self.changed = threading.Condition(self.lock)
         self.room: Any = None  # a Room once open() has started it
@@ -672,14 +438,24 @@ class Session:
         self.rounds: list[dict] = []  # state(): after the requests, after the further one
 
     def open(self) -> None:
-        self.relay.preflight()
-        self.room = Room(self.job, self.relay.port)
+        self.room = Room(self.job, self.model_port)
         self.room.wait_ready(self.job["ready_timeout_s"])
         for spec in self.job["people"]:
             person = Person(spec, self.room, self.job["connect_grace_s"], self._event)
             self.people.append(person)
             if not person.joined.wait(30):
                 raise HarnessError(f"{person.role} could not join the room")
+
+    def _outage(self) -> str:
+        """Why the last model call failed for reasons outside the tool, or ``""``; the relay knows."""
+        conn = http.client.HTTPConnection("127.0.0.1", self.model_port, timeout=20)
+        try:
+            conn.request("GET", "/outage")
+            return json.loads(conn.getresponse().read())
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            return f"the way to it is broken ({type(e).__name__})"
+        finally:
+            conn.close()
 
     def _event(self, person: Person, event: str, raw: str, t: float) -> None:
         if person is self.people[0]:  # everyone sees the same events; one stream is enough
@@ -816,8 +592,6 @@ class Session:
             "further": self.rounds[1]["people"] if len(self.rounds) > 1 else {},
             "confirmations": tray(w.confirms, "command"),
             "questions": tray(w.questions, "text"),
-            "tokens": dict(self.relay.usage),
-            "model_failures": self.relay.failures[-20:],
         }
 
 
@@ -831,10 +605,9 @@ def _since(start: float | None, t: float | None) -> float | None:
 
 def main() -> int:
     job = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-    access = json.loads(sys.stdin.readline())
     out = Path(job["out"])
     out.mkdir(parents=True, exist_ok=True)
-    session, failure = Session(job, access), ""
+    session, failure = Session(job, int(sys.argv[2])), ""
     try:
         session.open()
         print(f"READY {time.time():.3f}", flush=True)
@@ -843,8 +616,7 @@ def main() -> int:
             raise HarnessError("no start signal")
         session.run(float(start))
         while True:
-            state = json.dumps(session.rounds[-1], ensure_ascii=False)
-            print(f"SETTLED {scrub(state, access)}", flush=True)
+            print(f"SETTLED {json.dumps(session.rounds[-1], ensure_ascii=False)}", flush=True)
             word, _, rest = sys.stdin.readline().partition(" ")
             if word != "MORE":
                 break
@@ -856,7 +628,7 @@ def main() -> int:
     finally:
         session.close()
     text = json.dumps(session.result(failure), ensure_ascii=False, indent=1)
-    (out / "driver.json").write_text(scrub(text, access), encoding="utf-8")
+    (out / "driver.json").write_text(text, encoding="utf-8")
     print("DONE", flush=True)
     return 0
 

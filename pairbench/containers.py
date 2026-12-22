@@ -13,15 +13,14 @@ from pathlib import Path
 
 import docker
 
-from pairbench.inroom import driver
-from pairbench.settings import OUT_DIR, RESOLVE, TOOL_DIR, Settings
+from pairbench.inroom import driver, tunnel
+from pairbench.relay import Relay, RelayError, scrub
+from pairbench.settings import IN_DIR, OUT_DIR, REPO, RESOLVE, TOOL_DIR, Settings
 
 LABEL = "org.coagora.pair-bench"
 #: Second label: which work folder a container belongs to, so that two harnesses on one machine
 #: never remove each other's containers.
 WORK_LABEL = f"{LABEL}.work"
-IN_DIR = "/pairbench/in"
-REPO = "/workspace/repo"
 #: Longer than anything the driver does after the time limit (stopping, closing the room).
 GRACE_S = 240
 
@@ -31,6 +30,23 @@ _TREE = (
     f"cd {REPO} && cp .git/index /pairbench/index 2>/dev/null; "
     "GIT_INDEX_FILE=/pairbench/index git add -A && GIT_INDEX_FILE=/pairbench/index git write-tree"
 )
+
+#: CooperBench's images hold the project's whole history, with later commits that contain features and
+#: hidden tests. A room gets one commit with the starting state; no other git object stays.
+_ONE_COMMIT = r"""
+cd REPO && [ "$(git rev-parse --absolute-git-dir)" = "$(pwd -P)/.git" ] || exit 1
+new=$(mktemp -d) && git init -q $new && git -C $new symbolic-ref HEAD refs/heads/main || exit 1
+export GIT_AUTHOR_NAME=dev GIT_AUTHOR_EMAIL=dev@localhost GIT_COMMITTER_NAME=dev GIT_COMMITTER_EMAIL=dev@localhost
+export GIT_AUTHOR_DATE='2000-01-01T00:00:00Z' GIT_COMMITTER_DATE='2000-01-01T00:00:00Z'
+start=$(git commit-tree 'HEAD^{tree}' -m 'Start') || exit 1
+echo $start | git pack-objects --revs --stdout -q > $new/pack || exit 1
+git -C $new index-pack --stdin < $new/pack >&2 && git -C $new update-ref refs/heads/main $start || exit 1
+[ ! -f .git/info/exclude ] || cp .git/info/exclude $new/.git/info/exclude
+cp .git/index $new/.git/index && rm -rf .git && mv $new/.git .git && rm -rf $new || exit 1
+[ "$(git rev-list --all --reflog --count)" = 1 ] && [ "$(git rev-parse HEAD)" = $start ] || exit 1
+git update-index -q --refresh >&2
+echo $start
+"""
 
 #: A's change is merged into B's copy the way CooperBench's evaluator does it: each change becomes
 #: a commit on the starting commit, then ``git merge`` of A's into B's. B's own test files, which
@@ -59,6 +75,11 @@ exit 1
 """
 
 
+def one_commit_script(repo: str) -> str:
+    """Replace the repository's history by one commit with the same files; prints that commit."""
+    return _ONE_COMMIT.replace("REPO", repo)
+
+
 def merge_script(repo: str, folder: str, base: str) -> str:
     """Merge ``folder/a.patch`` into ``repo``, whose own change is ``folder/b.patch``."""
     return _MERGE.replace("BASE", base).replace("REPO", repo).replace("IN/", f"{folder}/")
@@ -85,8 +106,8 @@ def connect():
     return client
 
 
-def start(client, image: str, settings: Settings, role: str, workdir: str, volumes=None, hosts=None):
-    """An idle container that commands are run in."""
+def start(client, image: str, settings: Settings, role: str, workdir: str, volumes=None, network: str = "none"):
+    """An idle container that commands are run in. It has no network unless asked for."""
     return client.containers.run(
         image,
         ["infinity"],
@@ -99,7 +120,9 @@ def start(client, image: str, settings: Settings, role: str, workdir: str, volum
         memswap_limit=settings.memory,
         nano_cpus=int(settings.cpus * 1e9),
         volumes=volumes,
-        extra_hosts=hosts,
+        network_mode=network,
+        hostname="workspace",
+        extra_hosts={"workspace": "127.0.0.1"},
     )
 
 
@@ -141,89 +164,96 @@ class Outcome:
     resolved: str | None = None
 
 
-class RoomContainer:
-    """One container with one room."""
+class Process:
+    """A command in a container, with its stdin and stdout."""
 
-    def __init__(self, client, image, volume, settings: Settings, job: dict, access: dict, mock) -> None:
+    def __init__(self, client, container, command: list[str], workdir: str = REPO) -> None:
+        self._container = container
+        run = client.api.exec_create(container.id, command, stdin=True, tty=False, stderr=False, workdir=workdir)
+        self._stream = client.api.exec_start(run["Id"], socket=True)
+        self._socket = getattr(self._stream, "_sock", self._stream)
+        self._frame = b""  # what has arrived of docker's current frame
+        self._output = b""
+
+    def write(self, data: bytes) -> None:
+        self._socket.sendall(data)
+
+    def _more(self, timeout: float | None) -> bool:
+        """Wait for output; False at its end. Docker puts 8 bytes before each piece: kind and length."""
+        self._socket.settimeout(timeout)
+        chunk = self._socket.recv(65536)
+        self._frame += chunk
+        while len(self._frame) >= 8:
+            end = 8 + int.from_bytes(self._frame[4:8], "big")
+            if len(self._frame) < end:
+                break
+            self._output += self._frame[8:end]
+            self._frame = self._frame[end:]
+        return bool(chunk)
+
+    def read(self, count: int) -> bytes:
+        """``count`` bytes of output, fewer at its end."""
+        while len(self._output) < count and self._more(None):
+            pass
+        data, self._output = self._output[:count], self._output[count:]
+        return data
+
+    def line(self, timeout: float) -> str:
+        """The next line of output."""
+        deadline = time.monotonic() + timeout
+        while b"\n" not in self._output:
+            try:
+                if not self._more(max(deadline - time.monotonic(), 0.01)):
+                    raise RoomError(f"the process in the container ended without a result{self._oom()}")
+            except TimeoutError:
+                raise RoomError("the process in the container did not answer in time") from None
+        line, _, self._output = self._output.partition(b"\n")
+        return line.decode("utf-8", "replace").strip()
+
+    def _oom(self) -> str:
+        self._container.reload()
+        return " (container out of memory)" if self._container.attrs["State"].get("OOMKilled") else ""
+
+    def close(self) -> None:
+        self._stream.close()
+
+
+class RoomContainer:
+    """One container with one room. It has no network; model calls leave through a tunnel."""
+
+    def __init__(self, client, image, volume, settings: Settings, job: dict, access: dict) -> None:
         self.client, self.job, self.access = client, job, access
-        hosts = {"host.docker.internal": "host-gateway", **({mock["host"]: "127.0.0.1"} if mock else {})}
-        mounts = {volume: {"bind": TOOL_DIR, "mode": "ro"}}
-        self.container = start(client, image, settings, "room", REPO, mounts, hosts)
+        self.relay = Relay(access, job["model_label"])
+        self.container = start(client, image, settings, "room", REPO, {volume: {"bind": TOOL_DIR, "mode": "ro"}})
         self.patch_is_utf8 = True
-        self._socket = None
-        self._buffer = b""
-        self._mock = mock
+        self._processes: list[Process] = []
         self._done = False
 
     def begin(self) -> None:
-        """Copy the driver in, remember the state of the repository, open the room."""
+        """Hide the project's history, remember the state of the files, open the room."""
+        self.relay.preflight()
+        self.base = sh(self.container, one_commit_script(REPO)).split()[-1]
         sh(self.container, f"mkdir -p {IN_DIR} {OUT_DIR} && printf '.agent-cli/\\n' >> {REPO}/.git/info/exclude")
-        files = {
-            "driver.py": (_INROOM / "driver.py").read_bytes(),
-            "job.json": json.dumps(self.job, ensure_ascii=False).encode(),
-        }
-        python = f"{TOOL_DIR}/venv/bin/python"
-        if self._mock:
-            files["mock_model.py"] = (_INROOM / "mock_model.py").read_bytes()
-            files["mock.json"] = json.dumps(self._mock["script"], ensure_ascii=False).encode()
-        put(self.container, IN_DIR, files)
-        self.base = sh(self.container, f"cd {REPO} && git rev-parse HEAD").strip()
         self.before = sh(self.container, _TREE).strip()
-        if self._mock:
-            command = [python, "-I", f"{IN_DIR}/mock_model.py", f"{IN_DIR}/mock.json", str(self._mock["port"])]
-            self.container.exec_run(command, detach=True)
-            sh(self.container, f"{python} -I -c 'import socket,time\nfor i in range(50):\n try: socket.create_connection((\"127.0.0.1\",{self._mock['port']})).close(); break\n except OSError: time.sleep(0.1)'")  # fmt: skip
-        api = self.client.api
-        run = api.exec_create(
-            self.container.id, [python, "-I", f"{IN_DIR}/driver.py", f"{IN_DIR}/job.json"],
-            stdin=True, tty=False, stderr=False, workdir=REPO,
-        )  # fmt: skip
-        self._socket = api.exec_start(run["Id"], socket=True)
-        # The only way the address, the key and the model id enter the container.
-        self._write(json.dumps(self.access) + "\n")
+        files = {f"{name}.py": (_INROOM / f"{name}.py").read_bytes() for name in ("driver", "tunnel")}
+        put(self.container, IN_DIR, {**files, "job.json": json.dumps(self.job, ensure_ascii=False).encode()})
+        way_out = self._python("tunnel.py")
+        ours = tunnel.Tunnel(way_out.read, way_out.write, self.relay.serve)
+        threading.Thread(target=ours.run, daemon=True).start()
+        if not ours.ready.wait(60) or not ours.port:
+            raise RoomError("the way out of the room did not open")
+        self._driver = self._python("driver.py", f"{IN_DIR}/job.json", str(ours.port))
 
-    def _raw(self):
-        return getattr(self._socket, "_sock", self._socket)
-
-    def _write(self, text: str) -> None:
-        self._raw().sendall(text.encode())
+    def _python(self, script: str, *args: str) -> Process:
+        command = [f"{TOOL_DIR}/venv/bin/python", "-I", f"{IN_DIR}/{script}", *args]
+        self._processes.append(Process(self.client, self.container, command))
+        return self._processes[-1]
 
     def read_line(self, timeout: float) -> str:
-        """Next line the driver prints (docker multiplexes the stream in 8-byte-headed frames)."""
-        sock, deadline = self._raw(), time.monotonic() + timeout
-        while b"\n" not in self._buffer:
-            left = deadline - time.monotonic()
-            if left <= 0:
-                raise RoomError("the driver did not answer in time")
-            sock.settimeout(min(left, 30))
-            try:
-                head = self._exactly(sock, 8)
-                self._buffer += self._exactly(sock, int.from_bytes(head[4:], "big"))
-            except TimeoutError:
-                if self._half_read:
-                    raise RoomError("the connection to the driver stalled") from None
-        line, _, self._buffer = self._buffer.partition(b"\n")
-        return line.decode("utf-8", "replace").strip()
-
-    _half_read = False
-
-    def _exactly(self, sock, count: int) -> bytes:
-        data = b""
-        while len(data) < count:
-            self._half_read = bool(data) or count != 8
-            chunk = sock.recv(count - len(data))
-            if not chunk:
-                raise RoomError(f"the driver ended without a result{self._oom()}")
-            data += chunk
-        self._half_read = False
-        return data
-
-    def _oom(self) -> str:
-        self.container.reload()
-        return " (container out of memory)" if self.container.attrs["State"].get("OOMKilled") else ""
+        return self._driver.line(timeout)
 
     def say(self, text: str) -> None:
-        self._write(text + "\n")
+        self._driver.write(f"{text}\n".encode())
 
     def settled(self, timeout: float) -> dict | None:
         """The state of the requests once they are over; None if the driver gave up."""
@@ -245,7 +275,7 @@ class RoomContainer:
         # The evaluator takes patches as text. Bytes that are not UTF-8 are lost there, so say it.
         patch = raw.decode("utf-8", "replace")
         self.patch_is_utf8 &= patch.encode() == raw
-        patch = driver.scrub(patch, self.access)
+        patch = scrub(patch, self.access)
         keep.mkdir(parents=True, exist_ok=True)
         (keep / name).write_text(patch, encoding="utf-8", newline="\n")
         return patch
@@ -270,7 +300,7 @@ class RoomContainer:
                     continue
                 source = tar.extractfile(member)
                 content = source.read() if source else b""
-                text = driver.scrub(content.decode("utf-8", "surrogateescape"), self.access)
+                text = scrub(content.decode("utf-8", "surrogateescape"), self.access)
                 target = keep / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(text.encode("utf-8", "surrogateescape"))
@@ -278,19 +308,19 @@ class RoomContainer:
                     result = json.loads(text)
         if not result:
             raise RoomError("the driver left no result")
-        return {**result, "patch_is_utf8": self.patch_is_utf8}
+        return {**result, **self.relay.counts(), "patch_is_utf8": self.patch_is_utf8}
 
     def remove(self) -> None:
         try:
-            if self._socket is not None:
-                self._socket.close()
+            for process in self._processes:
+                process.close()
             self.container.remove(force=True, v=True)
         except DOCKER_TROUBLE:
             pass  # the next start removes what this work folder left behind
 
 
 def session(client, image: str, volume: str, settings: Settings, jobs: list[dict], access: dict,
-            keep: list[Path], mocks: list | None = None,
+            keep: list[Path],
             as_scored: Callable[[str], str] | None = None) -> Outcome:  # fmt: skip
     """Run one room per job at the same time; every room gets the same start signal.
 
@@ -299,8 +329,8 @@ def session(client, image: str, volume: str, settings: Settings, jobs: list[dict
     patch the form in which the evaluator merges it."""
     rooms: list[RoomContainer] = []
     try:
-        for job, mock in zip(jobs, mocks or [None] * len(jobs), strict=True):
-            rooms.append(RoomContainer(client, image, volume, settings, job, access, mock))
+        for job in jobs:
+            rooms.append(RoomContainer(client, image, volume, settings, job, access))
         _each(rooms, RoomContainer.begin)
         ready = [r.read_line(300) for r in rooms]
         if all(line.startswith("READY ") for line in ready):
@@ -323,8 +353,10 @@ def session(client, image: str, volume: str, settings: Settings, jobs: list[dict
             room.end()
         results = [r.collect(k) for r, k in zip(rooms, keep, strict=True)]
         return Outcome(results, patches, merge, resolved)
+    except RelayError as e:
+        raise RoomError(scrub(str(e), access)) from None
     except DOCKER_TROUBLE as e:
-        raise RoomError(driver.scrub(trouble(e), access)) from None
+        raise RoomError(scrub(trouble(e), access)) from None
     finally:
         for room in rooms:
             room.remove()

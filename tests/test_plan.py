@@ -51,6 +51,12 @@ def test_two_of_three_passes_are_needed():
         plan.solvable(one, rows[:-1])
 
 
+def test_other_pairs_are_those_of_the_same_features_in_the_same_task():
+    pairs = [(T1, 2, 4), (T1, 1, 2), (T7, 1, 2)]
+    assert plan.other_pairs(pairs) == [(T1, 1, 4)]
+    assert plan.other_pairs([(T1, 1, 2)]) == []
+
+
 def test_all_that_are_left_are_kept_or_a_number_spread_over_repositories():
     left = [("b_task/task1", 1, n) for n in range(2, 6)] + [("b_task/task2", 1, 2)]
     left += [("a_task/task3", 1, 2), ("c_task/task4", 1, 2), ("c_task/task4", 1, 3)]

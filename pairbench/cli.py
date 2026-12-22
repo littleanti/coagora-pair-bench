@@ -11,7 +11,7 @@ from statistics import median
 import docker
 import requests
 
-from pairbench import __version__, containers, plan, report, runner, store, toolbundle, upstream
+from pairbench import __version__, containers, hiding, plan, report, runner, store, toolbundle, upstream
 from pairbench.settings import Settings, UsageError, check_label, digest, read_access
 
 MOCK_PROFILE = {
@@ -65,21 +65,26 @@ def prepare(args) -> None:
     for flavour in toolbundle.BUILDERS:
         tools[flavour] = toolbundle.build(client, args.wheel, flavour)
         print(f"tool ({flavour}): agent-cli {tools[flavour]['version']} in volume {tools[flavour]['volume']}")
-    images = {}
+    images: dict[str, dict] = {}
+    left_out: dict[str, list[dict]] = {}
     for number, task in enumerate(tasks, 1):
         name = upstream.Task(dataset, task).image
         if args.pull_again or not client.images.list(name=name):
             client.images.pull(*name.split(":"))
         image = client.images.get(name)
         images[name] = {"id": image.id, "flavour": toolbundle.flavour_of(client, image.id)}
-        print(f"[{number}/{len(tasks)}] {name}")
+        images[name]["answers"] = answers = _look_for_answers(args, client, tools, images[name], task, pairs)
+        if leaks := hiding.leaks(answers):
+            left_out[task] = leaks
+        print(f"[{number}/{len(tasks)}] {name}{': left out, it holds answers' if leaks else ''}")
     first = tools["glibc"]
     prepared = {
         "cooperbench": upstream.COMMIT,
         "tool": {"version": first["version"], "wheel_sha256": first["wheel_sha256"]},
         "tools": {f: {"volume": t["volume"], "packages": t["packages"]} for f, t in tools.items()},
         "images": images,
-        "pairs": pairs,
+        "pairs": [p for p in pairs if p[0] not in left_out],
+        "left_out": left_out,
     }
     path = args.work / "prepared.json"
     if path.exists():
@@ -87,8 +92,28 @@ def prepare(args) -> None:
         old = _json(path, "")
         prepared["images"] = {**old["images"], **images}
     store.write(path, prepared, new=False)
-    print(f"{len(tasks)} tasks, {len(pairs)} candidate pairs, {len(plan.features_of(pairs))} features")
+    for task, places in left_out.items():
+        for place in places:
+            print(f"left out: {task}: {place['share']:.0%} of {place['text']} is in {place['place']}")
+    kept = [p for p in pairs if p[0] not in left_out]
+    print(
+        f"{len(tasks) - len(left_out)} tasks, {len(kept)} candidate pairs, "
+        f"{len(plan.features_of(kept))} features; {len(left_out)} tasks left out"
+    )
     print("disk space used by Docker: docker system df")
+
+
+def _look_for_answers(args, client, tools: dict, image: dict, task: str, pairs: list) -> dict:
+    """Where the image holds answers after the history is gone; an image is searched only once."""
+    features = [f for t, f in plan.features_of(pairs) if t == task]
+    image["features_checked"] = features
+    path = args.work / "prepared.json"
+    for entry in _json(path, "")["images"].values() if path.exists() else []:
+        if (entry["id"], entry.get("features_checked")) == (image["id"], features):
+            return entry["answers"]
+    settings = Settings(model_profile=MOCK_PROFILE, work_id=work_id(args.work))
+    source = upstream.Task(args.work / "cooperbench" / "dataset", task)
+    return hiding.look(client, image["id"], tools[image["flavour"]]["volume"], settings, source, features)
 
 
 # ------------------------------------------------------------------------------ pilot and run
@@ -119,7 +144,7 @@ def _lab(args, folder: Path, **more) -> runner.Lab:
         container.remove(force=True, v=True)
     return runner.Lab(
         client, args.work / "cooperbench" / "dataset", prepared, settings, label,
-        runner.in_container(access), folder, config, args.mock, args.max_attempts,
+        access, folder, config, args.mock, args.max_attempts,
         lambda text: print(text, flush=True),
     )  # fmt: skip
 
@@ -141,7 +166,8 @@ def _candidates(pairs: list, first: int | None) -> list[plan.Pair]:
 
 def pilot(args) -> None:
     with store.only_one(args.work):
-        lab = _lab(args, _results(args) / "pilot", pairs=_prepared(args.work)["pairs"])
+        prepared = _prepared(args.work)
+        lab = _lab(args, _results(args) / "pilot", pairs=prepared["pairs"], left_out=prepared["left_out"])
         rows = lab.open()
         pairs = _candidates(lab.config["pairs"], args.first)
         limit = args.limit
@@ -185,19 +211,32 @@ def select(args) -> None:
     report.check_rows(rows, digest(config))
     pairs = _candidates(config["pairs"], args.first)
     tally = plan.tally(pairs, rows)
-    chosen = plan.choose(plan.eligible(pairs, plan.solvable(pairs, rows)), args.pairs)
+    alone = plan.solvable(pairs, rows)
+    left = plan.eligible(pairs, alone)
+    more: list[plan.Pair] = []
+    if len(left) < plan.MIN_PAIRS:
+        if len(pairs) < len(config["pairs"]):
+            raise UsageError(f"only {len(left)} pairs are left; try all candidates first ('pilot' without --first)")
+        more = plan.other_pairs(pairs)
+        left += plan.eligible(more, alone)
+    chosen = plan.choose(left, args.pairs)
     frozen = plan.freeze(
         {
             "rule": plan.RULE,
             "pairs": [{"task": t, "features": [a, b]} for t, a, b in chosen],
             "b_delay_s": args.b_delay,
-            "tried": {**tally, "pairs_offered": len(config["pairs"]), "pairs_kept": len(chosen)},
+            "tried": {
+                **tally, "pairs_offered": len(config["pairs"]), "pairs_added": len(more),
+                "pairs_left_with_added": len(left), "pairs_kept": len(chosen), "tasks_left_out": config["left_out"],
+            },
             "asked_for": args.pairs,
-            "pilot": {k: v for k, v in config.items() if k != "pairs"},
+            "pilot": {k: v for k, v in config.items() if k not in ("pairs", "left_out")},
         }
     )
     store.write(folder / "pairs.json", frozen)
     _print_tally(tally)
+    if more:
+        print(f"fewer than {plan.MIN_PAIRS}: {len(more)} other pairs of the same features added, {len(left)} left")
     print(f"{len(chosen)} pairs kept, B sends {args.b_delay:g} s after A:")
     for task, a, b in chosen:
         print(f"  {task}: {a} + {b}")

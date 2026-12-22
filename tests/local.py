@@ -10,7 +10,9 @@ import threading
 import time
 from pathlib import Path
 
-from pairbench.inroom import driver, mock_model
+from pairbench import mock_model
+from pairbench.inroom import driver, tunnel
+from pairbench.relay import Relay
 from pairbench.settings import PARALLEL, SERIAL, Settings, make_job
 
 ACCESS = {
@@ -59,17 +61,22 @@ def job_for(tmp: Path, room_cmd: list[str] | None, condition=SERIAL, people=2, d
 
 
 def drive(tmp: Path, job: dict, access: dict, more: dict | None = None) -> dict:
-    """The host's half of the protocol; returns ``driver.json``. ``more``: one further request."""
+    """The harness's half, as in ``containers``: relay, tunnel and protocol; returns the result.
+    ``more``: one further request."""
     path = tmp / "job.json"
     path.write_text(json.dumps(job), encoding="utf-8")
-    process = subprocess.Popen(
-        [sys.executable, driver.__file__, str(path)],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        text=True,
-    )
-    process.stdin.write(json.dumps(access) + "\n")
-    process.stdin.flush()
+    relay, pipes = Relay(access, job["model_label"]), {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE}
+    way_out = subprocess.Popen([sys.executable, tunnel.__file__], **pipes)
+
+    def write(data: bytes) -> None:
+        way_out.stdin.write(data)
+        way_out.stdin.flush()
+
+    ours = tunnel.Tunnel(way_out.stdout.read, write, relay.serve)
+    threading.Thread(target=ours.run, daemon=True).start()
+    assert ours.ready.wait(10) and ours.port
+    command = [sys.executable, driver.__file__, str(path), str(ours.port)]
+    process = subprocess.Popen(command, text=True, **pipes)
     answers = {"READY": [f"GO {time.time() + 0.7}"], "SETTLED": ["END"]}
     if more:
         answers["SETTLED"].insert(0, "MORE " + json.dumps(more))
@@ -78,7 +85,10 @@ def drive(tmp: Path, job: dict, access: dict, more: dict | None = None) -> dict:
         process.stdin.flush()
     assert line.strip() == "DONE", line
     assert process.wait(30) == 0
-    return json.loads((Path(job["out"]) / "driver.json").read_text(encoding="utf-8"))
+    way_out.stdin.close()
+    assert way_out.wait(10) == 0  # the room's end closes with ours
+    way_out.stdout.close()
+    return {**json.loads((Path(job["out"]) / "driver.json").read_text(encoding="utf-8")), **relay.counts()}
 
 
 __all__ = ["ACCESS", "FAKE_ROOM", "PARALLEL", "SERIAL", "drive", "job_for", "model_server"]
