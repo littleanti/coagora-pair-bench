@@ -121,6 +121,15 @@ def _lab(args, folder: Path, **more) -> runner.Lab:
     )  # fmt: skip
 
 
+def _left(rows: list[dict], left: int) -> str:
+    """How long the rest takes if it goes on like this."""
+    walls = [r["wall_s"] for r in rows]
+    if not walls:
+        return f"{left} runs left"
+    mean = sum(walls) / len(walls)
+    return f"{left} runs left, about {left * mean / 3600:.1f} h at {mean:.0f} s per run so far"
+
+
 def pilot(args) -> None:
     with store.only_one(args.work):
         lab = _lab(args, _results(args) / "pilot", features=_prepared(args.work)["features"])
@@ -134,7 +143,7 @@ def pilot(args) -> None:
                 limit -= count
             if not complete:
                 left = len(plan.pilot_todo(lab.config["features"], rows))
-                print(f"pilot not complete: {left} or more runs left. The same command goes on from here.")
+                print(f"pilot not complete: at least {_left(rows, left)}. The same command goes on from here.")
                 return
         alone = plan.solvable(lab.config["features"], rows)
         print(f"pilot complete: {sum(map(len, alone.values()))} features solvable alone; next: pairbench select")
@@ -196,8 +205,9 @@ def run(args) -> None:
         if complete:
             print("all runs done; next: pairbench report")
         else:
-            left = len(todo) - len([1 for t in todo if t[0] in plan.usable(lab.rows())])
-            print(f"{count} runs now, {left} left. The same command goes on from here.")
+            rows = lab.rows()
+            left = sum(t[0] not in plan.usable(rows) for t in todo)
+            print(f"{count} runs now; {_left(rows, left)}. The same command goes on from here.")
 
 
 def make_report(args) -> None:
