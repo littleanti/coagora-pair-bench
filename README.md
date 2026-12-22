@@ -64,7 +64,7 @@ on the pilot's settings. The pilot prints how long a feature takes alone, which 
 B's delay: B should send while A's request is still being worked on.
 
 `prepare` also checks which features can be used (see below) and names those it leaves out with the
-reason. It runs hidden tests six times per feature, so it takes hours the first time; finished tasks
+reason. It runs hidden tests six times per feature, so it takes hours the first time (3.5 on a desktop computer); finished tasks
 are not checked again. With `pilot --first N` and `select --first N` only the first N candidate pairs
 are tried. If more pairs are left than there is time for, `select --pairs N` keeps N, spread over
 repositories.
@@ -134,6 +134,16 @@ made with other ones are refused.
 A block search can be wrong in both directions. A feature left out by mistake costs a pair; one that
 is missed would spoil the comparison, so the limits are on the careful side. Compiled code without its
 source is only covered by the search for lines.
+
+On 2026-12-23, with `agent-cli` 10.189.0+pt.16, 59 of the 77 features and 37 of the 50 pairs were usable:
+
+| left out | features | pairs |
+| --- | --- | --- |
+| `answer readable`: `click` 2068 and 2800 feature 1 (in the tool's own `click`), `llama_index` 18813 feature 1 (in the installed package) | 3 | 4 |
+| `fails without a network`: `outlines` 1655 (6, 7, 10) and 1706 (4, 5, 6, 8), `tiktoken` 0 (2, 3, 6, 8, 9), `llama_index` 18813 (2, 5) | 14 | 8 |
+| `unstable`: `chi` 56 feature 1 (passed 2 of 3 times, and 10 of 10 later) | 1 | 1 |
+
+`prepare` decides anew on every machine, so the numbers can differ a little.
 
 **Choosing pairs.** Candidates are tried in the order of the subset file. Each feature is tried
 alone; one that fails is dropped, one that passes is tried twice more and is solvable alone with at
