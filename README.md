@@ -20,14 +20,26 @@ with its `web` command.
 
 - Linux (or WSL) with Python 3.10 or newer and git
 - a Docker daemon this user can reach (`docker ps` works; `DOCKER_HOST` is respected)
-- a wheel of the `agent-cli` version to test: `python -m build --wheel` in its checkout. Tested with
-  10.189.0+pt.26 (commit `1aaf6170`). (**Before publishing:** say here where `agent-cli` can be had.) Which version really ran is
+- a wheel of the `agent-cli` version to test. Tested with 10.189.0+pt.26: commit `1aaf6170` of
+  <https://github.com/littleanti/Coagora>, built as shown below. Which version really ran is
   read from the installed tool and written to every `config.json`, with the hash of the wheel
 - network access for `prepare`; nothing after it needs any, except the way to the model server
 
 ```sh
-python -m venv .venv && . .venv/bin/activate && pip install .
+python3 -m venv .venv && . .venv/bin/activate && pip install .
 ```
+
+This builds the wheel, as `../Coagora/dist/agent_cli-10.189.0+pt.26-py3-none-any.whl`:
+
+```sh
+git clone https://github.com/littleanti/Coagora ../Coagora
+git -C ../Coagora checkout 1aaf6170
+pip install build && python -m build --wheel ../Coagora
+```
+
+Build it once and keep it. A wheel also stores the times of its files, so each build has another hash, even with the
+same content. The checks of `prepare` are stored under this hash: with another build, `prepare` does all of them again,
+and results of two builds are never mixed.
 
 In WSL: keep a terminal window open while a command runs, because Windows ends WSL when nothing uses it. Give
 `--work` a folder in the home folder and not in `/tmp`, which may be emptied at a restart. If WSL ended all the
@@ -77,8 +89,12 @@ If a command is cut off, start the same command again: it goes on where it was. 
 command it prints how long the rest would take at the mean time per run so far. A run takes at most
 `--time-limit` (3600 s) plus opening and testing. The pilot takes one run for each usable
 feature (56, see below) and two more for each that passed. Choose `--time-limit` before the pilot: `run` insists
-on the pilot's settings. The pilot prints how long a feature takes alone, which helps to choose
-B's delay: B should send while A's request is still being worked on.
+on the pilot's settings.
+
+**B's delay** follows a rule set on 2026-12-23, before any run with a model: a quarter of the median time of
+the pilot's runs that passed, each with one feature alone (`pilot` prints this median), rounded to 5 s, and at least
+5 s. So B should send while A's request is still being worked on. `select --b-delay` takes any number; the 60 above is
+only an example.
 
 `prepare` also checks which features can be used (see below) and names those it leaves out with the
 reason. It runs hidden tests six times per feature, so it takes hours the first time (almost three on a desktop computer); finished tasks
