@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from pairbench import collect, containers, evaluate, mock_model, store
+from pairbench import builds, collect, containers, evaluate, mock_model, store
 from pairbench.inroom.driver import FINISHED, HARNESS_ERROR
 from pairbench.settings import RESOLVE, SEPARATE, Settings, UsageError, digest, make_job
 from pairbench.upstream import Task
@@ -29,6 +29,28 @@ MOCKS = ("reference", "stubborn", "nothing", "hang", "crash")
 GIVE_UP_AFTER = 3
 #: How far the time between the two requests may be off.
 DELAY_TOLERANCE_S = 0.5
+#: All times come from a clock that the system adjusts. So much may its speed differ from the hardware's.
+CLOCK_TOLERANCE = 0.005
+CLOCK_CHECK_S = 10.0
+CLOCK_ADVICE = (
+    "In WSL two services can fight over the clock. Run 'sudo systemctl disable --now systemd-timesyncd', "
+    "then 'wsl --shutdown' in Windows, and start the command again."
+)
+
+
+def clocks() -> tuple[float, float]:
+    """The clock that all times come from, and the hardware's, which nothing adjusts."""
+    return time.monotonic(), time.clock_gettime(time.CLOCK_MONOTONIC_RAW)
+
+
+def clock_ratio(begin: tuple[float, float]) -> float:
+    """How fast the first has run against the second since ``begin``."""
+    now = clocks()
+    return round((now[0] - begin[0]) / (now[1] - begin[1]), 5)
+
+
+def _off(ratio: float) -> str:
+    return f"{abs(ratio - 1):.1%} too {'fast' if ratio > 1 else 'slow'}"
 
 
 def _shell(command: str) -> dict:
@@ -100,6 +122,18 @@ class Lab:
             self.say(f"note: {broken} unreadable line(s) in {self.folder / 'results.jsonl'} skipped")
         return rows
 
+    def check_clock(self) -> None:
+        """Before the first run. A mock measures nothing, so there it is only said."""
+        begin = clocks()
+        time.sleep(CLOCK_CHECK_S / 10 if self.mock else CLOCK_CHECK_S)
+        ratio = clock_ratio(begin)
+        if abs(ratio - 1) <= CLOCK_TOLERANCE:
+            return
+        text = f"this machine's clock runs {_off(ratio)}, so all times would be wrong. {CLOCK_ADVICE}"
+        if not self.mock:
+            raise UsageError(text)
+        self.say(f"warning: {text}")
+
     # ------------------------------------------------------------------ one run
 
     def attempt(self, key: tuple, task_id: str, features: list[int], condition: str) -> dict:
@@ -147,11 +181,15 @@ class Lab:
             person["name"]: mock_steps(self.mock, task, feature)
             for person, feature in zip((p for j in jobs for p in j["people"]), features, strict=True)
         }
-        with self._model(steps, task) as access:
-            done = containers.session(
-                self.client, image["id"], volume, self.settings, jobs, access, keep,
-                evaluate.as_scored if condition == SEPARATE else None,
-            )  # fmt: skip
+        begin = clocks()
+        try:
+            with self._model(steps, task) as access:
+                done = containers.session(
+                    self.client, image["id"], volume, self.settings, jobs, access, keep,
+                    evaluate.as_scored if condition == SEPARATE else None,
+                )  # fmt: skip
+        finally:
+            row["clock_ratio"] = clock_ratio(begin)
         describe(row, folder, features, done, delays[1])
         if row["harness_error"]:
             return
@@ -160,14 +198,15 @@ class Lab:
             self.client, images, self.settings, self.dataset, task, features, condition,
             done.patches, done.joined,
         )  # fmt: skip
+        # A step that fails here but not with the reference solutions: a broken build, or a new package.
+        seen = self.prepared["seen"].get(task.id, {})
+        usual = {line for f in features for line in seen.get(str(f), {}).get("installs", [])}
+        change = done.joined if condition == SEPARATE else done.patches[0]
+        builds.check(self.client, images, self.settings, task, change, scored, usual)
         for test in scored["tests"]:
             (folder / f"tests-{test['feature']}.txt").write_text(test.pop("output"), encoding="utf-8")
         row.update(tests=scored["tests"], passed=scored["passed"])
-        row["evaluation"] = {k: scored[k] for k in ("seconds", "tries", "timed_out")}
-        # An installer that fails here but not with the reference solutions: a new dependency.
-        seen = self.prepared["seen"].get(task.id, {})
-        known = {line for f in features for line in seen.get(str(f), {}).get("installs", [])}
-        row["evaluation"]["installs"] = [{"what": i, "usual": i in known} for i in scored["installs"]]
+        row["evaluation"] = {k: scored[k] for k in ("seconds", "tries", "timed_out", "installs")}
         if done.merge and scored["merge"]:
             row["merge"].update(scored["merge"])
             in_copy, by_evaluator = done.merge["status"], scored["merge"]["status"]
@@ -261,6 +300,8 @@ def describe(
         row["b_off_s"] = round(sent["B"] - sent["A"] - b_delay_s, 3)
         if abs(row["b_off_s"]) > DELAY_TOLERANCE_S:
             trouble.append(f"B's request came {sent['B'] - sent['A']:.1f} s after A's, not {b_delay_s:g} s")
+    if abs(row["clock_ratio"] - 1) > CLOCK_TOLERANCE and not row["mock"]:
+        trouble.append(f"this machine's clock ran {_off(row['clock_ratio'])}")
     further = results[-1]["further"].get("B")
     trouble += [further["detail"]] if further and further["stop_reason"] == HARNESS_ERROR else []
     row["harness_error"] = "; ".join(dict.fromkeys(t for t in trouble if t))

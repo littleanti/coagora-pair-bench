@@ -33,6 +33,11 @@ IN_DIR = "/pairbench/in"
 REPO = "/workspace/repo"  # where CooperBench's images have the project
 OUT_DIR = "/pairbench/out"
 
+#: A project whose image holds more files that git ignores is left out. Before a command and at the end of
+#: a request the tool takes a snapshot of the whole folder, these files included. With gigabytes of build
+#: output that takes longer than the work, and who waits for it differs between the conditions.
+LARGEST_IGNORED_MB = 1024
+
 #: The one difference between ``serial`` and ``parallel``: the tool's option for turns that overlap.
 #: Everything else of the parallel mode (locks, number of turns) is as the tool sets it.
 PARALLEL_OPTIONS = ("--concurrency-contract", "parallel")
@@ -76,15 +81,16 @@ class Settings:
             raise UsageError("the model profile needs at least 'dialect' and 'context_window'")
 
     def as_dict(self) -> dict:
-        texts = {
+        fixed = {
             "request": REQUEST,
             "resolve": RESOLVE,
             "names": NAMES,
             "confirm_answer": CONFIRM_ANSWER,
             "question_answer": QUESTION_ANSWER,
+            "largest_ignored_mb": LARGEST_IGNORED_MB,
         }
         options = {k: v for k, v in asdict(self).items() if k != "work_id"}
-        return {**options, "tool_args": list(self.tool_args), **texts}
+        return {**options, "tool_args": list(self.tool_args), **fixed}
 
 
 def digest(value: object) -> str:

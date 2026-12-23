@@ -143,6 +143,23 @@ def test_a_newer_copy_of_the_project_is_found_and_tested(work, monkeypatch):
     assert seen["installs"] == [] and hiding.judge(client, images, settings, dataset, task, 2, copies)[0] is None
 
 
+def test_nothing_of_the_merge_is_left_in_the_room(work):
+    prepared = cli._prepared(work)
+    image, settings = next(iter(prepared["images"].values()))["id"], Settings(model_profile=cli.MOCK_PROFILE, work_id=cli.work_id(work))
+    room = object.__new__(containers.RoomContainer)
+    room.container = containers.start(containers.connect(), image, settings, "room", containers.REPO)
+    try:
+        containers.sh(room.container, f"mkdir -p {containers.IN_DIR}")
+        room.base = containers.sh(room.container, containers.one_commit_script(containers.REPO)).split()[-1]
+        new = "diff --git a/{0} b/{0}\nnew file mode 100644\n--- /dev/null\n+++ b/{0}\n@@ -0,0 +1 @@\n+{0}\n"
+        assert room.merge(new.format("a.txt"), new.format("b.txt"))["status"] == "clean"
+        assert containers.sh(room.container, f"ls -A {containers.IN_DIR}; ls {containers.REPO}/?.txt").split() == [
+            f"{containers.REPO}/a.txt", f"{containers.REPO}/b.txt"
+        ]  # fmt: skip
+    finally:
+        room.container.remove(force=True, v=True)
+
+
 def test_a_large_change_is_scored(work):
     """CooperBench alone cannot take a patch of more than about 98 KB: it writes it with one argument."""
     prepared, task = cli._prepared(work), upstream.Task(work / "cooperbench/dataset", TASK)

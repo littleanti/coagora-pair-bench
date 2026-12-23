@@ -13,11 +13,12 @@ from pathlib import Path
 import pytest
 import requests
 
-from pairbench import cli, collect, containers, evaluate, hiding, plan, store, testoutput, upstream
+from pairbench import builds, cli, collect, containers, evaluate, hiding, mock_model, plan, runner, store, testoutput, upstream
 from pairbench.inroom import scan
 from pairbench.relay import Relay, RelayError
 from pairbench.settings import (
     CONDITIONS,
+    LARGEST_IGNORED_MB,
     PARALLEL,
     SEPARATE,
     Settings,
@@ -45,6 +46,7 @@ PREPARED = {
     "left_out": [],
     "usable_table": [["in the list", 2, 1], ["usable", 2, 1]],
     "seen": {TASK: {"1": {"installs": ["failed: pip install usual"]}}},
+    "largest_ignored_mb": LARGEST_IGNORED_MB,
 }
 
 
@@ -59,7 +61,11 @@ def work(tmp_path, monkeypatch):
     (tmp_path / "cooperbench/dataset/lib_task/task1/combined.patch").write_text("patch")
     (tmp_path / "prepared.json").write_text(json.dumps(PREPARED))
     state = types.SimpleNamespace(path=tmp_path, errors=[], jobs=[], passed=True, merge="clean", scored="clean", late=1,
-                                  first=0.5, takes=10, further="finished")  # A sends half a second after the common start
+                                  first=0.5, takes=10, further="finished", clock=1.0, why=builds.PACKAGE)  # A sends half a second after the common start
+    now = iter(range(1_000_000))
+    monkeypatch.setattr(runner, "clocks", lambda: ((n := next(now)) * state.clock, n))
+    monkeypatch.setattr(runner, "CLOCK_CHECK_S", 0)
+    monkeypatch.setattr(builds, "_why", lambda *a: state.why)
 
     def session(client, image, volume, settings, jobs, access, keep, as_scored):
         state.jobs.append(jobs)
@@ -109,6 +115,10 @@ def call(work, command: str, *more: str) -> int:
     if command == "select":
         args += ["--b-delay", "4"]
     return cli.main([*args, *more])
+
+
+def call_mock(work, command: str) -> int:
+    return cli.main([command, "--work", str(work.path), "--mock", "nothing"])
 
 
 def rows(work, kind: str) -> list[dict]:
@@ -194,6 +204,94 @@ def test_a_request_of_b_that_is_off_its_time_is_a_harness_error(work, late, off)
     row = rows(work, "run")[0]
     assert row["harness_error"] == ("" if off is None else f"B's request came {4 + off:.1f} s after A's, not 4 s")
     assert row["b_off_s"] == pytest.approx(4 * (late - 1), abs=0.001)
+
+
+@pytest.mark.parametrize("clock, says", [(1.036, "3.6% too fast"), (0.99, "1.0% too slow")])
+def test_a_clock_that_runs_wrong_stops_a_measurement_before_its_first_room(work, capsys, clock, says):
+    work.clock = clock
+    assert call(work, "pilot") == 2 and not work.jobs
+    printed = "".join(capsys.readouterr())
+    assert says in printed and "systemctl disable --now systemd-timesyncd" in printed and "wsl --shutdown" in printed
+    work.clock = 1.004
+    assert call(work, "pilot") == call(work, "select") == 0 and rows(work, "pilot")[0]["clock_ratio"] == 1.004
+    work.clock, before = clock, len(work.jobs)
+    assert call(work, "run", "--allow-few-pairs") == 2 and len(work.jobs) == before
+
+
+def test_with_a_mock_a_wrong_clock_is_only_told(work, capsys):
+    work.clock = 1.036
+    assert call_mock(work, "pilot") == 0
+    assert "warning: this machine's clock runs 3.6% too fast" in capsys.readouterr().out
+    first = store.read(work.path / "mock/nothing/pilot/results.jsonl")[0][0]
+    assert first["clock_ratio"] == 1.036 and not first["harness_error"]
+
+
+def test_a_clock_that_goes_wrong_during_a_run_is_a_harness_error(work, monkeypatch):
+    monkeypatch.setattr(runner.Lab, "check_clock", lambda self: None)
+    work.clock = 1.006
+    assert call(work, "pilot") == 2  # gives up after three in a row
+    assert [r["harness_error"] for r in rows(work, "pilot")] == ["this machine's clock ran 0.6% too fast"] * 3
+
+
+def test_the_clocks_are_the_ones_of_the_system():
+    begin = runner.clocks()
+    assert 0.5 < runner.clock_ratio((begin[0] - 100, begin[1] - 100)) < 1.5
+
+
+def test_a_project_with_too_many_ignored_files_is_left_out_without_checks(tmp_path, monkeypatch, capsys):
+    """The size is measured once for an image; a size that is not known never counts as small."""
+    tasks, sizes, measured, checked = ["a_task/task1", "b_task/task2"], {"a": 1025, "b": 1024}, [], []
+    pairs = [(t, 1, 2) for t in tasks]
+    image = types.SimpleNamespace(list=lambda name: [1], get=lambda name: types.SimpleNamespace(id=name[0]))
+    monkeypatch.setattr(containers, "connect", lambda: types.SimpleNamespace(images=image))
+    monkeypatch.setattr(containers, "ignored_mb", lambda client, image, settings: measured.append(image) or sizes[image])
+    tool = {"version": "1", "wheel_sha256": "w", "packages": [], "volume": "v"}
+    monkeypatch.setattr(cli.toolbundle, "build", lambda *a: tool)
+    monkeypatch.setattr(cli.toolbundle, "flavour_of", lambda *a: "glibc")
+    monkeypatch.setattr(upstream, "fetch", lambda folder: None)
+    monkeypatch.setattr(upstream, "verify", lambda folder: None)
+    monkeypatch.setattr(upstream, "load_evaluator", lambda folder=None: None)
+    monkeypatch.setattr(upstream, "candidate_pairs", lambda *a: pairs)
+    monkeypatch.setattr(upstream.Task, "image", property(lambda self: f"{self.id[0]}:x"))
+    run = {"ok": False, "state": testoutput.RAN, "tests_passed": 0, "tests_failed": 1}
+    seen = {str(f): {"installs": [], "with_solution": [], "on_the_starting_state": [run]} for f in (1, 2)}
+    monkeypatch.setattr(hiding, "check", lambda *a: checked.append(a[5].id) or {"left_out": [], "seen": seen})
+    monkeypatch.setattr(hiding, "in_words", lambda what: "")
+    command = ["prepare", "--work", str(tmp_path), "--wheel", "w"]
+    for task in tasks:
+        (tmp_path / "cooperbench/dataset" / task).mkdir(parents=True)
+    for _ in range(2):
+        assert cli.main(command) == 0
+        assert measured == ["a", "b"] and checked == ["b_task/task2"]  # once
+    done = json.loads((tmp_path / "prepared.json").read_text())
+    assert done["pairs"] == [["b_task/task2", 1, 2]] and done["ignored_mb"] == {"a_task/task1": 1025, "b_task/task2": 1024}
+    assert done["left_out"][0] == {"task": "a_task/task1", "feature": 1, "reason": cli.TOO_LARGE, "detail": "1025 MB, more than 1024"}
+    assert ["too many ignored files", 2, 1] in done["usable_table"] and ["usable", 2, 1] in done["usable_table"]
+    assert cli._prepared(tmp_path)["largest_ignored_mb"] == LARGEST_IGNORED_MB
+    del done["largest_ignored_mb"]  # as an earlier version wrote it
+    (tmp_path / "prepared.json").write_text(json.dumps(done))
+    with pytest.raises(UsageError, match="run 'pairbench prepare' again"):
+        cli._prepared(tmp_path)
+
+
+def test_the_size_of_ignored_files(tmp_path):
+    """Files with several names count once, the project's own files not at all; no ignored file is 0 MB."""
+    def size() -> subprocess.CompletedProcess:
+        script = containers._IGNORED_SIZE.replace("/tmp/", f"{tmp_path}/").replace(containers.REPO, str(tmp_path / "repo"))
+        return subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=False)
+
+    assert size().returncode != 0  # no such project: an error, not 0
+    out = tmp_path / "repo/build output/deep"
+    out.mkdir(parents=True)
+    assert size().returncode != 0  # not a repository
+    subprocess.run(["git", "init", "-q", str(tmp_path / "repo")], check=True)
+    (tmp_path / "repo/own.bin").write_bytes(b"x" * 3_000_000)
+    assert size().stdout == "0"
+    (tmp_path / "repo/.gitignore").write_text("build output/\n*.o\n")
+    (out / "it's one").write_bytes(b"x" * 4_000_000)
+    os.link(out / "it's one", out / "two")
+    (tmp_path / "repo/-n.o").write_bytes(b"x" * 1_500_000)
+    assert size().stdout == "6"  # 5.5 million bytes are 5.2 MB
 
 
 def test_checks_are_done_again_when_anything_changes(tmp_path, monkeypatch):
@@ -286,6 +384,15 @@ def test_the_change_is_tested_as_it_is_and_saved_without_private_values(tmp_path
     assert room.patch(tmp_path, "patch.diff") == change
     assert (tmp_path / "patch.diff").read_text() == change.replace("gpu7.example.net", "[redacted-address]")
     assert room.patch_saved_as_is is False
+
+
+def test_nothing_of_the_merge_is_left_in_the_room(monkeypatch):
+    room = object.__new__(containers.RoomContainer)
+    room.container, room.base, done = None, "base", []
+    monkeypatch.setattr(containers, "put", lambda box, folder, files: done.append((folder, sorted(files))))
+    monkeypatch.setattr(containers, "sh", lambda box, command: done.append(command) or "conflicts 1.25")
+    assert room.merge("theirs", "mine") == {"status": "conflicts", "seconds": 1.25}
+    assert done[0] == ("/pairbench/in", ["a.patch", "b.patch"]) and done[-1] == "rm -f /pairbench/in/*"
 
 
 def test_two_merges_that_disagree_are_a_harness_error(work):
@@ -647,6 +754,86 @@ def test_tests_that_never_ran_are_checked_with_the_reference_solution(monkeypatc
         scored(monkeypatch, Evaluator(output="", control=False, solo=False), joined="whole")
 
 
+class Sandbox:
+    """Two attempts of an installation step: as it was, and without the project's packages."""
+
+    def __init__(self, *outputs: str) -> None:
+        self.outputs, self.commands, self._container = list(outputs), [], None
+
+    def exec(self, *args):
+        self.commands.append(args[-1].rpartition("&& ")[2])
+        output = self.outputs.pop(0)
+        return types.SimpleNamespace(returncode=int(output == "broken"), stdout_read=lambda: output)
+
+    def terminate(self): ...
+
+
+STEP = "failed: pip install -e ."
+FAILS, FAILS_ALONE = f"error\noffline: {STEP}\n", f"offline: {STEP} --no-deps\n"
+
+
+def build_check(monkeypatch, *outputs: str, line=STEP, usual=(), merge=None) -> tuple[dict, Sandbox]:
+    sandbox = Sandbox(*outputs)
+    monkeypatch.setattr(evaluate.Backend, "create_sandbox", lambda self, *a: sandbox)
+    monkeypatch.setattr(evaluate, "as_scored", lambda patch: patch)
+    monkeypatch.setattr(containers, "put", lambda *a: None)
+    tests = [{"feature": f, "passed": True, "state": testoutput.RAN} for f in (1, 2)]
+    scored = {"installs": [line], "tests": tests, "passed": True, "merge": merge}
+    task = types.SimpleNamespace(image="img")
+    builds.check(None, {}, Settings(model_profile=PROFILE), task, "change", scored, set(usual))
+    return scored, sandbox
+
+
+@pytest.mark.parametrize("why", ["x.c:3: error: expected ';'\n", "SyntaxError: invalid syntax\n", "RuntimeError: no\n"])
+def test_a_build_that_fails_fails_all_features(monkeypatch, why):
+    scored, sandbox = build_check(monkeypatch, FAILS, why + FAILS_ALONE, merge={"passed_as_merged": True})
+    assert sandbox.commands == ["pip install -e . 2>&1", "pip install -e . --no-deps 2>&1"]
+    assert not scored["passed"] and not scored["merge"]["passed_as_merged"]
+    assert {(t["passed"], t["state"]) for t in scored["tests"]} == {(False, builds.BUILD)}
+    assert scored["installs"] == [{"what": STEP, "usual": False, "why": builds.BUILD}]
+
+
+def test_a_package_that_is_not_there_leaves_the_verdict_to_the_tests(monkeypatch):
+    scored, _ = build_check(monkeypatch, FAILS, "Successfully installed\n")
+    assert scored["passed"] and scored["installs"][0]["why"] == builds.PACKAGE
+
+
+def test_what_is_usual_is_not_tried_again(monkeypatch):
+    for line, usual in ((STEP, [STEP]), ("skipped: pip uninstall -y x", [])):
+        scored, sandbox = build_check(monkeypatch, line=line, usual=usual)
+        assert scored["passed"] and not sandbox.commands and scored["installs"][0]["why"] == ""
+
+
+@pytest.mark.parametrize(
+    "outputs, line, says",
+    [
+        ([FAILS, "ModuleNotFoundError: No module named 'x'\n" + FAILS_ALONE], STEP, "a new requirement, or a mistake"),
+        (["Successfully installed\n"], STEP, "it works when it is repeated"),
+        (["offline: failed: pip install x\n"], "failed: pip install x", "does not install the project"),
+        (["broken"], STEP, "could not be repeated"),
+        ([], "not known: the container was gone", "not known: the container was gone"),
+    ],
+)
+def test_a_step_that_failed_for_no_known_reason_is_named_in_a_harness_error(monkeypatch, outputs, line, says):
+    with pytest.raises(evaluate.EvaluationError) as error:
+        build_check(monkeypatch, *outputs, line=line)
+    assert says in str(error.value) and line.removeprefix("failed: ") in str(error.value)
+
+
+def test_a_change_that_does_not_build_is_a_counted_run_that_failed(work, monkeypatch):
+    work.why = builds.BUILD
+    assert call(work, "pilot") == 0  # each feature fails its first run
+    assert [(r["passed"], r["harness_error"], r["tests"][0]["state"]) for r in rows(work, "pilot")] == [(False, "", builds.BUILD)] * 2
+
+
+@pytest.mark.parametrize("last", ["## Your turn\nClose what `## Open Items` still lists for (alder).", ""])
+def test_the_scripted_model_finds_the_open_requests_wherever_they_stand(last):
+    items = '## Open Items - close them\n[u-2] (birch) "Please"\n'
+    other = '## Notes\n[u-1] (alder) "Please"\n'
+    for text in (other + items + last, items + other + last, last + "\n" + items + other):
+        assert mock_model.open_requests([{"role": "user", "content": text}]) == [("u-2", "birch", 'Please"')], text
+
+
 def test_an_empty_patch_is_a_failed_feature(monkeypatch):
     assert scored(monkeypatch, Evaluator(), (1,), ("",))["passed"] is False
 
@@ -831,6 +1018,7 @@ def test_a_row_holds_the_command_the_delay_of_the_way_and_new_packages(work, cap
         assert all(c.split()[1] == "web" and "--concurrency-metrics" in c for c in row["commands"])
         assert ("--concurrency-contract parallel" in row["commands"][0]) is (row["condition"] == PARALLEL)
         assert row["evaluation"]["installs"] == [
-            {"what": "failed: pip install new", "usual": False}, {"what": "failed: pip install usual", "usual": True}
+            {"what": "failed: pip install new", "usual": False, "why": builds.PACKAGE},
+            {"what": "failed: pip install usual", "usual": True, "why": ""},
         ]  # fmt: skip
     assert "parallel: /opt/pairbench-tool/venv/bin/agent-cli web" in capsys.readouterr().out

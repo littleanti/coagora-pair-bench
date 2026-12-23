@@ -11,7 +11,16 @@ from statistics import median
 
 from pairbench import __version__, containers, evaluate, hiding, plan, report, runner, store, testoutput, toolbundle, upstream
 from pairbench.inroom import scan
-from pairbench.settings import CONDITIONS, Settings, UsageError, check_label, digest, make_job, read_access
+from pairbench.settings import (
+    CONDITIONS,
+    LARGEST_IGNORED_MB,
+    Settings,
+    UsageError,
+    check_label,
+    digest,
+    make_job,
+    read_access,
+)
 
 MOCK_PROFILE = {
     "provider": "openai",
@@ -35,6 +44,8 @@ def _prepared(work: Path) -> dict:
     prepared = _json(work / "prepared.json", "run 'pairbench prepare' first")
     if prepared["cooperbench"] != upstream.COMMIT:
         raise UsageError("prepared with another CooperBench commit: run 'pairbench prepare' again")
+    if prepared.get("largest_ignored_mb") != LARGEST_IGNORED_MB:
+        raise UsageError("prepared without this limit for ignored files: run 'pairbench prepare' again")
     upstream.verify(work / "cooperbench")
     upstream.load_evaluator(work / "cooperbench")
     return prepared
@@ -42,6 +53,10 @@ def _prepared(work: Path) -> dict:
 
 def work_id(work: Path) -> str:
     return digest(str(work.resolve()))[:12]
+
+
+#: The first reason that is looked for; the others are in :mod:`pairbench.hiding`.
+TOO_LARGE = "too many ignored files"
 
 
 def _results(args) -> Path:
@@ -65,6 +80,7 @@ def prepare(args) -> None:
         tools[flavour] = toolbundle.build(client, args.wheel, flavour)
         print(f"tool ({flavour}): agent-cli {tools[flavour]['version']} in volume {tools[flavour]['volume']}")
     images: dict[str, dict] = {}
+    sizes: dict[str, int] = {}  # MB of ignored files, by task
     seen: dict[str, dict] = {}  # by task and feature: how the hidden tests did
     left_out: list[dict] = []
     for number, task in enumerate(tasks, 1):
@@ -74,7 +90,14 @@ def prepare(args) -> None:
         image = client.images.get(name)
         images[name] = {"id": image.id, "flavour": toolbundle.flavour_of(client, image.id)}
         print(f"[{number}/{len(tasks)}] {name}", flush=True)
-        checked = _checked(args, client, tools, images[name], name, task, pairs)
+        sizes[task] = _ignored_mb(args, client, image.id)
+        checked: dict
+        if sizes[task] > LARGEST_IGNORED_MB:
+            why = {"reason": TOO_LARGE, "detail": f"{sizes[task]} MB, more than {LARGEST_IGNORED_MB}"}
+            features = [f for t, f in plan.features_of(pairs) if t == task]
+            checked = {"seen": {}, "left_out": [{"feature": f, **why} for f in features]}
+        else:
+            checked = _checked(args, client, tools, images[name], name, task, pairs)
         seen[task] = checked["seen"]
         left_out += [{"task": task, **entry} for entry in checked["left_out"]]
         for feature, what in seen[task].items():
@@ -82,17 +105,20 @@ def prepare(args) -> None:
         for entry in checked["left_out"]:
             print(f"  left out: feature {entry['feature']}, {entry['reason']}: {entry['detail']}", flush=True)
     first = tools["glibc"]
-    features = plan.usable_features(pairs, left_out)
+    usable = plan.usable_features(pairs, left_out)
     prepared: dict = {
         "cooperbench": upstream.COMMIT,
         "tool": {"version": first["version"], "wheel_sha256": first["wheel_sha256"]},
         "tools": {f: {"volume": t["volume"], "packages": t["packages"]} for f, t in tools.items()},
         "images": images,
-        "pairs": plan.of_features(pairs, features),
-        "features": features,
+        "pairs": plan.of_features(pairs, usable),
+        "features": usable,
         "candidates": len(pairs),
         "left_out": left_out,
-        "usable_table": plan.usable_table(pairs, left_out, hiding.REASONS) + hiding.starting_states(seen, features),
+        "usable_table": plan.usable_table(pairs, left_out, (TOO_LARGE, *hiding.REASONS))
+        + hiding.starting_states(seen, usable),
+        "largest_ignored_mb": LARGEST_IGNORED_MB,
+        "ignored_mb": sizes,
         "seen": seen,
     }
     path = args.work / "prepared.json"
@@ -105,6 +131,18 @@ def prepare(args) -> None:
     for what, count_features, count_pairs in prepared["usable_table"]:
         print(f"{what:<58}{count_features:>4} features {count_pairs:>4} pairs")
     print("disk space used by Docker: docker system df")
+
+
+def _ignored_mb(args, client, image: str) -> int:
+    """Measured once for an image, and kept beside its checks."""
+    path = args.work / "checks.json"
+    known = _json(path, "") if path.exists() else {}
+    key = f"ignored files in {image}"
+    if key not in known:
+        settings = Settings(model_profile=MOCK_PROFILE, work_id=work_id(args.work))
+        known[key] = {"mb": containers.ignored_mb(client, image, settings)}
+        store.write(path, known, new=False)
+    return known[key]["mb"]
 
 
 def _checked(args, client, tools: dict, image: dict, name: str, task: str, pairs: list) -> dict:
@@ -192,6 +230,8 @@ def pilot(args) -> None:
         rows = lab.open()
         pairs, features = _candidates(lab.config, args.first)
         limit = args.limit
+        if plan.pilot_next(features, rows):
+            lab.check_clock()
         while following := plan.pilot_next(features, rows):
             task, feature, n = following
             least, most = plan.pilot_left(features, rows)
@@ -284,6 +324,8 @@ def run(args) -> None:
         ]
         for condition in CONDITIONS:
             print(f"{condition}: {' '.join(make_job(lab.settings, lab.label, [], condition)['room_cmd'])}")
+        if todo:
+            lab.check_clock()
         count, complete = lab.work_through(todo, args.limit)
         if complete:
             print("all runs done; next: pairbench report")

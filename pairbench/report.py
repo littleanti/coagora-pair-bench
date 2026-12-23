@@ -6,6 +6,7 @@ import math
 from collections import Counter
 from statistics import median
 
+from pairbench.builds import BUILD, PACKAGE
 from pairbench.plan import MIN_PAIRS, Feature, Pair, schedule, solvable, tally, usable
 from pairbench.settings import CONDITIONS, SEPARATE, SERIAL, UsageError
 
@@ -139,9 +140,10 @@ def _even(by: dict[str, list[dict]], errors: list[dict]) -> list[str]:
         off = [abs(r["b_off_s"]) for r in rows]
         lost = [e for e in errors if e["condition"] == condition]
         times = [f"{median(off):.2f}", f"{max(off):.2f}"] if off else ["-", "-"]
-        table.append([condition, *failures(rows), *failures(lost), *times])
+        clock = max((abs(r["clock_ratio"] - 1) for r in rows), default=0.0)
+        table.append([condition, *failures(rows), *failures(lost), *times, f"{clock:.2%}"])
     head = ["condition", "runs with failures of the model server", "failures", "discarded attempts with them",
-            "failures in these", "B's start off by, median (s)", "largest (s)"]  # fmt: skip
+            "failures in these", "B's start off by, median (s)", "largest (s)", "clock off by, largest"]  # fmt: skip
     return [
         "### Was it the same for every condition?", "", *_table(head, table), "",
         "The tool repeats a call that fails at the server, so a run with failures can be a good one that took longer. "
@@ -261,21 +263,23 @@ def build(
     lines += ["", *_even(by, errors), "### Attempts that do not count", ""]
     lines += _table(
         ["condition", "attempts", "harness errors", "interrupted", "reasons of the harness errors", "tests stopped at their time limit",
-         "new packages not installed"],
+         "builds that failed", "new packages not installed"],
         [
             [c, begun.get(c, 0), len(mine := [e for e in errors if e["condition"] == c]),
              begun.get(c, 0) - sum(r["condition"] == c for r in rows),
              _count([e["harness_error"].replace("|", "/")[:120] for e in mine]),
              sum(x["evaluation"]["timed_out"] for x in by.get(c, [])),
-             sum(any(not i["usual"] for i in x["evaluation"]["installs"]) for x in by.get(c, []))]
+             *(sum(any(i["why"] == why for i in x["evaluation"]["installs"]) for x in by.get(c, []))
+               for why in (BUILD, PACKAGE))]
             for c in CONDITIONS
         ],
     )  # fmt: skip
     lines += [
         "",
         "A harness error says nothing about the tool, so the run is done again. If one condition has many more of "
-        "them than the others, its results come from the runs that went well: look at the reasons. The last two columns "
-        "are runs that count: a change that needs a package that is not there fails, in every condition.",
+        "them than the others, its results come from the runs that went well: look at the reasons. The last three columns "
+        "are runs that count, in every condition alike: a change that does not build has failed; with one that needs a "
+        "package that is not there, the tests run without it.",
     ]
     unfinished = sum(r["passed"] and r["both_finished_s"] is None for r in done.values())
     if unfinished:

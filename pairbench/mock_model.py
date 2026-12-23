@@ -34,7 +34,8 @@ import re
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-OPEN_ITEMS = "## Open Items"
+#: The section with this title, wherever it stands; other sections mention its name.
+OPEN_ITEMS = re.compile(r"^## Open Items.*?(?=^## |\Z)", re.M | re.S)
 _REQUEST = re.compile(r"\[(u-\d+)\] \(([^)\n]+)\)[ \"]*([^\n]*)")
 MARK = "pairbench-step {name}/{index}."
 
@@ -49,9 +50,8 @@ def text_of(message: dict) -> str:
 def open_requests(messages: list[dict]) -> list[tuple[str, str, str]]:
     """``[(request id, person, how it begins), ...]`` of the turn that makes this call, oldest first."""
     for message in reversed(messages):
-        _, found, block = text_of(message).rpartition(OPEN_ITEMS)
-        if found:
-            return list(dict.fromkeys(_REQUEST.findall(block)))
+        if sections := OPEN_ITEMS.findall(text_of(message)):
+            return list(dict.fromkeys(_REQUEST.findall(sections[-1])))
     return []
 
 

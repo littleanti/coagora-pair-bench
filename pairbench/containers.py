@@ -156,6 +156,22 @@ def sh_bytes(container, command: str) -> bytes:
     return output[0] or b""
 
 
+#: Size on disk; a file with several names counts once. No such file: 0. Anything that goes wrong is an error.
+_IGNORED_SIZE = f"""set -e; cd {REPO}
+git ls-files -z --others --ignored --exclude-standard --directory > /tmp/ignored
+xargs -0 -r sh -c 'for f; do find "./$f" -type f -exec stat -c "%d:%i %b %B" {{}} + || exit; done' sh < /tmp/ignored > /tmp/sizes
+awk '!seen[$1]++ {{ sum += $2 * $3 }} END {{ printf "%d", (sum + 1048575) / 1048576 }}' /tmp/sizes"""
+
+
+def ignored_mb(client, image: str, settings: Settings) -> int:
+    """How many MB of files that git ignores the project has in this image."""
+    box = start(client, image, settings, "check", REPO)
+    try:
+        return int(sh(box, _IGNORED_SIZE))
+    finally:
+        box.remove(force=True, v=True)
+
+
 @dataclass
 class Outcome:
     """What a session leaves: per room the driver's result and the change as text."""
@@ -296,6 +312,7 @@ class RoomContainer:
         """Merge another change into this copy; both patches as the evaluator would use them."""
         put(self.container, IN_DIR, {"a.patch": theirs.encode(), "b.patch": mine.encode()})
         status, seconds = sh(self.container, merge_script(REPO, IN_DIR, self.base)).split()[-2:]
+        sh(self.container, f"rm -f {IN_DIR}/*")  # B's agent may go on in this room
         return {"status": status, "seconds": float(seconds)}
 
     def collect(self, keep: Path) -> dict:

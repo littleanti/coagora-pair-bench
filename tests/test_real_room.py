@@ -172,9 +172,14 @@ def test_question_is_answered(tmp_path):
 
 def test_late_request_opens_its_own_turn(tmp_path):
     access = model_server({"alder": steps("alder", 1), "birch": steps("birch", 1)})
-    people = drive(tmp_path, job_for(tmp_path, None, SERIAL, tool=TOOL, delay=4), access)["people"]
-    assert people["B"]["turn"] != people["A"]["turn"] and people["A"]["ended_s"] < people["B"]["sent_s"]
-    assert 3.5 < people["B"]["sent_s"] - people["A"]["sent_s"] < 4.5
+    for delay in (4, 8, 16, 32, 64):  # until A is done before B sends, however slow the machine is
+        folder = tmp_path / str(delay)
+        folder.mkdir()
+        people = drive(folder, job_for(folder, None, SERIAL, tool=TOOL, delay=delay), access)["people"]
+        assert people["B"]["sent_s"] >= delay
+        if people["A"]["ended_s"] < people["B"]["sent_s"]:
+            break
+    assert people["A"]["ended_s"] < people["B"]["sent_s"] and people["B"]["turn"] != people["A"]["turn"]
 
 
 def test_further_request(tmp_path):

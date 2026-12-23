@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 
 from pairbench import plan, report
+from pairbench.builds import BUILD, PACKAGE
 from pairbench.settings import CONDITIONS, UsageError, digest
 
 PAIRS = [(f"a_task/task{n}", 1, 2) for n in range(6)]
@@ -33,10 +34,11 @@ def result(key: tuple, passed: bool, seconds: float | None = 100.0, error: str =
         "people": {"A": person, "B": person}, "both_finished_s": seconds, "a_finished_s": 40.0,
         "overlap": a == 1, "b_joined_a_turn": condition == "serial", "confirmations": [],
         "questions": [], "config": digest(CONFIG), "harness": "h",
-        "b_off_s": -0.02, "model_failure_count": 3 if separate else 0,
+        "b_off_s": -0.02, "clock_ratio": 1.0004, "model_failure_count": 3 if separate else 0,
         "merge": merge if separate else None, "resolution": person if separate else None,
         "evaluation": {"timed_out": condition == "parallel" and a == 1,
-                       "installs": [{"what": "x", "usual": condition == "serial"}]},
+                       "installs": [{"what": "x", "usual": condition == "serial",
+                                     "why": {"separate": PACKAGE, "parallel": BUILD}.get(condition, "")}]},
         "tokens": {"input": 1000, "output": 10, "unreported": 0},
         "concurrency": {"refused_writes": {"changed": 1}, "lock_waits": 2, "lock_wait_ms": 1500.0},
     }  # fmt: skip
@@ -143,23 +145,23 @@ def test_attempts_that_do_not_count_are_told_per_condition():
     failed = [result(tuple(r["key"][1:]), False, error="container out of memory") for r in data[:9]]
     failed = [r for r in failed if r["condition"] == "parallel"]
     text = build(data + failed)
-    assert f"| parallel | {30 + len(failed)} | {len(failed)} | 0 | container out of memory {len(failed)} |" in text
-    assert "| serial | 31 | 0 | 1 | none | 0 |" in text  # one attempt was interrupted
+    assert f"| parallel | {30 + len(failed)} | {len(failed)} | 0 | container out of memory {len(failed)} | 30 | 30 | 0 |" in text
+    assert "| serial | 31 | 0 | 1 | none | 0 | 0 | 0 |" in text  # one attempt was interrupted
 
 
 def test_what_must_be_alike_is_shown_for_every_condition():
     """Failures of the model server, in counted and in discarded attempts, and B's time."""
     data = rows(WINS)
     last = next(r for r in data if r["condition"] == "parallel")
-    last["b_off_s"] = -0.42
+    last["b_off_s"], last["clock_ratio"] = -0.42, 0.9958
     lost = result(tuple(last["key"][1:]), False, error="model server: HTTP 429, still at the time limit")
     lost["model_failure_count"], lost["b_off_s"] = 7, 9.0
     gone = result(tuple(last["key"][1:]), False, error="docker: gone")
     del gone["b_off_s"], gone["model_failure_count"]  # ended before anything was read from the room
     text = build([*data, lost, gone])
-    assert "| separate | 30 of 30 | 90 | 0 of 0 | 0 | 0.02 | 0.02 |" in text
-    assert "| serial | 0 of 30 | 0 | 0 of 0 | 0 | 0.02 | 0.02 |" in text
-    assert "| parallel | 0 of 30 | 0 | 1 of 2 | 7 | 0.02 | 0.42 |" in text  # B's time: counted runs only
+    assert "| separate | 30 of 30 | 90 | 0 of 0 | 0 | 0.02 | 0.02 | 0.04% |" in text
+    assert "| serial | 0 of 30 | 0 | 0 of 0 | 0 | 0.02 | 0.02 | 0.04% |" in text
+    assert "| parallel | 0 of 30 | 0 | 1 of 2 | 7 | 0.02 | 0.42 | 0.42% |" in text  # B's time: counted runs only
 
 
 def test_a_step_limit_is_told_with_its_effect():
