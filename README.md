@@ -98,8 +98,9 @@ feature (56, see below) and two more for each that passed. Choose `--time-limit`
 on the pilot's settings.
 
 **B's delay** follows a rule set on 2026-12-23, before any run with a model: a quarter of the median time of
-the pilot's runs that passed, each with one feature alone, rounded to 5 s, and at least 5 s; a tie goes up (12.5 s
-gives 15 s). So B should send while A's request is still being worked on. When the pilot is complete, it prints the
+the pilot's runs that passed and finished, each with one feature alone, rounded to 5 s, and at least 5 s; a tie goes
+up (12.5 s gives 15 s). A run that passed but was stopped, for example at the time limit, has no time of its own and
+does not count here. So B should send while A's request is still being worked on. When the pilot is complete, it prints the
 median and this delay, and the next command with it. `select` does not fill it in by itself and takes any number; the
 60 above is only an example.
 
@@ -231,8 +232,8 @@ On 2026-12-23, with `agent-cli` 10.189.0+pt.26, 56 of the 77 features and 35 of 
 `prepare` decides anew on every machine, so the numbers can differ a little.
 
 The checks behind these numbers were made before `prepare` watched the clock, on the computer with the wrong clock
-described above. Later, the reference solutions of the 54 features in the 35 pairs were run 20 more times each, 1080
-runs in all. None failed except that of `dspy` 8394 feature 3, in 2 of 20. Its tests wait 1.1 s for an entry to expire
+described above. On the same day, separately, the reference solutions of the 54 features in the 35 pairs were run 20
+times each, 1080 runs in all. None failed except that of `dspy` 8394 feature 3, in 2 of 20. Its tests wait 1.1 s for an entry to expire
 that lasts 1 s by the time of day. In 150 further runs with the time of day written down they failed 19 times, always
 when less than 1 s had passed by it, and never otherwise. So the feature stays in the list. Only the runs with the
 solution were repeated, not those on the starting state.
