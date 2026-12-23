@@ -102,9 +102,7 @@ class Lab:
 
     def check_clock(self) -> None:
         """Before the first run. A mock measures nothing, so there it is only said."""
-        with clock.Watch() as watch:
-            time.sleep(clock.CHECK_S / 10 if self.mock else clock.CHECK_S)
-            wrong = clock.trouble(watch.seen())
+        wrong = clock.check(clock.CHECK_S / 10 if self.mock else clock.CHECK_S)
         if wrong and not self.mock:
             raise UsageError(f"{wrong} just now, so the results would be wrong. {clock.ADVICE}")
         if wrong:

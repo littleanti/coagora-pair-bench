@@ -9,7 +9,7 @@ from collections import Counter
 from pathlib import Path
 from statistics import median
 
-from pairbench import __version__, containers, evaluate, hiding, plan, report, runner, store, testoutput, toolbundle, upstream
+from pairbench import __version__, clock, containers, evaluate, hiding, plan, report, runner, store, testoutput, toolbundle, upstream
 from pairbench.inroom import scan
 from pairbench.settings import (
     CONDITIONS,
@@ -156,13 +156,21 @@ def _checked(args, client, tools: dict, image: dict, name: str, task: str, pairs
     code.append(hiding.KNOWN_UNSTABLE.read_text("utf-8"))
     key = digest([image["id"], tool["wheel_sha256"], tool["packages"], sorted(features), code])
     if key not in known:
+        # Some hidden tests wait for something to expire; with a clock that jumps they fail now and then.
+        if wrong := clock.check(clock.CHECK_S):
+            raise UsageError(f"{wrong} just now, so tests can fail that are right. {clock.ADVICE}")
         settings = Settings(model_profile=MOCK_PROFILE, work_id=work_id(args.work))
         dataset = args.work / "cooperbench" / "dataset"
         source = upstream.Task(dataset, task)
         images = {name: image["id"]}
-        known[key] = hiding.check(
-            client, images, tool["volume"], settings, dataset, source, sorted(features), lambda t: print(t, flush=True)
-        )
+        with clock.Watch() as watch:
+            known[key] = hiding.check(
+                client, images, tool["volume"], settings, dataset, source, sorted(features),
+                lambda t: print(t, flush=True),
+            )  # fmt: skip
+            wrong = clock.trouble(watch.seen())
+        if wrong:
+            raise UsageError(f"{wrong} while {task} was checked, so the result is not kept. {clock.ADVICE}")
         store.write(path, known, new=False)
     return known[key]
 

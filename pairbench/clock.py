@@ -11,7 +11,7 @@ from __future__ import annotations
 import threading
 import time
 
-#: So much may the speed differ from the hardware's, and so far may the time of day jump during a run.
+#: So much may the speed differ from the hardware's, and so far may the time of day move in all.
 SPEED_TOLERANCE, JUMP_TOLERANCE_S = 0.005, 0.1
 CHECK_S = 10.0
 ADVICE = (
@@ -48,7 +48,8 @@ class Watch:
             self.seen()
 
     def seen(self) -> dict:
-        """Since the beginning: how fast the clock ran (1 is right), how far the time of day jumped."""
+        """Since the beginning: how fast the clock ran (1 is right), and how far the time of day moved in
+        all; several jumps in one direction add up."""
         with self._lock:
             now = read()
             self._least, self._most = min(self._least, now[2]), max(self._most, now[2])
@@ -63,5 +64,12 @@ def trouble(seen: dict) -> str:
     if abs(speed) > SPEED_TOLERANCE:
         found.append(f"ran {abs(speed):.1%} too {'fast' if speed > 0 else 'slow'}")
     if jump > JUMP_TOLERANCE_S:
-        found.append(f"jumped by {jump:.1f} s")
+        found.append(f"moved by {jump:.1f} s in all")
     return f"this machine's clock {' and '.join(found)}" if found else ""
+
+
+def check(seconds: float) -> str:
+    """Watch for so long; what is wrong now, or nothing."""
+    with Watch() as watch:
+        time.sleep(seconds)
+        return trouble(watch.seen())

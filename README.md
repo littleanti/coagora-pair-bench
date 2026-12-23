@@ -37,9 +37,12 @@ same, the same command goes on where it was.
 the computer this was written on it ran about 4 % fast, and the time of day was set back by more than half a second
 twice in 29 seconds. The first makes all times wrong; the second can fail a hidden test that waits for something to
 expire. So `pilot` and `run` first watch the clock for ten seconds. They refuse to start if its speed differs from that
-of the hardware's clock by more than 0.5 %, or if the time of day jumps by more than 0.1 s. What helps there is
+of the hardware's clock by more than 0.5 %, or if the time of day moves by more than 0.1 s. What helps there is
 `sudo systemctl disable --now systemd-timesyncd` in WSL, and then `wsl --shutdown` in Windows. The same is watched
-during every run, scoring included: a run in which it happens is repeated. The report shows the largest values.
+during every run, scoring included: a run in which it happens is repeated. The report shows the largest values. A
+longer run is more likely to contain a jump, so with a bad clock a slower condition would lose more runs; the report
+lists the discarded attempts of each condition with their reasons. `prepare` does the same for each task that it has to
+check: it refuses to begin, and does not keep the result of a task during whose checks the clock was wrong.
 
 ## Measuring
 
@@ -144,9 +147,9 @@ would show snapshots and builds, not the condition. `prepare` measures the size 
 the checks, and does not run the checks of such a project.
 
 This rule was made on 2026-12-23, before any run with a model but after scripted runs of `typst` had shown its times
-in each condition (medians of 3 runs each): both requests were finished about 10 s earlier in `separate` than in
-`parallel`, and A's request was finished first in `parallel`. So the rule takes out a task that may have favoured
-`separate`.
+in each condition. Both requests were finished after 68 s in `separate` and after 78 s in `parallel` and in `serial`;
+A's request after 35 s in `parallel`, 68 s in `separate` and 78 s in `serial` (medians of 3 runs, corrected for the
+clock, which ran fast). So the rule takes out a task that may have favoured `separate`.
 
 On the starting state the tests of some features cannot even start, because they use what only the solution
 adds. That counts as failing, since the reference solution passes three times by the same path. The table
@@ -238,6 +241,11 @@ that works with the reference solution, the harness finds out why (`pairbench/bu
 | a new package cannot be fetched (`package not there`) | what the tests say, without the package. The report counts these runs |
 | neither can be shown, for example if `setup.py` imports a package that is not there | harness error that names the step |
 
+A step that always fails without a network, also with the reference solution, counts as `usual` and is not looked into.
+So a change that breaks only the project's build files is not noticed in `outlines`, `dspy`, `click` and `dirty-equals`
+(14 of the 35 pairs). This is the same in every condition, and these projects have no compiled code, so the tests
+still test the agent's code.
+
 Many scripts
 also delete the files that git ignores, such as a version file that the image's build made. Those come back
 as they were in the image, before the tests start; what a change or a test wrote there does not.
@@ -282,7 +290,7 @@ appended to. `work/*/raw/` keeps each attempt's patch, test output, room log and
 | field | meaning |
 | --- | --- |
 | `passed`, `tests` | both features' tests pass on the final code; each feature's result, with `state`, `tests_passed` and `tests_failed` as read from the output |
-| `clock_ratio`, `clock_jump_s` | how fast the clock of all times ran, against the clock of the hardware (1 is right), and how far the time of day jumped, from the start of the run to the end of its scoring |
+| `clock_ratio`, `clock_jump_s` | how fast the clock of all times ran, against the clock of the hardware (1 is right), and how far the time of day moved in all (not the largest single jump), from the start of the run to the end of its scoring |
 | `b_off_s` | how much later (or earlier) than planned B's request came |
 | `model_failures`, `model_failure_count` | calls that failed at the model server: the last 20, and how many |
 | `a_finished_s`, `both_finished_s` | seconds from A's request; empty if something did not finish |
@@ -341,8 +349,10 @@ the time of a small call that the relay answers itself, before the run starts.
   two people with two machines would have. This favours `separate`. But both rooms are on one machine: each has its
   own 4 processors (`--cpus`), while disk and memory bandwidth are shared, so work that is heavy on them is slower
   there than it would be on two machines.
-- About 4 % of the runs are repeated because B's request was more than 0.5 s off its time (4 of 88 in a test with
-  other work on the machine, in every condition).
+- A run in which B's request is more than 0.5 s off its time is repeated. In tests these were 4 of 88, from every
+  condition, on a machine whose time of day was set back twice in 30 s. That is the reason: the driver in the room
+  runs with the tool's own Python, which measures short waits by the time of day, so a wait of 0.1 s took up to
+  1.4 s. A measurement does not start with such a clock; how many runs are repeated with a right one is not known yet.
 - When pytest cannot load a plugin ("Error importing plugin"), the failure is labelled `no test result could be read`
   and not `tests could not start`. The feature has failed either way.
 - Times include the model server's load at that moment; do not use the server for anything else meanwhile.

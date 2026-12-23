@@ -145,7 +145,7 @@ def _even(by: dict[str, list[dict]], errors: list[dict]) -> list[str]:
         table.append([condition, *failures(rows), *failures(lost), *times, f"{speed:.2%}", f"{jump:.2f}"])
     head = ["condition", "runs with failures of the model server", "failures", "discarded attempts with them",
             "failures in these", "B's start off by, median (s)", "largest (s)",
-            "speed of the clock off by, largest", "clock jumped by, largest (s)"]  # fmt: skip
+            "speed of the clock off by, largest", "clock moved in all by, largest (s)"]  # fmt: skip
     return [
         "### Was it the same for every condition?", "", *_table(head, table), "",
         "The tool repeats a call that fails at the server, so a run with failures can be a good one that took longer. "

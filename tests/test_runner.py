@@ -207,8 +207,8 @@ def test_a_request_of_b_that_is_off_its_time_is_a_harness_error(work, late, off)
     assert row["b_off_s"] == pytest.approx(4 * (late - 1), abs=0.001)
 
 
-WRONG = [(1.036, 0, "ran 3.6% too fast"), (0.994, 0, "ran 0.6% too slow"), (1, 0.6, "jumped by 0.6 s"),
-         (1.036, 1.23, "ran 3.6% too fast and jumped by 1.2 s")]  # fmt: skip
+WRONG = [(1.036, 0, "ran 3.6% too fast"), (0.994, 0, "ran 0.6% too slow"), (1, 0.6, "moved by 0.6 s in all"),
+         (1.036, 1.23, "ran 3.6% too fast and moved by 1.2 s in all")]  # fmt: skip
 
 
 @pytest.mark.parametrize("speed, jump, says", WRONG)
@@ -228,7 +228,7 @@ def test_a_wrong_clock_stops_a_measurement_before_its_first_room(work, capsys, s
 def test_with_a_mock_a_wrong_clock_is_only_told(work, capsys):
     work.speed, work.jump = 1.036, 0.6
     assert call_mock(work, "pilot") == 0
-    assert "warning: this machine's clock ran 3.6% too fast and jumped by 0.6 s" in capsys.readouterr().out
+    assert "warning: this machine's clock ran 3.6% too fast and moved by 0.6 s in all" in capsys.readouterr().out
     first = store.read(work.path / "mock/nothing/pilot/results.jsonl")[0][0]
     assert (first["clock_ratio"], first["clock_jump_s"], first["harness_error"]) == (1.036, 0.6, "")
 
@@ -253,7 +253,7 @@ def test_a_clock_that_jumps_while_the_tests_run_is_a_harness_error(work, monkeyp
     monkeypatch.setattr(clock, "read", lambda: ((now := time.monotonic()), now, ahead[0]))
     assert call(work, "pilot", "--limit", "1") == 0
     (row,) = rows(work, "pilot")
-    assert row["passed"] and row["harness_error"] == "this machine's clock jumped by 0.1 s"
+    assert row["passed"] and row["harness_error"] == "this machine's clock moved by 0.1 s in all"
     assert call(work, "pilot", "--limit", "1") == 0 and len(rows(work, "pilot")) == 2
 
 
@@ -289,6 +289,8 @@ def test_a_project_with_too_many_ignored_files_is_left_out_without_checks(tmp_pa
     seen = {str(f): {"installs": [], "with_solution": [], "on_the_starting_state": [run]} for f in (1, 2)}
     monkeypatch.setattr(hiding, "check", lambda *a: checked.append(a[5].id) or {"left_out": [], "seen": seen})
     monkeypatch.setattr(hiding, "in_words", lambda what: "")
+    monkeypatch.setattr(clock, "check", lambda seconds: "")
+    monkeypatch.setattr(clock, "trouble", lambda seen: "")
     command = ["prepare", "--work", str(tmp_path), "--wheel", "w"]
     for task in tasks:
         (tmp_path / "cooperbench/dataset" / task).mkdir(parents=True)
@@ -330,6 +332,8 @@ def test_checks_are_done_again_when_anything_changes(tmp_path, monkeypatch):
     asked = []
     monkeypatch.setattr(hiding, "check", lambda *a: asked.append(a[6]) or {"left_out": [], "seen": {}})
     (tmp_path / "cooperbench/dataset" / TASK).mkdir(parents=True)
+    monkeypatch.setattr(clock, "check", lambda seconds: "")
+    monkeypatch.setattr(clock, "trouble", lambda seen: "")
     args = types.SimpleNamespace(work=tmp_path)
 
     def check(image="sha256:1", wheel="w1", packages="p1", second=2, task=TASK):
@@ -349,6 +353,42 @@ def test_checks_are_done_again_when_anything_changes(tmp_path, monkeypatch):
     (tmp_path / "known.json").write_text("[]")
     monkeypatch.setattr(hiding, "KNOWN_UNSTABLE", tmp_path / "known.json")
     assert check() == 10
+
+
+def test_with_a_wrong_clock_prepare_keeps_what_it_has_and_checks_nothing_new(tmp_path, monkeypatch):
+    """Before the checks of a task it refuses; if the clock goes wrong during them, their result is not kept."""
+    day, asked, during = [0.0], [], [0.0]
+
+    def judge(*args):
+        asked.append(args[5].id)
+        day[0] -= during[0]
+        return {"left_out": [], "seen": {}}
+
+    monkeypatch.setattr(hiding, "check", judge)
+    monkeypatch.setattr(clock, "read", lambda: ((now := time.monotonic()), now, day[0]))
+    monkeypatch.setattr(clock, "CHECK_S", 0)
+    args, tools = types.SimpleNamespace(work=tmp_path), {"glibc": {"wheel_sha256": "w", "packages": "p", "volume": "v"}}
+    tasks = [TASK, "other_task/task2"]
+    for task in tasks:
+        (tmp_path / "cooperbench/dataset" / task).mkdir(parents=True)
+
+    def check(task):
+        return cli._checked(args, None, tools, {"id": task, "flavour": "glibc"}, "img:x", task, [(t, 1, 2) for t in tasks])
+
+    during[0] = 0.6
+    with pytest.raises(UsageError, match=f"moved by 0.6 s in all while {TASK} was checked.*not kept.*wsl --shutdown"):
+        check(TASK)
+    assert asked == [TASK] and not (tmp_path / "checks.json").exists()
+    during[0] = 0.0
+    check(TASK)
+    before = (tmp_path / "checks.json").read_bytes()
+    looked = []
+    monkeypatch.setattr(clock, "check", lambda seconds: looked.append(seconds) or "this machine's clock ran 3.6% too fast")
+    check(TASK)  # stored: it does not matter what the clock does
+    assert asked == [TASK] * 2 and not looked
+    with pytest.raises(UsageError, match="ran 3.6% too fast just now.*systemd-timesyncd"):
+        check(tasks[1])
+    assert asked == [TASK] * 2 and len(looked) == 1 and (tmp_path / "checks.json").read_bytes() == before
 
 
 class Room:
