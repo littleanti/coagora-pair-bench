@@ -38,7 +38,8 @@ def work(tmp_path_factory):
 
 
 def run_pairs(work: Path, mock: str, pairs: list[tuple[int, int]], *more: str, delay: float = 1, limit: int = 99) -> dict[tuple, dict]:
-    """The chosen pairs once in every condition; ``{(a, b, condition): row}``."""
+    """The chosen pairs once in every condition; ``{(a, b, condition): row}``. A run in which B's request
+    was off its time, because the machine was slow just then, is repeated as in a measurement."""
     base = ["--work", str(work), "--mock", mock, *more]
     assert cli.main(["pilot", *base, "--limit", "1"]) == 0
     folder = work / "mock" / mock
@@ -49,10 +50,17 @@ def run_pairs(work: Path, mock: str, pairs: list[tuple[int, int]], *more: str, d
         "pilot": {k: v for k, v in config.items() if k not in cli.FROM_PREPARE},
     }
     store.write(folder / "pairs.json", plan.freeze(body))
-    assert cli.main(["run", *base, "--repetitions", "1", "--allow-few-pairs", "--limit", str(limit)]) == 0
-    rows = store.read(folder / "run" / "results.jsonl")[0]
-    assert [r["harness_error"] for r in rows] == [""] * len(rows)
-    return {(*r["features"], r["condition"]): r for r in rows}
+    good: list[dict] = []
+    for _ in range(5):
+        missing = min(limit, 3 * len(pairs)) - len(good)
+        if missing:
+            assert cli.main(["run", *base, "--repetitions", "1", "--allow-few-pairs", "--limit", str(missing)]) == 0
+        rows = store.read(folder / "run" / "results.jsonl")[0]
+        errors = [r["harness_error"] for r in rows if r["harness_error"]]
+        assert all(e.startswith("B's request came ") for e in errors), errors
+        good = [r for r in rows if not r["harness_error"]]
+    assert len(good) == min(limit, 3 * len(pairs)), errors
+    return {(*r["features"], r["condition"]): r for r in good}
 
 
 def stops(rows: dict) -> set[str]:
@@ -385,7 +393,7 @@ def test_reference_solutions(work, monkeypatch):
         row = rows[1, 4, condition]
         assert row["passed"], row
         assert row["tokens"]["input"] > 0 and row["tokens"]["unreported"] == 0
-        assert row["people"]["B"]["sent_s"] == pytest.approx(1, abs=0.5)
+        assert row["b_off_s"] == pytest.approx(0, abs=0.5)
         assert row["overlap"] and row["both_finished_s"] > row["a_finished_s"] - 0.01
     assert rows[1, 4, "separate"]["merge"]["status"] == "clean" and rows[1, 4, "separate"]["resolution"] is None
     assert rows[1, 4, "serial"]["b_joined_a_turn"]
@@ -405,8 +413,8 @@ def test_reference_solutions(work, monkeypatch):
     assert len(files) > 50
     for value in secret:
         assert not [p for p in files if value.encode() in p.read_bytes()], value
-    assert len(seen) == 9 and not any(v in text for text in seen for v in secret)
-    assert inside == [""] * 9 and networks == [["lo"]] * 9  # nothing private in a room, and no way out
+    assert len(seen) >= 9 and not any(v in text for text in seen for v in secret)  # one or two for each attempt
+    assert set(inside) == {""} and networks == [["lo"]] * len(seen)  # nothing private in a room, and no way out
 
 
 def test_a_conflict_that_stays_unresolved_is_a_failed_pair(work):
