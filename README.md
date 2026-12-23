@@ -135,7 +135,7 @@ report with the reason that was found first; a pair needs both of its features.
 
 **Why a project with gigabytes of ignored files stays out.** Before a command or an edit, and at the end of a
 request, the tool takes a snapshot of the whole folder, ignored files included. Of the 20 projects this matters in
-one, `typst`, whose image holds 5408 MB of build output; the next one is `tiktoken` with 111 MB. In `typst` the
+one, `typst`, whose image holds 5406 MB of build output; the next one is `tiktoken` with 114 MB. In `typst` the
 snapshot after a build took 16 to 18 s (median) in every condition, but who waits for it differs. And only in
 `separate` two builds run at once on one machine: 47 s for one build, against 25 s in the other conditions. The times
 would show snapshots and builds, not the condition. `prepare` measures the size once for each image, stores it with
