@@ -257,9 +257,13 @@ def pilot(args) -> None:
                 return
         _print_tally(plan.tally(pairs, features, rows))
         times = [r["a_finished_s"] for r in plan.usable(rows).values() if r["passed"] and r["a_finished_s"]]
+        delay = f" --b-delay {plan.b_delay(times)}" if times else ""
         if times:
-            print(f"a feature that passed took {median(times):.0f} s (median), {min(times):.0f} s at least")
-        print("pilot complete; next: pairbench select")
+            print(
+                f"a feature that passed took {median(times):.0f} s (median), {min(times):.0f} s at least; "
+                f"B's delay by the rule: {plan.b_delay(times)} s"
+            )
+        print(f"pilot complete; next: pairbench select{delay}")
 
 
 def _print_tally(t: dict) -> None:

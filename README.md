@@ -82,7 +82,7 @@ model can think: the tool leaves it off unless `pilot` and `run` get `--tool-arg
 
 ```sh
 M="--model-label my-model --model-profile profile.json"
-pairbench prepare --wheel agent_cli-*.whl   # CooperBench's subset flash: 20 tasks, 50 candidate pairs
+pairbench prepare --wheel ../Coagora/dist/agent_cli-*.whl   # CooperBench's subset flash: 20 tasks, 50 candidate pairs
 pairbench pilot $M --limit 1     # one run, to see that it works and how long it takes
 pairbench pilot $M               # each feature alone
 pairbench select --b-delay 60    # freeze the pairs that are left, and B's delay
@@ -98,9 +98,10 @@ feature (56, see below) and two more for each that passed. Choose `--time-limit`
 on the pilot's settings.
 
 **B's delay** follows a rule set on 2026-12-23, before any run with a model: a quarter of the median time of
-the pilot's runs that passed, each with one feature alone (`pilot` prints this median), rounded to 5 s, and at least
-5 s. So B should send while A's request is still being worked on. `select --b-delay` takes any number; the 60 above is
-only an example.
+the pilot's runs that passed, each with one feature alone, rounded to 5 s, and at least 5 s; a tie goes up (12.5 s
+gives 15 s). So B should send while A's request is still being worked on. When the pilot is complete, it prints the
+median and this delay, and the next command with it. `select` does not fill it in by itself and takes any number; the
+60 above is only an example.
 
 `prepare` also checks which features can be used (see below) and names those it leaves out with the
 reason. It runs hidden tests six times per feature, so it takes hours the first time (almost three on a desktop computer); finished tasks
@@ -397,7 +398,7 @@ pip install .[dev]
 ruff check . && mypy                                 # their versions and settings are in pyproject.toml
 pytest                                               # no Docker, a minute
 PAIRBENCH_TOOL=/path/to/agent-cli pytest             # also a real room with a scripted model, three minutes
-PAIRBENCH_DOCKER_TESTS=1 PAIRBENCH_WHEEL=agent_cli-*.whl pytest tests/test_docker.py
+PAIRBENCH_DOCKER_TESTS=1 PAIRBENCH_WHEEL=$(ls ../Coagora/dist/agent_cli-*.whl) pytest tests/test_docker.py
 PAIRBENCH_DOCKER_TESTS=1 pytest tests/test_builds.py # changes that do not build, in three tasks of pillow
 ```
 

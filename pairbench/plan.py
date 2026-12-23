@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from itertools import combinations
+from math import floor
+from statistics import median
 
 from pairbench.settings import CONDITIONS, UsageError, digest
 
@@ -21,6 +23,12 @@ RULE = (
     "rounds, one per repository, "
     "repositories and pairs in the order of the file. Paired results are not looked at."
 )
+
+
+def b_delay(times: list[float]) -> int:
+    """How long after A's request B sends, from the times of the pilot's runs that passed: a quarter of
+    their median, rounded to 5 s, at least 5 s. In the middle between two it is the larger one."""
+    return max(5, 5 * floor(median(times) / 20 + 0.5))
 
 
 def usable(rows: list[dict]) -> dict[tuple, dict]:

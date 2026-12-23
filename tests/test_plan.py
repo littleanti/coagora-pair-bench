@@ -93,6 +93,15 @@ def test_a_changed_or_short_list_is_refused():
         plan.check_frozen(frozen(0), allow_few=True)
 
 
+@pytest.mark.parametrize(
+    "times, delay",
+    [([29.6], 5), ([30.0], 10), ([50.0], 15), ([3.0], 5), ([213.0], 55), ([900, 41, 200], 50), ([20, 40.2], 10)],
+)
+def test_the_delay_of_b_is_a_quarter_of_the_median_in_steps_of_5_s(times, delay):
+    """50 s: a quarter is 12.5 s, in the middle between 10 and 15; Python's ``round`` would go down."""
+    assert plan.b_delay(times) == delay
+
+
 def test_schedule_rotates_the_conditions():
     pairs = [(f"a_task/task{n}", 1, 2) for n in range(6)]
     runs = plan.schedule(pairs, 5)

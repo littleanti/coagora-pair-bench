@@ -633,6 +633,22 @@ def test_a_mock_run_starts_and_stops_its_own_model(work):
         Relay(seen[0], "label").preflight()
 
 
+def test_the_pilot_tells_the_delay_of_b_once_it_is_complete(work, capsys):
+    work.takes = 29.6
+    call(work, "pilot", "--limit", "5")
+    assert "delay" not in capsys.readouterr().out
+    call(work, "pilot")
+    printed = capsys.readouterr().out  # from the median as it is, not from the 30 s that are shown
+    assert "a feature that passed took 30 s (median), 30 s at least; B's delay by the rule: 5 s\n" in printed
+    assert "pilot complete; next: pairbench select --b-delay 5\n" in printed
+
+
+def test_a_pilot_without_a_passed_run_tells_no_delay(work, capsys):
+    work.passed = False
+    assert call(work, "pilot") == 0
+    assert "pilot complete; next: pairbench select\n" in capsys.readouterr().out
+
+
 def test_the_delay_is_frozen_with_the_list(work, capsys):
     call(work, "pilot")
     assert call(work, "select", "--b-delay", "3600") == 2  # not shorter than the time limit
