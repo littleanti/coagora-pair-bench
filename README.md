@@ -21,13 +21,23 @@ with its `web` command.
 - Linux (or WSL) with Python 3.10 or newer and git
 - a Docker daemon this user can reach (`docker ps` works; `DOCKER_HOST` is respected)
 - a wheel of the `agent-cli` version to test: `python -m build --wheel` in its checkout. Tested with
-  10.189.0+pt.26. (**Before publishing:** say here where `agent-cli` can be had.) Which version really ran is
+  10.189.0+pt.26 (commit `1aaf6170`). (**Before publishing:** say here where `agent-cli` can be had.) Which version really ran is
   read from the installed tool and written to every `config.json`, with the hash of the wheel
 - network access for `prepare`; nothing after it needs any, except the way to the model server
 
 ```sh
 python -m venv .venv && . .venv/bin/activate && pip install .
 ```
+
+In WSL: keep a terminal window open while a command runs, because Windows ends WSL when nothing uses it. Give
+`--work` a folder in the home folder and not in `/tmp`, which may be emptied at a restart. If WSL ended all the
+same, the same command goes on where it was.
+
+**The clock.** All times come from a clock that the system adjusts. In WSL, two services can fight over it: on
+the computer this was written on it ran 3.6 % fast. So `pilot` and `run` first compare it for ten seconds with the
+clock of the hardware, and refuse to start if it is off by more than 0.5 %. What helps there is
+`sudo systemctl disable --now systemd-timesyncd` in WSL, and then `wsl --shutdown` in Windows. The clock is compared
+during every run too: if it is off by more than 0.5 %, the run is repeated. The report shows the largest deviation.
 
 ## Measuring
 
@@ -60,13 +70,13 @@ pairbench report --output report.md
 
 If a command is cut off, start the same command again: it goes on where it was. When `--limit` ends a
 command it prints how long the rest would take at the mean time per run so far. A run takes at most
-`--time-limit` (3600 s) plus opening and testing. The pilot takes one run for each of the 77
-features and two more for each that passed. Choose `--time-limit` before the pilot: `run` insists
+`--time-limit` (3600 s) plus opening and testing. The pilot takes one run for each usable
+feature (56, see below) and two more for each that passed. Choose `--time-limit` before the pilot: `run` insists
 on the pilot's settings. The pilot prints how long a feature takes alone, which helps to choose
 B's delay: B should send while A's request is still being worked on.
 
 `prepare` also checks which features can be used (see below) and names those it leaves out with the
-reason. It runs hidden tests six times per feature, so it takes hours the first time (3.5 on a desktop computer); finished tasks
+reason. It runs hidden tests six times per feature, so it takes hours the first time (almost three on a desktop computer); finished tasks
 are not checked again. With `pilot --first N` and `select --first N` only the first N candidate pairs
 are tried. If more pairs are left than there is time for, `select --pairs N` keeps N, spread over
 repositories.
@@ -116,11 +126,20 @@ report with the reason that was found first; a pair needs both of its features.
 
 | reason | when |
 | --- | --- |
+| `too many ignored files` | the project's folder in the image holds more than 1 GB of files that git ignores (`LARGEST_IGNORED_MB` in `pairbench/settings.py`): see below |
 | `answer readable` | its solution or its hidden tests are within the agent's reach: see the three searches below |
 | `no test ran` | with its reference solution no test result can be read, in three runs |
 | `fails without a network` | its reference solution never passes its hidden tests, in three runs |
 | `unstable` | its reference solution passes only sometimes, or is known to: `pairbench/known_unstable.json` names such features with the evidence, and they stay out even if three runs happen to pass |
 | `passes without a solution` | its hidden tests do not fail three times out of three on the starting state |
+
+**Why a project with gigabytes of ignored files stays out.** Before a command or an edit, and at the end of a
+request, the tool takes a snapshot of the whole folder, ignored files included. Of the 20 projects this matters in
+one, `typst`, whose image holds 5408 MB of build output; the next one is `tiktoken` with 111 MB. In `typst` the
+snapshot after a build took 16 to 18 s (median) in every condition, but who waits for it differs. And only in
+`separate` two builds run at once on one machine: 47 s for one build, against 25 s in the other conditions. The times
+would show snapshots and builds, not the condition. `prepare` measures the size once for each image, stores it with
+the checks, and does not run the checks of such a project.
 
 On the starting state the tests of some features cannot even start, because they use what only the solution
 adds. That counts as failing, since the reference solution passes three times by the same path. The table
@@ -165,20 +184,21 @@ with a model:
   test of `chi` 56 "matched" the Go compiler by its shape alone. The same count found no feature that lost
   its cover (59 of 59 with all names changed).
 
-On 2026-12-23, with `agent-cli` 10.189.0+pt.16, 59 of the 77 features and 37 of the 50 pairs were usable:
+On 2026-12-23, with `agent-cli` 10.189.0+pt.26, 56 of the 77 features and 35 of the 50 pairs were usable:
 
 | left out | features | pairs |
 | --- | --- | --- |
+| `too many ignored files`: `typst` 6554 (1, 4, 5, 7, 8, 9) | 6 | 4 |
 | `answer readable`: `click` 2068 and 2800 feature 1 (in the tool's own `click`), `llama_index` 18813 feature 1 (in the installed package) | 3 | 4 |
-| `fails without a network`: `outlines` 1655 (6, 7, 10) and 1706 (4, 5, 6, 8), `tiktoken` 0 (2, 3, 6, 8, 9), `llama_index` 18813 (2, 5) | 14 | 8 |
-| `unstable`: `chi` 56 feature 1 (passed 2 of 3 times, and 10 of 10 later) | 1 | 1 |
+| `fails without a network`: `outlines` 1706 (4, 5, 6, 8), `tiktoken` 0 (2, 3, 6, 8, 9), `llama_index` 18813 (2, 5) | 11 | 6 |
+| `unstable`: `chi` 56 feature 1 (known; see `pairbench/known_unstable.json`) | 1 | 1 |
 
 `prepare` decides anew on every machine, so the numbers can differ a little.
 
 **Choosing pairs.** Candidates are tried in the order of the subset file. Each feature is tried
 alone; one that fails is dropped, one that passes is tried twice more and is solvable alone with at
 least 2 passes of 3. A pair is kept if both features are. If fewer than 6 of the 50 are left, `select` adds
-CooperBench's other pairs of the same features (up to 146 in all); they need no further runs. The rule is
+CooperBench's other pairs of the same features (101 in all with the features below); they need no further runs. The rule is
 fixed (`RULE` in
 `pairbench/plan.py`) and does not look at paired results: `select` refuses to run once there are
 any. The numbers tried, dropped and kept go into the list, which carries its own hash. `run` refuses
@@ -202,11 +222,23 @@ words (`RESOLVE` in `pairbench/settings.py`), if there is time left.
 **Scoring.** With CooperBench's own functions at the pinned commit, and without a network, like the
 rooms. Its test scripts, which stay as they are, first install packages that the images already have;
 `pip` and `uv` therefore work with what is there, and if they cannot, the tests run all the same. (The
-scripts of the 20 tasks use no other installers; `go` and `cargo` find their packages in the image.) **So a
-change that needs a new package fails, in every condition**; `evaluation.installs` shows it. Many scripts
+scripts of the 20 tasks use no other installers; `go` and `cargo` find their packages in the image.) If a step fails
+that works with the reference solution, the harness finds out why (`pairbench/builds.py`), in every condition alike:
+
+| why the step failed | counts as |
+| --- | --- |
+| the project does not build: the compiler stops, or `setup.py` does not run (`build failed`) | not passed. Without this rule the tests would run with the compiled files of the image, and pass |
+| a new package cannot be fetched (`package not there`) | what the tests say, without the package. The report counts these runs |
+| neither can be shown, for example if `setup.py` imports a package that is not there | harness error that names the step |
+
+Many scripts
 also delete the files that git ignores, such as a version file that the image's build made. Those come back
-as they were in the image, before the tests start; what a change or a test wrote there does not. A change is
-the difference between the working folder before and after, whatever the agent committed.
+as they were in the image, before the tests start; what a change or a test wrote there does not.
+
+**What belongs to a change:** what `git add -A` takes in, whatever the agent committed: every new, changed or deleted
+file, except those that the project's own ignore rules name. So a file that a person's agent leaves behind under
+a name that is not ignored, such as `c.out` from `go test -coverprofile`, is part of the change. If both leave one with the
+same name, that is a merge conflict, and only in `separate`, as with two people who use git.
 
 | outcome | scored by | counts as |
 | --- | --- | --- |
@@ -216,13 +248,18 @@ the difference between the working folder before and after, whatever the agent c
 | `separate`, merge `missing_input` (a change does not apply) | - | not passed |
 | evaluation error | again, up to 3 times, then a harness error | - |
 
-So the final code is scored in one way in all conditions. Only whether two changes merge is taken from
-`test_merged`; what it says about the tests is never used. After a failed merge it tests A's change alone
+So the final code is scored by one function, `test_solo`, in all conditions. This differs from CooperBench, which
+scores the work of two agents with `test_merged`: that function merges the two changes itself and tests the result.
+Here only whether two changes merge is taken from it; what it says about the tests is never used. After a failed merge it tests A's change alone
 against both features, and may call the pair passed. After a clean one it loses the content of binary
 files, so a change with a new picture would fail in `separate` alone. Where neither is the case, both
 ways agree (`tests/test_docker.py`). If no test result can be read, or the tests did not end in time, the
 reference solution is tested in the same way: if that fails too, it is an evaluation error, otherwise the
 change is to blame and the feature has failed. `tests[].state` says which kind of failure it was.
+
+**Shell commands in `parallel`.** The two turns overlap, but their shell commands do not: the tool gives a shell
+command an exclusive lock, so the other turn's command waits until it ends. This is how the tool works and not a rule of
+the harness. The report shows for each condition how often and how long turns waited for locks.
 
 **Verdict.** One condition passed more pairs than another only if each of its repetitions is above
 every repetition of the other. It was faster only if the median of each of its repetitions is below
@@ -238,6 +275,7 @@ appended to. `work/*/raw/` keeps each attempt's patch, test output, room log and
 | field | meaning |
 | --- | --- |
 | `passed`, `tests` | both features' tests pass on the final code; each feature's result, with `state`, `tests_passed` and `tests_failed` as read from the output |
+| `clock_ratio` | how fast the clock of all times ran during the run, against the clock of the hardware (1 is right) |
 | `b_off_s` | how much later (or earlier) than planned B's request came |
 | `model_failures`, `model_failure_count` | calls that failed at the model server: the last 20, and how many |
 | `a_finished_s`, `both_finished_s` | seconds from A's request; empty if something did not finish |
@@ -248,7 +286,7 @@ appended to. `work/*/raw/` keeps each attempt's patch, test output, room log and
 | `tokens` | as counted by the model server, over all calls; `unreported` calls came without a count |
 | `confirmations`, `questions` | what was asked and what was answered |
 | `concurrency` | refused writes, lock waits (the tool records them only in `parallel`) |
-| `evaluation` | how long scoring took and how many tries it needed; `timed_out`; `installs`: what `pip` or `uv` could not do, `usual` if that is so with the reference solution too |
+| `evaluation` | how long scoring took and how many tries it needed; `timed_out`; `installs`: what `pip` or `uv` could not do, `usual` if that is so with the reference solution too, otherwise `why` |
 | `commands` | per room: the complete command line of the tool |
 | `way_ms` | per room: what the way out of the room adds to a model call (median of 9 calls before the start) |
 | `parallel_seen` | per room: what the room itself reported; a room that works otherwise than its condition says is a harness error |
@@ -262,7 +300,7 @@ appended to. `work/*/raw/` keeps each attempt's patch, test output, room log and
 | `time_limit` | not finished in time. `detail` names confirmations nobody answered |
 | `step_limit` | the turn used up its model calls |
 | `tool_error` | the tool crashed, gave up, or ended without an answer |
-| `harness_error` | Docker, memory limit, model server or connection trouble; a wrong mode of the room; B's request more than 0.5 s off its time; the latest call failed at the server when the time limit came |
+| `harness_error` | Docker, memory limit, model server or connection trouble; a wrong mode of the room; B's request more than 0.5 s off its time; a clock that is off by more than 0.5 %; the latest call failed at the server when the time limit came |
 
 ## The address and the key
 
@@ -293,7 +331,13 @@ the time of a small call that the relay answers itself, before the run starts.
   `separate`; hence the resolving step. Keeping only features that one agent solves alone favours it.
 - The model may know the original projects from its training. This is the same in all conditions.
 - In `separate` each room has the limits of a shared room, so twice the memory and processors in all, as
-  two people with two machines would have. This favours `separate`.
+  two people with two machines would have. This favours `separate`. But both rooms are on one machine: each has its
+  own 4 processors (`--cpus`), while disk and memory bandwidth are shared, so work that is heavy on them is slower
+  there than it would be on two machines.
+- About 4 % of the runs are repeated because B's request was more than 0.5 s off its time (4 of 88 in a test with
+  other work on the machine, in every condition).
+- When pytest cannot load a plugin ("Error importing plugin"), the failure is labelled `no test result could be read`
+  and not `tests could not start`. The feature has failed either way.
 - Times include the model server's load at that moment; do not use the server for anything else meanwhile.
 - One harness at a time per machine if times matter.
 - If the model server caches whole answers, repetitions are not independent: switch that off.
@@ -306,6 +350,7 @@ ruff check . && mypy                                 # their versions and settin
 pytest                                               # no Docker, a minute
 PAIRBENCH_TOOL=/path/to/agent-cli pytest             # also a real room with a scripted model, three minutes
 PAIRBENCH_DOCKER_TESTS=1 PAIRBENCH_WHEEL=agent_cli-*.whl pytest tests/test_docker.py
+PAIRBENCH_DOCKER_TESTS=1 pytest tests/test_builds.py # changes that do not build, in three tasks of pillow
 ```
 
 Keep the folder for temporary files outside any folder that has a `.agent-cli` (such as a home
@@ -313,7 +358,7 @@ folder): the tool's code index belongs to the nearest one. The harness creates o
 
 The scripted model has to tell two turns apart that share one conversation. It reads *whose turn*
 from the tool's own list of open requests at the end of each call, and *how far* from a mark in
-each step's text that no other step has; it keeps no state. See `pairbench/inroom/mock_model.py`.
+each step's text that no other step has; it keeps no state. See `pairbench/mock_model.py`.
 
 ## Licence
 
