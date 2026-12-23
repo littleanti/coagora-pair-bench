@@ -66,6 +66,7 @@ def work(tmp_path, monkeypatch):
     now = iter(range(1_000_000))
     monkeypatch.setattr(clock, "read", lambda: ((n := next(now)) * state.speed, n, n % 2 * state.jump))
     monkeypatch.setattr(clock, "CHECK_S", 0)
+    monkeypatch.setattr(clock, "MOCK_CHECK_S", 0)
     monkeypatch.setattr(builds, "_why", lambda *a: state.why)
 
     def session(client, image, volume, settings, jobs, access, keep, as_scored):
@@ -225,6 +226,53 @@ def test_a_wrong_clock_stops_a_measurement_before_its_first_room(work, capsys, s
     assert call(work, "run", "--allow-few-pairs") == 2 and len(work.jobs) == before
 
 
+def test_a_command_that_is_refused_leaves_nothing_that_binds_the_next_one(work, capsys):
+    work.speed = 1.036
+    assert call(work, "pilot") == 2 and not (work.path / "pilot").exists()
+    work.speed = 1.0
+    assert call(work, "pilot", "--first", "2") == 2 and not (work.path / "pilot").exists()
+    assert call(work, "pilot", "--time-limit", "1800") == call(work, "select") == 0
+    work.speed = 1.036
+    assert call(work, "run", "--allow-few-pairs", "--time-limit", "1800") == 2 and not (work.path / "run").exists()
+    work.speed = 1.0
+    more = ["--allow-few-pairs", "--time-limit", "1800", "--repetitions", "1"]
+    assert call(work, "run", *more) == 0 and len(rows(work, "run")) == 3
+
+
+@pytest.mark.parametrize("used", ["", "results.jsonl", "raw"])
+def test_only_a_configuration_with_runs_binds_a_folder(work, capsys, used):
+    """Without any it was left behind by a command that was refused."""
+    left = work.path / "pilot" / "config.json"
+    store.write(left, {"options": "others"})
+    if used:
+        (left.parent / used).mkdir()
+    assert call(work, "pilot", "--limit", "1") == (2 if used else 0)
+    assert ("different settings" in capsys.readouterr().err) == bool(used)
+    assert (json.loads(left.read_text()) == {"options": "others"}) == bool(used)
+
+
+def test_the_report_does_not_mind_a_configuration_without_runs(work):
+    call(work, "pilot")
+    call(work, "select")
+    store.write(work.path / "run" / "config.json", {"pair_list": "an older one"})
+    assert call(work, "report") == 0
+    (work.path / "run" / "raw").mkdir()
+    assert call(work, "report") == 2
+
+
+def test_results_of_other_settings_are_refused_without_a_look_at_the_clock(work, monkeypatch, capsys):
+    looked: list[float] = []
+    monkeypatch.setattr(clock, "check", lambda seconds, say: looked.append(seconds) or "")
+    call(work, "pilot", "--limit", "1")
+    assert call(work, "pilot", "--time-limit", "1800") == 2 and len(looked) == 1
+    call(work, "pilot")
+    call(work, "select")
+    call(work, "run", "--allow-few-pairs", "--limit", "1")
+    assert len(looked) == 3
+    assert call(work, "run", "--allow-few-pairs", "--repetitions", "7") == 2 and len(looked) == 3
+    assert capsys.readouterr().err.count("were made with different settings") == 2
+
+
 def test_with_a_mock_a_wrong_clock_is_only_told(work, capsys):
     work.speed, work.jump = 1.036, 0.6
     assert call_mock(work, "pilot") == 0
@@ -270,6 +318,27 @@ def test_the_clocks_of_the_system_are_watched(monkeypatch):
     assert not watch._thread.is_alive()
 
 
+def test_the_speed_is_judged_by_the_clock_of_the_hardware(monkeypatch):
+    monkeypatch.setattr(clock.time, "clock_gettime", {time.CLOCK_MONOTONIC_RAW: 7.0}.__getitem__)
+    assert clock.read()[1] == 7.0
+
+
+@pytest.mark.parametrize("speed, says, until", [(1, "", 35), (1, "moved by 0.6 s in all", 30), (1.036, "ran 3.6% too fast", 10)])
+def test_the_first_look_is_longer_than_the_time_between_two_steps(monkeypatch, speed, says, until):
+    """The time of day is set back every 28.8 s; the look ends early once something is wrong."""
+    now, said = [0.0], []
+    monkeypatch.setattr(clock.time, "sleep", lambda seconds: now.append(now[-1] + seconds))
+
+    def read():
+        now.append(now[-1] + 1e-6)  # time never stands still
+        return now[-1] * speed, now[-1], -0.6 if "moved" in says and now[-1] > 28.8 else 0.0
+
+    monkeypatch.setattr(clock, "read", read)
+    wrong = clock.check(clock.CHECK_S, said.append)
+    assert wrong == (says and f"this machine's clock {says}") and now[-1] == pytest.approx(until, abs=0.1)
+    assert said == ["looking at this machine's clock for up to 35 s"]
+
+
 def test_a_project_with_too_many_ignored_files_is_left_out_without_checks(tmp_path, monkeypatch, capsys):
     """The size is measured once for an image; a size that is not known never counts as small."""
     tasks, sizes, measured, checked = ["a_task/task1", "b_task/task2"], {"a": 1025, "b": 1024}, [], []
@@ -289,7 +358,7 @@ def test_a_project_with_too_many_ignored_files_is_left_out_without_checks(tmp_pa
     seen = {str(f): {"installs": [], "with_solution": [], "on_the_starting_state": [run]} for f in (1, 2)}
     monkeypatch.setattr(hiding, "check", lambda *a: checked.append(a[5].id) or {"left_out": [], "seen": seen})
     monkeypatch.setattr(hiding, "in_words", lambda what: "")
-    monkeypatch.setattr(clock, "check", lambda seconds: "")
+    monkeypatch.setattr(clock, "check", lambda seconds, say: "")
     monkeypatch.setattr(clock, "trouble", lambda seen: "")
     command = ["prepare", "--work", str(tmp_path), "--wheel", "w"]
     for task in tasks:
@@ -332,7 +401,7 @@ def test_checks_are_done_again_when_anything_changes(tmp_path, monkeypatch):
     asked = []
     monkeypatch.setattr(hiding, "check", lambda *a: asked.append(a[6]) or {"left_out": [], "seen": {}})
     (tmp_path / "cooperbench/dataset" / TASK).mkdir(parents=True)
-    monkeypatch.setattr(clock, "check", lambda seconds: "")
+    monkeypatch.setattr(clock, "check", lambda seconds, say: "")
     monkeypatch.setattr(clock, "trouble", lambda seen: "")
     args = types.SimpleNamespace(work=tmp_path)
 
@@ -383,7 +452,7 @@ def test_with_a_wrong_clock_prepare_keeps_what_it_has_and_checks_nothing_new(tmp
     check(TASK)
     before = (tmp_path / "checks.json").read_bytes()
     looked = []
-    monkeypatch.setattr(clock, "check", lambda seconds: looked.append(seconds) or "this machine's clock ran 3.6% too fast")
+    monkeypatch.setattr(clock, "check", lambda seconds, say: looked.append(seconds) or "this machine's clock ran 3.6% too fast")
     check(TASK)  # stored: it does not matter what the clock does
     assert asked == [TASK] * 2 and not looked
     with pytest.raises(UsageError, match="ran 3.6% too fast just now.*systemd-timesyncd"):

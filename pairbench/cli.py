@@ -157,7 +157,7 @@ def _checked(args, client, tools: dict, image: dict, name: str, task: str, pairs
     key = digest([image["id"], tool["wheel_sha256"], tool["packages"], sorted(features), code])
     if key not in known:
         # Some hidden tests wait for something to expire; with a clock that jumps they fail now and then.
-        if wrong := clock.check(clock.CHECK_S):
+        if wrong := clock.check(clock.CHECK_S, lambda t: print(t, flush=True)):
             raise UsageError(f"{wrong} just now, so tests can fail that are right. {clock.ADVICE}")
         settings = Settings(model_profile=MOCK_PROFILE, work_id=work_id(args.work))
         dataset = args.work / "cooperbench" / "dataset"
@@ -240,6 +240,7 @@ def pilot(args) -> None:
         limit = args.limit
         if plan.pilot_next(features, rows):
             lab.check_clock()
+        lab.bind()
         while following := plan.pilot_next(features, rows):
             task, feature, n = following
             least, most = plan.pilot_left(features, rows)
@@ -334,6 +335,7 @@ def run(args) -> None:
             print(f"{condition}: {' '.join(make_job(lab.settings, lab.label, [], condition)['room_cmd'])}")
         if todo:
             lab.check_clock()
+        lab.bind()
         count, complete = lab.work_through(todo, args.limit)
         if complete:
             print("all runs done; next: pairbench report")
@@ -353,7 +355,7 @@ def make_report(args) -> None:
     fixed = {"pair_list": frozen["sha256"], "b_delay_s": frozen["b_delay_s"]}
     config = {**frozen["pilot"], **fixed, "repetitions": report.MIN_REPETITIONS}
     rows: list[dict] = []
-    if (folder / "run" / "config.json").is_file():
+    if runner.bound(folder / "run"):
         config = runner.read_config(folder / "run")
         rows, _ = store.read(folder / "run" / "results.jsonl")
         report.check_rows(rows, digest(config))

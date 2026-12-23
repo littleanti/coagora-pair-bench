@@ -87,12 +87,15 @@ class Lab:
     failures_in_a_row: int = 0
 
     def open(self) -> list[dict]:
-        """Bind the folder to this configuration, or refuse; returns the rows so far."""
-        path = self.folder / "config.json"
-        if not path.exists():
-            store.write(path, self.config)
-        check_same(read_config(self.folder), self.config, f"results in {self.folder}")
+        """The rows so far, or a refusal if they were made with another configuration. Writes nothing."""
+        if bound(self.folder):
+            check_same(read_config(self.folder), self.config, f"results in {self.folder}")
         return self.rows()
+
+    def bind(self) -> None:
+        """Bind the folder to this configuration. Last before the first run, when nothing refuses any more."""
+        if not bound(self.folder):
+            store.write(self.folder / "config.json", self.config, new=False)
 
     def rows(self) -> list[dict]:
         rows, broken = store.read(self.folder / "results.jsonl")
@@ -102,7 +105,7 @@ class Lab:
 
     def check_clock(self) -> None:
         """Before the first run. A mock measures nothing, so there it is only said."""
-        wrong = clock.check(clock.CHECK_S / 10 if self.mock else clock.CHECK_S)
+        wrong = clock.check(clock.MOCK_CHECK_S if self.mock else clock.CHECK_S, self.say)
         if wrong and not self.mock:
             raise UsageError(f"{wrong} just now, so the results would be wrong. {clock.ADVICE}")
         if wrong:
@@ -331,6 +334,11 @@ def make_config(prepared: dict, settings: Settings, label: str, mock: str, **mor
         "mock": mock,
         **more,
     }
+
+
+def bound(folder: Path) -> bool:
+    """Whether the folder's configuration has been used; one without any run binds nothing."""
+    return (folder / "config.json").is_file() and any((folder / name).exists() for name in ("results.jsonl", "raw"))
 
 
 def read_config(folder: Path) -> dict:

@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Callable
 
 #: So much may the speed differ from the hardware's, and so far may the time of day move in all.
 SPEED_TOLERANCE, JUMP_TOLERANCE_S = 0.005, 0.1
-CHECK_S = 10.0
+#: So long is the look before the first run. In WSL the time of day was set back every 29 s.
+CHECK_S, MOCK_CHECK_S = 35.0, 1.0
 ADVICE = (
     "In WSL two services can fight over the clock. Run 'sudo systemctl disable --now systemd-timesyncd', "
     "then 'wsl --shutdown' in Windows, and start the command again."
@@ -68,8 +70,12 @@ def trouble(seen: dict) -> str:
     return f"this machine's clock {' and '.join(found)}" if found else ""
 
 
-def check(seconds: float) -> str:
-    """Watch for so long; what is wrong now, or nothing."""
+def check(seconds: float, say: Callable[[str], None]) -> str:
+    """Watch for so long, or until something is wrong; what is wrong, or nothing."""
+    say(f"looking at this machine's clock for up to {seconds:.0f} s")
     with Watch() as watch:
-        time.sleep(seconds)
-        return trouble(watch.seen())
+        for wait in [10.0] * int(seconds // 10) + [seconds % 10]:  # the speed needs some seconds to be judged
+            time.sleep(wait)
+            if wrong := trouble(watch.seen()):
+                break
+        return wrong

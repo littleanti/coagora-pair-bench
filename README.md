@@ -48,8 +48,9 @@ same, the same command goes on where it was.
 **The clock.** All times come from a clock whose speed the system adjusts. In WSL, two services can fight over it: on
 the computer this was written on it ran about 4 % fast, and the time of day was set back by more than half a second
 twice in 29 seconds. The first makes all times wrong; the second can fail a hidden test that waits for something to
-expire. So `pilot` and `run` first watch the clock for ten seconds. They refuse to start if its speed differs from that
-of the hardware's clock by more than 0.5 %, or if the time of day moves by more than 0.1 s. What helps there is
+expire. So `pilot` and `run` first watch the clock for 35 seconds, which is longer than those 29. They refuse to start
+if its speed differs from that of the hardware's clock by more than 0.5 %, or if the time of day moves by more than
+0.1 s, and leave nothing in the work folder that binds the next command. What helps there is
 `sudo systemctl disable --now systemd-timesyncd` in WSL, and then `wsl --shutdown` in Windows. The same is watched
 during every run, scoring included: a run in which it happens is repeated. The report shows the largest values. A
 longer run is more likely to contain a jump, so with a bad clock a slower condition would lose more runs; the report
@@ -71,8 +72,13 @@ The harness itself talks to the model server, so the address is the one that wor
 `profile.json` describes the model to the tool (an entry of its `models.json`), for example
 
 ```json
-{"provider": "openai", "dialect": "json_fc", "context_window": 131072, "max_output_tokens": 8192, "supports_thinking": true}
+{"provider": "openai", "dialect": "json_fc", "context_window": 131072, "max_output_tokens": 8192,
+ "supports_thinking": true, "supports_grammar": true}
 ```
+
+`supports_grammar` says that the server can hold the model's output to a grammar (`guided_grammar`). Without this key
+the tool never uses one, even if the server could; write `false` if it cannot. `supports_thinking` says only that the
+model can think: the tool leaves it off unless `pilot` and `run` get `--tool-arg=--thinking=on`.
 
 ```sh
 M="--model-label my-model --model-profile profile.json"
@@ -103,7 +109,9 @@ are tried. If more pairs are left than there is time for, `select --pairs N` kee
 repositories.
 
 For disk space, compare `docker system df` before and after `prepare --task <one task>` and
-multiply by the number of tasks (an upper bound: tasks of one repository share layers).
+multiply by the number of tasks (an upper bound: tasks of one repository share layers). With `--task` all pairs of
+the task are candidates, not only those of the subset. So its checks cover more features and are stored apart:
+`prepare --task` does not find the checks of the whole list, nor the other way round.
 
 `--mock reference` (also `stubborn`, `nothing`, `hang`, `crash`) replaces the model by a script and needs no
 model server. It checks the harness; its results go to `work/mock/` and their report carries a banner.
@@ -220,6 +228,13 @@ On 2026-12-23, with `agent-cli` 10.189.0+pt.26, 56 of the 77 features and 35 of 
 | `unstable`: `chi` 56 feature 1 (known; see `pairbench/known_unstable.json`) | 1 | 1 |
 
 `prepare` decides anew on every machine, so the numbers can differ a little.
+
+The checks behind these numbers were made before `prepare` watched the clock, on the computer with the wrong clock
+described above. Later, the reference solutions of the 54 features in the 35 pairs were run 20 more times each, 1080
+runs in all. None failed except that of `dspy` 8394 feature 3, in 2 of 20. Its tests wait 1.1 s for an entry to expire
+that lasts 1 s by the time of day. In 150 further runs with the time of day written down they failed 19 times, always
+when less than 1 s had passed by it, and never otherwise. So the feature stays in the list. Only the runs with the
+solution were repeated, not those on the starting state.
 
 **Choosing pairs.** Candidates are tried in the order of the subset file. Each feature is tried
 alone; one that fails is dropped, one that passes is tried twice more and is solvable alone with at
