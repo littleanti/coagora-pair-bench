@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from pairbench import builds, collect, containers, evaluate, mock_model, store
+from pairbench import builds, clock, collect, containers, evaluate, mock_model, store
 from pairbench.inroom.driver import FINISHED, HARNESS_ERROR
 from pairbench.settings import RESOLVE, SEPARATE, Settings, UsageError, digest, make_job
 from pairbench.upstream import Task
@@ -29,28 +29,6 @@ MOCKS = ("reference", "stubborn", "nothing", "hang", "crash")
 GIVE_UP_AFTER = 3
 #: How far the time between the two requests may be off.
 DELAY_TOLERANCE_S = 0.5
-#: All times come from a clock that the system adjusts. So much may its speed differ from the hardware's.
-CLOCK_TOLERANCE = 0.005
-CLOCK_CHECK_S = 10.0
-CLOCK_ADVICE = (
-    "In WSL two services can fight over the clock. Run 'sudo systemctl disable --now systemd-timesyncd', "
-    "then 'wsl --shutdown' in Windows, and start the command again."
-)
-
-
-def clocks() -> tuple[float, float]:
-    """The clock that all times come from, and the hardware's, which nothing adjusts."""
-    return time.monotonic(), time.clock_gettime(time.CLOCK_MONOTONIC_RAW)
-
-
-def clock_ratio(begin: tuple[float, float]) -> float:
-    """How fast the first has run against the second since ``begin``."""
-    now = clocks()
-    return round((now[0] - begin[0]) / (now[1] - begin[1]), 5)
-
-
-def _off(ratio: float) -> str:
-    return f"{abs(ratio - 1):.1%} too {'fast' if ratio > 1 else 'slow'}"
 
 
 def _shell(command: str) -> dict:
@@ -124,15 +102,13 @@ class Lab:
 
     def check_clock(self) -> None:
         """Before the first run. A mock measures nothing, so there it is only said."""
-        begin = clocks()
-        time.sleep(CLOCK_CHECK_S / 10 if self.mock else CLOCK_CHECK_S)
-        ratio = clock_ratio(begin)
-        if abs(ratio - 1) <= CLOCK_TOLERANCE:
-            return
-        text = f"this machine's clock runs {_off(ratio)}, so all times would be wrong. {CLOCK_ADVICE}"
-        if not self.mock:
-            raise UsageError(text)
-        self.say(f"warning: {text}")
+        with clock.Watch() as watch:
+            time.sleep(clock.CHECK_S / 10 if self.mock else clock.CHECK_S)
+            wrong = clock.trouble(watch.seen())
+        if wrong and not self.mock:
+            raise UsageError(f"{wrong} just now, so the results would be wrong. {clock.ADVICE}")
+        if wrong:
+            self.say(f"warning: {wrong} just now. {clock.ADVICE}")
 
     # ------------------------------------------------------------------ one run
 
@@ -154,15 +130,20 @@ class Lab:
             "harness_error": "",
         }
         started = time.monotonic()
-        try:
-            self._run(row, folder, Task(self.dataset, task_id), features, condition)
-        except (containers.RoomError, evaluate.EvaluationError) as e:
-            row["harness_error"] = str(e)
+        with clock.Watch() as watch:
+            try:
+                self._run(row, folder, Task(self.dataset, task_id), features, condition, watch)
+            except (containers.RoomError, evaluate.EvaluationError) as e:
+                row["harness_error"] = str(e)
+            row.update(watch.seen())  # with the scoring: a hidden test can depend on the time of day
+        if not self.mock and not row["harness_error"]:
+            row["harness_error"] = clock.trouble(row)
         row["wall_s"] = round(time.monotonic() - started, 1)
         store.append(self.folder / "results.jsonl", row)
         return row
 
-    def _run(self, row: dict, folder: Path, task: Task, features: list[int], condition: str) -> None:
+    def _run(self, row: dict, folder: Path, task: Task, features: list[int], condition: str,
+             watch: clock.Watch) -> None:  # fmt: skip
         image = self.prepared["images"].get(task.image)
         if image is None:
             raise UsageError(f"{task.id} is not prepared: run 'pairbench prepare' for it")
@@ -181,15 +162,12 @@ class Lab:
             person["name"]: mock_steps(self.mock, task, feature)
             for person, feature in zip((p for j in jobs for p in j["people"]), features, strict=True)
         }
-        begin = clocks()
-        try:
-            with self._model(steps, task) as access:
-                done = containers.session(
-                    self.client, image["id"], volume, self.settings, jobs, access, keep,
-                    evaluate.as_scored if condition == SEPARATE else None,
-                )  # fmt: skip
-        finally:
-            row["clock_ratio"] = clock_ratio(begin)
+        with self._model(steps, task) as access:
+            done = containers.session(
+                self.client, image["id"], volume, self.settings, jobs, access, keep,
+                evaluate.as_scored if condition == SEPARATE else None,
+            )  # fmt: skip
+        row.update(watch.seen())
         describe(row, folder, features, done, delays[1])
         if row["harness_error"]:
             return
@@ -300,8 +278,7 @@ def describe(
         row["b_off_s"] = round(sent["B"] - sent["A"] - b_delay_s, 3)
         if abs(row["b_off_s"]) > DELAY_TOLERANCE_S:
             trouble.append(f"B's request came {sent['B'] - sent['A']:.1f} s after A's, not {b_delay_s:g} s")
-    if abs(row["clock_ratio"] - 1) > CLOCK_TOLERANCE and not row["mock"]:
-        trouble.append(f"this machine's clock ran {_off(row['clock_ratio'])}")
+    trouble.append("" if row["mock"] else clock.trouble(row))
     further = results[-1]["further"].get("B")
     trouble += [further["detail"]] if further and further["stop_reason"] == HARNESS_ERROR else []
     row["harness_error"] = "; ".join(dict.fromkeys(t for t in trouble if t))

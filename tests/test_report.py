@@ -34,7 +34,7 @@ def result(key: tuple, passed: bool, seconds: float | None = 100.0, error: str =
         "people": {"A": person, "B": person}, "both_finished_s": seconds, "a_finished_s": 40.0,
         "overlap": a == 1, "b_joined_a_turn": condition == "serial", "confirmations": [],
         "questions": [], "config": digest(CONFIG), "harness": "h",
-        "b_off_s": -0.02, "clock_ratio": 1.0004, "model_failure_count": 3 if separate else 0,
+        "b_off_s": -0.02, "clock_ratio": 1.0004, "clock_jump_s": 0.01, "model_failure_count": 3 if separate else 0,
         "merge": merge if separate else None, "resolution": person if separate else None,
         "evaluation": {"timed_out": condition == "parallel" and a == 1,
                        "installs": [{"what": "x", "usual": condition == "serial",
@@ -153,15 +153,15 @@ def test_what_must_be_alike_is_shown_for_every_condition():
     """Failures of the model server, in counted and in discarded attempts, and B's time."""
     data = rows(WINS)
     last = next(r for r in data if r["condition"] == "parallel")
-    last["b_off_s"], last["clock_ratio"] = -0.42, 0.9958
+    last["b_off_s"], last["clock_ratio"], last["clock_jump_s"] = -0.42, 0.9958, 0.09
     lost = result(tuple(last["key"][1:]), False, error="model server: HTTP 429, still at the time limit")
     lost["model_failure_count"], lost["b_off_s"] = 7, 9.0
     gone = result(tuple(last["key"][1:]), False, error="docker: gone")
     del gone["b_off_s"], gone["model_failure_count"]  # ended before anything was read from the room
     text = build([*data, lost, gone])
-    assert "| separate | 30 of 30 | 90 | 0 of 0 | 0 | 0.02 | 0.02 | 0.04% |" in text
-    assert "| serial | 0 of 30 | 0 | 0 of 0 | 0 | 0.02 | 0.02 | 0.04% |" in text
-    assert "| parallel | 0 of 30 | 0 | 1 of 2 | 7 | 0.02 | 0.42 | 0.42% |" in text  # B's time: counted runs only
+    assert "| separate | 30 of 30 | 90 | 0 of 0 | 0 | 0.02 | 0.02 | 0.04% | 0.01 |" in text
+    assert "| serial | 0 of 30 | 0 | 0 of 0 | 0 | 0.02 | 0.02 | 0.04% | 0.01 |" in text
+    assert "| parallel | 0 of 30 | 0 | 1 of 2 | 7 | 0.02 | 0.42 | 0.42% | 0.09 |" in text  # B's time: counted runs only
 
 
 def test_a_step_limit_is_told_with_its_effect():

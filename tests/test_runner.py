@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import types
 from collections import Counter
 from pathlib import Path
@@ -13,7 +14,7 @@ from pathlib import Path
 import pytest
 import requests
 
-from pairbench import builds, cli, collect, containers, evaluate, hiding, mock_model, plan, runner, store, testoutput, upstream
+from pairbench import builds, cli, clock, collect, containers, evaluate, hiding, mock_model, plan, runner, store, testoutput, upstream
 from pairbench.inroom import scan
 from pairbench.relay import Relay, RelayError
 from pairbench.settings import (
@@ -61,10 +62,10 @@ def work(tmp_path, monkeypatch):
     (tmp_path / "cooperbench/dataset/lib_task/task1/combined.patch").write_text("patch")
     (tmp_path / "prepared.json").write_text(json.dumps(PREPARED))
     state = types.SimpleNamespace(path=tmp_path, errors=[], jobs=[], passed=True, merge="clean", scored="clean", late=1,
-                                  first=0.5, takes=10, further="finished", clock=1.0, why=builds.PACKAGE)  # A sends half a second after the common start
+                                  first=0.5, takes=10, further="finished", speed=1.0, jump=0.0, why=builds.PACKAGE)  # A sends half a second after the common start
     now = iter(range(1_000_000))
-    monkeypatch.setattr(runner, "clocks", lambda: ((n := next(now)) * state.clock, n))
-    monkeypatch.setattr(runner, "CLOCK_CHECK_S", 0)
+    monkeypatch.setattr(clock, "read", lambda: ((n := next(now)) * state.speed, n, n % 2 * state.jump))
+    monkeypatch.setattr(clock, "CHECK_S", 0)
     monkeypatch.setattr(builds, "_why", lambda *a: state.why)
 
     def session(client, image, volume, settings, jobs, access, keep, as_scored):
@@ -206,36 +207,67 @@ def test_a_request_of_b_that_is_off_its_time_is_a_harness_error(work, late, off)
     assert row["b_off_s"] == pytest.approx(4 * (late - 1), abs=0.001)
 
 
-@pytest.mark.parametrize("clock, says", [(1.036, "3.6% too fast"), (0.99, "1.0% too slow")])
-def test_a_clock_that_runs_wrong_stops_a_measurement_before_its_first_room(work, capsys, clock, says):
-    work.clock = clock
+WRONG = [(1.036, 0, "ran 3.6% too fast"), (0.994, 0, "ran 0.6% too slow"), (1, 0.6, "jumped by 0.6 s"),
+         (1.036, 1.23, "ran 3.6% too fast and jumped by 1.2 s")]  # fmt: skip
+
+
+@pytest.mark.parametrize("speed, jump, says", WRONG)
+def test_a_wrong_clock_stops_a_measurement_before_its_first_room(work, capsys, speed, jump, says):
+    work.speed, work.jump = speed, jump
     assert call(work, "pilot") == 2 and not work.jobs
     printed = "".join(capsys.readouterr())
     assert says in printed and "systemctl disable --now systemd-timesyncd" in printed and "wsl --shutdown" in printed
-    work.clock = 1.004
-    assert call(work, "pilot") == call(work, "select") == 0 and rows(work, "pilot")[0]["clock_ratio"] == 1.004
-    work.clock, before = clock, len(work.jobs)
+    work.speed, work.jump = 1.004, 0.09
+    assert call(work, "pilot") == call(work, "select") == 0
+    first = rows(work, "pilot")[0]
+    assert (first["clock_ratio"], first["clock_jump_s"], first["harness_error"]) == (1.004, 0.09, "")
+    work.speed, work.jump, before = speed, jump, len(work.jobs)
     assert call(work, "run", "--allow-few-pairs") == 2 and len(work.jobs) == before
 
 
 def test_with_a_mock_a_wrong_clock_is_only_told(work, capsys):
-    work.clock = 1.036
+    work.speed, work.jump = 1.036, 0.6
     assert call_mock(work, "pilot") == 0
-    assert "warning: this machine's clock runs 3.6% too fast" in capsys.readouterr().out
+    assert "warning: this machine's clock ran 3.6% too fast and jumped by 0.6 s" in capsys.readouterr().out
     first = store.read(work.path / "mock/nothing/pilot/results.jsonl")[0][0]
-    assert first["clock_ratio"] == 1.036 and not first["harness_error"]
+    assert (first["clock_ratio"], first["clock_jump_s"], first["harness_error"]) == (1.036, 0.6, "")
 
 
-def test_a_clock_that_goes_wrong_during_a_run_is_a_harness_error(work, monkeypatch):
+@pytest.mark.parametrize("speed, jump, says", WRONG)
+def test_a_clock_that_goes_wrong_during_a_run_is_a_harness_error(work, monkeypatch, speed, jump, says):
     monkeypatch.setattr(runner.Lab, "check_clock", lambda self: None)
-    work.clock = 1.006
+    work.speed, work.jump = speed, jump
     assert call(work, "pilot") == 2  # gives up after three in a row
-    assert [r["harness_error"] for r in rows(work, "pilot")] == ["this machine's clock ran 0.6% too fast"] * 3
+    assert [(r["harness_error"], "passed" in r) for r in rows(work, "pilot")] == [(f"this machine's clock {says}", False)] * 3
 
 
-def test_the_clocks_are_the_ones_of_the_system():
-    begin = runner.clocks()
-    assert 0.5 < runner.clock_ratio((begin[0] - 100, begin[1] - 100)) < 1.5
+def test_a_clock_that_jumps_while_the_tests_run_is_a_harness_error(work, monkeypatch):
+    """Hidden tests can depend on the time of day."""
+    score, ahead = evaluate.score, [0.0]
+
+    def score_and_jump(*args):
+        ahead[0] -= 0.11
+        return score(*args)
+
+    monkeypatch.setattr(evaluate, "score", score_and_jump)
+    monkeypatch.setattr(clock, "read", lambda: ((now := time.monotonic()), now, ahead[0]))
+    assert call(work, "pilot", "--limit", "1") == 0
+    (row,) = rows(work, "pilot")
+    assert row["passed"] and row["harness_error"] == "this machine's clock jumped by 0.1 s"
+    assert call(work, "pilot", "--limit", "1") == 0 and len(rows(work, "pilot")) == 2
+
+
+def test_the_clocks_of_the_system_are_watched(monkeypatch):
+    with clock.Watch() as watch:
+        time.sleep(0.5)
+        real = watch.seen()
+        assert 0.8 < real["clock_ratio"] < 1.2 and real["clock_jump_s"] >= 0
+        day = time.time
+        monkeypatch.setattr(clock.time, "time", lambda: day() - 5)
+        time.sleep(0.5)  # nobody asks meanwhile
+        monkeypatch.setattr(clock.time, "time", day)
+        assert watch.seen()["clock_jump_s"] == pytest.approx(5, abs=1.5)
+    assert not watch._thread.is_alive()
 
 
 def test_a_project_with_too_many_ignored_files_is_left_out_without_checks(tmp_path, monkeypatch, capsys):

@@ -33,11 +33,13 @@ In WSL: keep a terminal window open while a command runs, because Windows ends W
 `--work` a folder in the home folder and not in `/tmp`, which may be emptied at a restart. If WSL ended all the
 same, the same command goes on where it was.
 
-**The clock.** All times come from a clock that the system adjusts. In WSL, two services can fight over it: on
-the computer this was written on it ran 3.6 % fast. So `pilot` and `run` first compare it for ten seconds with the
-clock of the hardware, and refuse to start if it is off by more than 0.5 %. What helps there is
-`sudo systemctl disable --now systemd-timesyncd` in WSL, and then `wsl --shutdown` in Windows. The clock is compared
-during every run too: if it is off by more than 0.5 %, the run is repeated. The report shows the largest deviation.
+**The clock.** All times come from a clock whose speed the system adjusts. In WSL, two services can fight over it: on
+the computer this was written on it ran about 4 % fast, and the time of day was set back by more than half a second
+twice in 29 seconds. The first makes all times wrong; the second can fail a hidden test that waits for something to
+expire. So `pilot` and `run` first watch the clock for ten seconds. They refuse to start if its speed differs from that
+of the hardware's clock by more than 0.5 %, or if the time of day jumps by more than 0.1 s. What helps there is
+`sudo systemctl disable --now systemd-timesyncd` in WSL, and then `wsl --shutdown` in Windows. The same is watched
+during every run, scoring included: a run in which it happens is repeated. The report shows the largest values.
 
 ## Measuring
 
@@ -140,6 +142,11 @@ snapshot after a build took 16 to 18 s (median) in every condition, but who wait
 `separate` two builds run at once on one machine: 47 s for one build, against 25 s in the other conditions. The times
 would show snapshots and builds, not the condition. `prepare` measures the size once for each image, stores it with
 the checks, and does not run the checks of such a project.
+
+This rule was made on 2026-12-23, before any run with a model but after scripted runs of `typst` had shown its times
+in each condition (medians of 3 runs each): both requests were finished about 10 s earlier in `separate` than in
+`parallel`, and A's request was finished first in `parallel`. So the rule takes out a task that may have favoured
+`separate`.
 
 On the starting state the tests of some features cannot even start, because they use what only the solution
 adds. That counts as failing, since the reference solution passes three times by the same path. The table
@@ -275,7 +282,7 @@ appended to. `work/*/raw/` keeps each attempt's patch, test output, room log and
 | field | meaning |
 | --- | --- |
 | `passed`, `tests` | both features' tests pass on the final code; each feature's result, with `state`, `tests_passed` and `tests_failed` as read from the output |
-| `clock_ratio` | how fast the clock of all times ran during the run, against the clock of the hardware (1 is right) |
+| `clock_ratio`, `clock_jump_s` | how fast the clock of all times ran, against the clock of the hardware (1 is right), and how far the time of day jumped, from the start of the run to the end of its scoring |
 | `b_off_s` | how much later (or earlier) than planned B's request came |
 | `model_failures`, `model_failure_count` | calls that failed at the model server: the last 20, and how many |
 | `a_finished_s`, `both_finished_s` | seconds from A's request; empty if something did not finish |
@@ -300,7 +307,7 @@ appended to. `work/*/raw/` keeps each attempt's patch, test output, room log and
 | `time_limit` | not finished in time. `detail` names confirmations nobody answered |
 | `step_limit` | the turn used up its model calls |
 | `tool_error` | the tool crashed, gave up, or ended without an answer |
-| `harness_error` | Docker, memory limit, model server or connection trouble; a wrong mode of the room; B's request more than 0.5 s off its time; a clock that is off by more than 0.5 %; the latest call failed at the server when the time limit came |
+| `harness_error` | Docker, memory limit, model server or connection trouble; a wrong mode of the room; B's request more than 0.5 s off its time; a wrong clock (see above); the latest call failed at the server when the time limit came |
 
 ## The address and the key
 
