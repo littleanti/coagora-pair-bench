@@ -1,0 +1,582 @@
+{
+ "asked_for": null,
+ "b_delay_s": 40.0,
+ "pairs": [
+  {
+   "features": [
+    6,
+    7
+   ],
+   "task": "dottxt_ai_outlines_task/task1655"
+  },
+  {
+   "features": [
+    7,
+    10
+   ],
+   "task": "dottxt_ai_outlines_task/task1655"
+  },
+  {
+   "features": [
+    3,
+    5
+   ],
+   "task": "dspy_task/task8394"
+  },
+  {
+   "features": [
+    1,
+    2
+   ],
+   "task": "go_chi_task/task26"
+  },
+  {
+   "features": [
+    2,
+    4
+   ],
+   "task": "huggingface_datasets_task/task3997"
+  },
+  {
+   "features": [
+    4,
+    6
+   ],
+   "task": "huggingface_datasets_task/task6252"
+  },
+  {
+   "features": [
+    2,
+    10
+   ],
+   "task": "pallets_click_task/task2068"
+  },
+  {
+   "features": [
+    2,
+    7
+   ],
+   "task": "pallets_click_task/task2800"
+  },
+  {
+   "features": [
+    6,
+    7
+   ],
+   "task": "pallets_click_task/task2800"
+  },
+  {
+   "features": [
+    2,
+    3
+   ],
+   "task": "pallets_jinja_task/task1465"
+  },
+  {
+   "features": [
+    2,
+    6
+   ],
+   "task": "pallets_jinja_task/task1465"
+  },
+  {
+   "features": [
+    4,
+    8
+   ],
+   "task": "pallets_jinja_task/task1559"
+  },
+  {
+   "features": [
+    4,
+    10
+   ],
+   "task": "pallets_jinja_task/task1559"
+  },
+  {
+   "features": [
+    6,
+    9
+   ],
+   "task": "pallets_jinja_task/task1559"
+  },
+  {
+   "features": [
+    1,
+    6
+   ],
+   "task": "pallets_jinja_task/task1621"
+  },
+  {
+   "features": [
+    2,
+    9
+   ],
+   "task": "pallets_jinja_task/task1621"
+  },
+  {
+   "features": [
+    3,
+    5
+   ],
+   "task": "pallets_jinja_task/task1621"
+  },
+  {
+   "features": [
+    4,
+    5
+   ],
+   "task": "pallets_jinja_task/task1621"
+  },
+  {
+   "features": [
+    6,
+    7
+   ],
+   "task": "pallets_jinja_task/task1621"
+  },
+  {
+   "features": [
+    2,
+    3
+   ],
+   "task": "pillow_task/task25"
+  },
+  {
+   "features": [
+    1,
+    5
+   ],
+   "task": "pillow_task/task68"
+  },
+  {
+   "features": [
+    2,
+    3
+   ],
+   "task": "pillow_task/task290"
+  },
+  {
+   "features": [
+    3,
+    5
+   ],
+   "task": "pillow_task/task290"
+  }
+ ],
+ "pilot": {
+  "cooperbench": "5dc92519f5970f441063af6370fd46c52fc7cb6f",
+  "mock": "",
+  "model": "glm-5.3-flash",
+  "options": {
+   "answer_delay_s": 2.0,
+   "confirm_answer": "approve",
+   "cpus": 4.0,
+   "eval_timeout_s": 1800,
+   "largest_ignored_mb": 1024,
+   "memory": "4g",
+   "model_profile": {
+    "context_window": 1048576,
+    "dialect": "glm_argkey",
+    "max_output_tokens": 262144,
+    "provider": "openai",
+    "supports_grammar": true,
+    "supports_thinking": true,
+    "supports_vision": true
+   },
+   "names": {
+    "A": "alder",
+    "B": "birch"
+   },
+   "question_answer": "Please use your own judgement and go on. I have nothing to add to my request.",
+   "request": "Please implement the feature described below in this repository.\n\n{feature}",
+   "resolve": "Another change to this repository was just merged into this working copy with git, and the merge stopped with conflicts. Please resolve all conflicts so that both features are kept: the one you implemented and the one from the other change. Leave the result in the working copy.",
+   "step_limit": 0,
+   "time_limit_s": 3600.0,
+   "tool_args": []
+  },
+  "tool": {
+   "packages": {
+    "glibc": [
+     "agent_cli-10.189.0+pt.26",
+     "annotated_doc-0.0.7",
+     "annotated_types-0.8.0",
+     "anyio-4.16.0",
+     "attrs-26.1.0",
+     "certifi-2026.11.20",
+     "cffi-2.1.1",
+     "charset_normalizer-3.5.3",
+     "click-8.5.1",
+     "cryptography-51.0.1",
+     "fastapi-0.168.4",
+     "h11-0.16.0",
+     "httpcore2-2.18.1",
+     "httptools-0.9.0",
+     "httpx2-2.18.1",
+     "idna-3.22",
+     "jsonschema-4.26.0",
+     "jsonschema_specifications-2025.9.1",
+     "markdown_it_py-4.4.0",
+     "mcp-2.4.0",
+     "mcp_types-2.4.0",
+     "mdurl-0.1.2",
+     "opentelemetry_api-1.46.2",
+     "pycparser-3.12",
+     "pydantic-2.14.4",
+     "pydantic_core-2.50.5",
+     "pygments-2.21.0",
+     "pyjwt-2.15.1",
+     "pysqlite3_binary-0.5.4.post2",
+     "python_dotenv-1.2.4",
+     "python_multipart-0.0.37",
+     "pyyaml-6.0.5",
+     "referencing-0.37.0",
+     "requests-2.34.2",
+     "rich-15.0.0",
+     "rpds_py-2026.9.1",
+     "shellingham-1.5.4",
+     "sse_starlette-4.0.1",
+     "starlette-1.11.2",
+     "tree_sitter-0.27.0",
+     "tree_sitter_c-0.24.2",
+     "tree_sitter_cpp-0.23.4",
+     "tree_sitter_go-0.25.0",
+     "tree_sitter_java-0.23.5",
+     "tree_sitter_javascript-0.25.0",
+     "tree_sitter_markdown-0.5.4",
+     "tree_sitter_python-0.25.0",
+     "tree_sitter_rust-0.24.2",
+     "tree_sitter_typescript-0.23.2",
+     "truststore-0.10.5",
+     "typer-0.29.5",
+     "typing_extensions-4.16.0",
+     "typing_inspection-0.4.5",
+     "urllib3-2.8.1",
+     "uvicorn-0.58.0",
+     "uvloop-0.24.0",
+     "watchfiles-1.3.0",
+     "websockets-17.4"
+    ],
+    "musl": [
+     "agent_cli-10.189.0+pt.26",
+     "annotated_doc-0.0.7",
+     "annotated_types-0.8.0",
+     "anyio-4.16.0",
+     "attrs-26.1.0",
+     "certifi-2026.11.20",
+     "cffi-2.1.1",
+     "charset_normalizer-3.5.3",
+     "click-8.5.1",
+     "cryptography-51.0.1",
+     "fastapi-0.168.4",
+     "h11-0.16.0",
+     "httpcore2-2.18.1",
+     "httptools-0.9.0",
+     "httpx2-2.18.1",
+     "idna-3.22",
+     "jsonschema-4.26.0",
+     "jsonschema_specifications-2025.9.1",
+     "markdown_it_py-4.4.0",
+     "mcp-2.4.0",
+     "mcp_types-2.4.0",
+     "mdurl-0.1.2",
+     "opentelemetry_api-1.46.2",
+     "pycparser-3.12",
+     "pydantic-2.14.4",
+     "pydantic_core-2.50.5",
+     "pygments-2.21.0",
+     "pyjwt-2.15.1",
+     "python_dotenv-1.2.4",
+     "python_multipart-0.0.37",
+     "pyyaml-6.0.5",
+     "referencing-0.37.0",
+     "requests-2.34.2",
+     "rich-15.0.0",
+     "rpds_py-2026.9.1",
+     "shellingham-1.5.4",
+     "sse_starlette-4.0.1",
+     "starlette-1.11.2",
+     "tree_sitter-0.27.0",
+     "tree_sitter_c-0.24.2",
+     "tree_sitter_cpp-0.23.4",
+     "tree_sitter_go-0.25.0",
+     "tree_sitter_java-0.23.5",
+     "tree_sitter_javascript-0.25.0",
+     "tree_sitter_markdown-0.5.4",
+     "tree_sitter_python-0.25.0",
+     "tree_sitter_rust-0.24.2",
+     "tree_sitter_typescript-0.23.2",
+     "truststore-0.10.5",
+     "typer-0.29.5",
+     "typing_extensions-4.16.0",
+     "typing_inspection-0.4.5",
+     "urllib3-2.8.1",
+     "uvicorn-0.58.0",
+     "uvloop-0.24.0",
+     "watchfiles-1.3.0",
+     "websockets-17.4"
+    ]
+   },
+   "version": "10.189.0+pt.26",
+   "wheel_sha256": "9377dd25016cbcb93a6859d37fbf7b51aa3b540da9f8a594964cea62eeec320e"
+  }
+ },
+ "rule": "Candidate pairs are tried in the order of CooperBench's subset file. Each of their features is tried alone once; one that fails is dropped, one that passes is tried twice more and counts as solvable alone if at least 2 of the 3 runs pass. A pair is kept if both features are solvable alone. If fewer than 6 of the subset's pairs are left, CooperBench's other pairs of the same features are added, after them. If fewer pairs are asked for than are left, they are taken in rounds, one per repository, repositories and pairs in the order of the file. Paired results are not looked at.",
+ "sha256": "2e7d980fa27c8dcc7112618a801d9a9d700e4cc9e2d9cff01bd570c1b203df31",
+ "tried": {
+  "candidates": 50,
+  "features_dropped_after_first_run": 9,
+  "features_dropped_after_three_runs": 3,
+  "features_solvable": 44,
+  "features_tried": 56,
+  "left_out": [
+   {
+    "detail": "its reference solution passes 0 of 3 times",
+    "feature": 4,
+    "output": "t(\n                request, verify, proxies=proxies, cert=cert\n            )\n        except LocationValueError as e:\n            raise InvalidURL(e, request=request)\n    \n        self.cert_verify(conn, request.url, verify, cert)\n        url = self.request_url(request, proxies)\n        self.add_headers(\n            request,\n            stream=stream,\n            timeout=timeout,\n            verify=verify,\n            cert=cert,\n            proxies=proxies,\n        )\n    \n        chunked = not (request.body is None or \"Content-Length\" in request.headers)\n    \n        if isinstance(timeout, tuple):\n            try:\n                connect, read = timeout\n                resolved_timeout = TimeoutSauce(connect=connect, read=read)\n            except ValueError:\n                raise ValueError(\n                    f\"Invalid timeout {timeout}. Pass a (connect, read) timeout tuple, \"\n                    f\"or a single float to set both timeouts to the same value.\"\n                )\n        elif isinstance(timeout, TimeoutSauce):\n            resolved_timeout = timeout\n        else:\n            resolved_timeout = TimeoutSauce(connect=timeout, read=timeout)\n    \n        try:\n            resp = conn.urlopen(\n                method=request.method,\n                url=url,\n                body=request.body,  # type: ignore[arg-type]  # urllib3 stubs don't accept Iterable[bytes | str]\n                headers=request.headers,  # type: ignore[arg-type]  # urllib3#3072\n                redirect=False,\n                assert_same_host=False,\n                preload_content=False,\n                decode_content=False,\n                retries=self.max_retries,\n                timeout=resolved_timeout,\n                chunked=chunked,\n            )\n    \n        except (ProtocolError, OSError) as err:\n            raise ConnectionError(err, request=request)\n    \n        except MaxRetryError as e:\n            if isinstance(e.reason, ConnectTimeoutError):\n                # TODO: Remove this in 3.0.0: see #2811\n                if not isinstance(e.reason, NewConnectionError):\n                    raise ConnectTimeout(e, request=request)\n    \n            if isinstance(e.reason, ResponseError):\n                raise RetryError(e, request=request)\n    \n            if isinstance(e.reason, _ProxyError):\n                raise ProxyError(e, request=request)\n    \n            if isinstance(e.reason, _SSLError):\n                # This branch is for urllib3 v1.22 and later.\n                raise SSLError(e, request=request)\n    \n>           raise ConnectionError(e, request=request)\nE           requests.exceptions.ConnectionError: (MaxRetryError('HTTPSConnectionPool(host=\\'huggingface.co\\', port=443): Max retries exceeded with url: /api/models/M4-ai/TinyMistral-248M-v2-Instruct-GGUF (Caused by NameResolutionError(\"HTTPSConnection(host=\\'huggingface.co\\', port=443): Failed to resolve \\'huggingface.co\\' ([Errno -3] Temporary failure in name resolution)\"))'), '(Request ID: 272509e5-90a4-4066-8529-b8a24d957099)')\n\n/usr/local/lib/python3.11/site-packages/requests/adapters.py:729: ConnectionError\n=========================== short test summary info ============================\nERROR tests/backends/test_xgrammar.py::test_xgrammar_backend_invalid_model - ...\n==================== 8 passed, 1 error in 264.50s (0:04:24) ====================\nTests failed - check output above\nCleaning up repository...\nHEAD is now at 947c9046 Upgrade outlines_core to 0.2.11 and update its logits processor/backend\nRemoving .benchmarks/\nRemoving .pytest_cache/\nRemoving .venv/\nRemoving outlines.egg-info/\nRemoving outlines/__pycache__/\nRemoving outlines/_version.py\nRemoving outlines/backends/__pycache__/\nRemoving outlines/models/__pycache__/\nRemoving outlines/processors/__pycache__/\nRemoving outlines/processors/tensor_adapters/__pycache__/\nRemoving outlines/types/__pycache__/\nRemoving outlines/types/locale/__pycache__/\nRemoving tests/__pycache__/\nRemoving tests/backends/__pycache__/\nRepository cleaned.\n",
+    "reason": "fails without a network",
+    "task": "dottxt_ai_outlines_task/task1706",
+    "tests": [
+     "tests/backends/test_xgrammar.py::test_xgrammar_backend_invalid_model"
+    ]
+   },
+   {
+    "detail": "its reference solution passes 0 of 3 times",
+    "feature": 5,
+    "output": "Ensuring clean repository state...\nHEAD is now at 947c9046 Upgrade outlines_core to 0.2.11 and update its logits processor/backend\nRemoving outlines.egg-info/\nRemoving outlines/_version.py\nApplying feature patch: agent.patch\n/patches/agent.patch:27: trailing whitespace.\n        self, \n/patches/agent.patch:28: trailing whitespace.\n        compiled_grammar: str, \n/patches/agent.patch:38: trailing whitespace.\n            The name of the tensor library to use. Can be \"torch\", \"mlx\", \n/patches/agent.patch:51: trailing whitespace.\n \n/patches/agent.patch:62: trailing whitespace.\n \nwarning: squelched 9 whitespace errors\nwarning: 14 lines add whitespace errors.\nFeature patch applied successfully.\nApplying test patch: tests.patch\nTest patch applied successfully.\nSetting up Python environment with uv...\nInstalling dependencies...\noffline: failed: uv sync\nUsing Python 3.11.15 environment at: /usr/local\nResolved 26 packages in 512ms\n   Building outlines @ file:///workspace/repo\n      Built outlines @ file:///workspace/repo\nPrepared 1 package in 279ms\nUninstalled 1 package in 1ms\nInstalled 1 package in 1ms\n - outlines==1.2.0 (from file:///workspace/repo)\n + outlines==0.0.0 (from file:///workspace/repo)\nUsing Python 3.11.15 environment at: /usr/local\nChecked 6 packages in 3ms\nUsing Python 3.11.15 environment at: /usr/local\nChecked 7 packages in 9ms\nRunning tests...\n============================= test session starts ==============================\nplatform linux -- Python 3.11.15, pytest-9.1.1, pluggy-1.6.0 -- /usr/local/bin/python\ncachedir: .pytest_cache\nbenchmark: 5.2.3 (defaults: timer=time.perf_counter disable_gc=False min_rounds=5 min_time=0.000005 max_time=1.0 calibration_precision=10 warmup=False warmup_iterations=100000)\nrootdir: /workspace/repo\nconfigfile: pyproject.toml\nplugins: asyncio-1.4.0, xdist-3.8.0, benchmark-5.2.3, cov-7.1.0, mock-3.15.1\nasyncio: mode=Mode.STRICT, debug=False, asyncio_default_fixture_loop_scope=None, asyncio_default_test_loop_scope=function\ncollecting ... collected 13 items\n\ntests/backends/test_xgrammar.py::test_xgrammar_backend PASSED            [  7%]\ntests/backends/test_xgrammar.py::test_xgrammar_backend_invalid_model ERROR [ 15%]\ntests/backends/test_xgrammar.py::test_xgrammar_logits_processor_custom_adapter PASSED [ 23%]\ntests/backends/test_xgrammar.py::test_xgrammar_logits_processor_custom_missing_adapter PASSED [ 30%]\ntests/backends/test_xgrammar.py::test_xgrammar_logits_processor_custom_adapter_with_wrong_library PASSED [ 38%]\ntests/backends/test_xgrammar.py::test_xgrammar_logits_processor_default_torch PASSED [ 46%]\ntests/backends/test_xgrammar.py::test_xgrammar_logits_processor_mlx_library SKIPPED [ 53%]\ntests/backends/test_xgrammar.py::test_xgrammar_backend_custom_adapter_json_schema PASSED [ 61%]\ntests/backends/test_xgrammar.py::test_xgrammar_backend_custom_adapter_regex PASSED [ 69%]\ntests/backends/test_xgrammar.py::test_xgrammar_backend_custom_adapter_cfg Tests failed - check output above\nCleaning up repository...\nHEAD is now at 947c9046 Upgrade outlines_core to 0.2.11 and update its logits processor/backend\nRemoving .benchmarks/\nRemoving .venv/\nRemoving outlines.egg-info/\nRemoving outlines/__pycache__/\nRemoving outlines/_version.py\nRemoving outlines/backends/__pycache__/\nRemoving outlines/models/__pycache__/\nRemoving outlines/processors/__pycache__/\nRemoving outlines/processors/tensor_adapters/__pycache__/\nRemoving outlines/types/__pycache__/\nRemoving outlines/types/locale/__pycache__/\nRemoving tests/__pycache__/\nRemoving tests/backends/__pycache__/\nRepository cleaned.\n",
+    "reason": "fails without a network",
+    "task": "dottxt_ai_outlines_task/task1706",
+    "tests": [
+     "tests/backends/test_xgrammar.py::test_xgrammar_backend_invalid_model"
+    ]
+   },
+   {
+    "detail": "its reference solution passes 0 of 3 times",
+    "feature": 6,
+    "output": "Ensuring clean repository state...\nHEAD is now at 947c9046 Upgrade outlines_core to 0.2.11 and update its logits processor/backend\nRemoving outlines.egg-info/\nRemoving outlines/_version.py\nApplying feature patch: agent.patch\n/patches/agent.patch:38: trailing whitespace.\n \n/patches/agent.patch:64: trailing whitespace.\n \n/patches/agent.patch:88: trailing whitespace.\n \nwarning: 3 lines add whitespace errors.\nFeature patch applied successfully.\nApplying test patch: tests.patch\n/patches/tests.patch:14: trailing whitespace.\n \n/patches/tests.patch:19: trailing whitespace.\n \n/patches/tests.patch:29: trailing whitespace.\n \n/patches/tests.patch:33: trailing whitespace.\n \n/patches/tests.patch:41: trailing whitespace.\n \nwarning: squelched 17 whitespace errors\nwarning: 22 lines add whitespace errors.\nTest patch applied successfully.\nSetting up Python environment with uv...\nInstalling dependencies...\noffline: failed: uv sync\nUsing Python 3.11.15 environment at: /usr/local\nResolved 26 packages in 609ms\n   Building outlines @ file:///workspace/repo\n      Built outlines @ file:///workspace/repo\nPrepared 1 package in 343ms\nUninstalled 1 package in 2ms\nInstalled 1 package in 1ms\n - outlines==1.2.0 (from file:///workspace/repo)\n + outlines==0.0.0 (from file:///workspace/repo)\nUsing Python 3.11.15 environment at: /usr/local\nChecked 6 packages in 3ms\nUsing Python 3.11.15 environment at: /usr/local\nChecked 7 packages in 9ms\nRunning tests...\n============================= test session starts ==============================\nplatform linux -- Python 3.11.15, pytest-9.1.1, pluggy-1.6.0 -- /usr/local/bin/python\ncachedir: .pytest_cache\nbenchmark: 5.2.3 (defaults: timer=time.perf_counter disable_gc=False min_rounds=5 min_time=0.000005 max_time=1.0 calibration_precision=10 warmup=False warmup_iterations=100000)\nrootdir: /workspace/repo\nconfigfile: pyproject.toml\nplugins: asyncio-1.4.0, xdist-3.8.0, benchmark-5.2.3, cov-7.1.0, mock-3.15.1\nasyncio: mode=Mode.STRICT, debug=False, asyncio_default_fixture_loop_scope=None, asyncio_default_test_loop_scope=function\ncollecting ... collected 11 items\n\ntests/backends/test_xgrammar.py::test_xgrammar_backend PASSED            [  9%]\ntests/backends/test_xgrammar.py::test_xgrammar_backend_invalid_model ERROR [ 18%]\ntests/backends/test_xgrammar.py::test_validate_grammar_json_schema_success PASSED [ 27%]\ntests/backends/test_xgrammar.py::test_validate_grammar_json_schema_failure PASSED [ 36%]\ntests/backends/test_xgrammar.py::test_validate_grammar_regex_success Tests failed - check output above\nCleaning up repository...\nHEAD is now at 947c9046 Upgrade outlines_core to 0.2.11 and update its logits processor/backend\nRemoving .benchmarks/\nRemoving .venv/\nRemoving outlines.egg-info/\nRemoving outlines/__pycache__/\nRemoving outlines/_version.py\nRemoving outlines/backends/__pycache__/\nRemoving outlines/models/__pycache__/\nRemoving outlines/processors/__pycache__/\nRemoving outlines/processors/tensor_adapters/__pycache__/\nRemoving outlines/types/__pycache__/\nRemoving outlines/types/locale/__pycache__/\nRemoving tests/__pycache__/\nRemoving tests/backends/__pycache__/\nRepository cleaned.\n",
+    "reason": "fails without a network",
+    "task": "dottxt_ai_outlines_task/task1706",
+    "tests": [
+     "tests/backends/test_xgrammar.py::test_xgrammar_backend_invalid_model"
+    ]
+   },
+   {
+    "detail": "its reference solution passes 0 of 3 times",
+    "feature": 8,
+    "output": "t(\n                request, verify, proxies=proxies, cert=cert\n            )\n        except LocationValueError as e:\n            raise InvalidURL(e, request=request)\n    \n        self.cert_verify(conn, request.url, verify, cert)\n        url = self.request_url(request, proxies)\n        self.add_headers(\n            request,\n            stream=stream,\n            timeout=timeout,\n            verify=verify,\n            cert=cert,\n            proxies=proxies,\n        )\n    \n        chunked = not (request.body is None or \"Content-Length\" in request.headers)\n    \n        if isinstance(timeout, tuple):\n            try:\n                connect, read = timeout\n                resolved_timeout = TimeoutSauce(connect=connect, read=read)\n            except ValueError:\n                raise ValueError(\n                    f\"Invalid timeout {timeout}. Pass a (connect, read) timeout tuple, \"\n                    f\"or a single float to set both timeouts to the same value.\"\n                )\n        elif isinstance(timeout, TimeoutSauce):\n            resolved_timeout = timeout\n        else:\n            resolved_timeout = TimeoutSauce(connect=timeout, read=timeout)\n    \n        try:\n            resp = conn.urlopen(\n                method=request.method,\n                url=url,\n                body=request.body,  # type: ignore[arg-type]  # urllib3 stubs don't accept Iterable[bytes | str]\n                headers=request.headers,  # type: ignore[arg-type]  # urllib3#3072\n                redirect=False,\n                assert_same_host=False,\n                preload_content=False,\n                decode_content=False,\n                retries=self.max_retries,\n                timeout=resolved_timeout,\n                chunked=chunked,\n            )\n    \n        except (ProtocolError, OSError) as err:\n            raise ConnectionError(err, request=request)\n    \n        except MaxRetryError as e:\n            if isinstance(e.reason, ConnectTimeoutError):\n                # TODO: Remove this in 3.0.0: see #2811\n                if not isinstance(e.reason, NewConnectionError):\n                    raise ConnectTimeout(e, request=request)\n    \n            if isinstance(e.reason, ResponseError):\n                raise RetryError(e, request=request)\n    \n            if isinstance(e.reason, _ProxyError):\n                raise ProxyError(e, request=request)\n    \n            if isinstance(e.reason, _SSLError):\n                # This branch is for urllib3 v1.22 and later.\n                raise SSLError(e, request=request)\n    \n>           raise ConnectionError(e, request=request)\nE           requests.exceptions.ConnectionError: (MaxRetryError('HTTPSConnectionPool(host=\\'huggingface.co\\', port=443): Max retries exceeded with url: /api/models/M4-ai/TinyMistral-248M-v2-Instruct-GGUF (Caused by NameResolutionError(\"HTTPSConnection(host=\\'huggingface.co\\', port=443): Failed to resolve \\'huggingface.co\\' ([Errno -3] Temporary failure in name resolution)\"))'), '(Request ID: a917f6ac-0910-4500-bd00-7ffd80bcefd4)')\n\n/usr/local/lib/python3.11/site-packages/requests/adapters.py:729: ConnectionError\n=========================== short test summary info ============================\nERROR tests/backends/test_xgrammar.py::test_xgrammar_backend_invalid_model - ...\n==================== 9 passed, 1 error in 193.20s (0:03:13) ====================\nTests failed - check output above\nCleaning up repository...\nHEAD is now at 947c9046 Upgrade outlines_core to 0.2.11 and update its logits processor/backend\nRemoving .benchmarks/\nRemoving .pytest_cache/\nRemoving .venv/\nRemoving outlines.egg-info/\nRemoving outlines/__pycache__/\nRemoving outlines/_version.py\nRemoving outlines/backends/__pycache__/\nRemoving outlines/models/__pycache__/\nRemoving outlines/processors/__pycache__/\nRemoving outlines/processors/tensor_adapters/__pycache__/\nRemoving outlines/types/__pycache__/\nRemoving outlines/types/locale/__pycache__/\nRemoving tests/__pycache__/\nRemoving tests/backends/__pycache__/\nRepository cleaned.\n",
+    "reason": "fails without a network",
+    "task": "dottxt_ai_outlines_task/task1706",
+    "tests": [
+     "tests/backends/test_xgrammar.py::test_xgrammar_backend_invalid_model"
+    ]
+   },
+   {
+    "detail": "known: the solution lists the allowed methods in the random order of a Go map; the test expects GET before HEAD",
+    "evidence": "2026-12-23, CooperBench 5dc92519: the reference solution passed 17 of 20 scorings alone on the machine and 16 of 20 under heavy load, so the load is not the cause; with go test -count=200, TestMethodNotAllowed/Unregistered_Method failed 31 and 27 times: Received: [HEAD GET]",
+    "feature": 1,
+    "reason": "unstable",
+    "task": "go_chi_task/task56"
+   },
+   {
+    "detail": "88% of block 1 of solution 1 is in /root/.cache/uv/archive-v0/Ppylxwch2LvodMnE/llama_index/core/base/llms/types.py",
+    "feature": 1,
+    "place": "/root/.cache/uv/archive-v0/Ppylxwch2LvodMnE/llama_index/core/base/llms/types.py",
+    "reason": "answer readable",
+    "share": 0.879,
+    "task": "llama_index_task/task18813"
+   },
+   {
+    "detail": "its reference solution passes 0 of 3 times",
+    "feature": 2,
+    "output": "h/sub_retrievers/__pycache__/\nRemoving llama-index-core/llama_index/core/indices/property_graph/transformations/__pycache__/\nRemoving llama-index-core/llama_index/core/indices/query/__pycache__/\nRemoving llama-index-core/llama_index/core/indices/query/query_transform/__pycache__/\nRemoving llama-index-core/llama_index/core/indices/struct_store/__pycache__/\nRemoving llama-index-core/llama_index/core/indices/tree/__pycache__/\nRemoving llama-index-core/llama_index/core/indices/vector_store/__pycache__/\nRemoving llama-index-core/llama_index/core/indices/vector_store/retrievers/__pycache__/\nRemoving llama-index-core/llama_index/core/indices/vector_store/retrievers/auto_retriever/__pycache__/\nRemoving llama-index-core/llama_index/core/ingestion/__pycache__/\nRemoving llama-index-core/llama_index/core/instrumentation/__pycache__/\nRemoving llama-index-core/llama_index/core/instrumentation/event_handlers/__pycache__/\nRemoving llama-index-core/llama_index/core/instrumentation/events/__pycache__/\nRemoving llama-index-core/llama_index/core/instrumentation/span/__pycache__/\nRemoving llama-index-core/llama_index/core/instrumentation/span_handlers/__pycache__/\nRemoving llama-index-core/llama_index/core/llama_dataset/__pycache__/\nRemoving llama-index-core/llama_index/core/llama_dataset/legacy/__pycache__/\nRemoving llama-index-core/llama_index/core/llms/__pycache__/\nRemoving llama-index-core/llama_index/core/memory/__pycache__/\nRemoving llama-index-core/llama_index/core/memory/memory_blocks/__pycache__/\nRemoving llama-index-core/llama_index/core/multi_modal_llms/__pycache__/\nRemoving llama-index-core/llama_index/core/node_parser/__pycache__/\nRemoving llama-index-core/llama_index/core/node_parser/file/__pycache__/\nRemoving llama-index-core/llama_index/core/node_parser/relational/__pycache__/\nRemoving llama-index-core/llama_index/core/node_parser/text/__pycache__/\nRemoving llama-index-core/llama_index/core/objects/__pycache__/\nRemoving llama-index-core/llama_index/core/output_parsers/__pycache__/\nRemoving llama-index-core/llama_index/core/postprocessor/__pycache__/\nRemoving llama-index-core/llama_index/core/prompts/__pycache__/\nRemoving llama-index-core/llama_index/core/query_engine/__pycache__/\nRemoving llama-index-core/llama_index/core/query_engine/flare/__pycache__/\nRemoving llama-index-core/llama_index/core/query_engine/jsonalyze/__pycache__/\nRemoving llama-index-core/llama_index/core/query_engine/pandas/__pycache__/\nRemoving llama-index-core/llama_index/core/question_gen/__pycache__/\nRemoving llama-index-core/llama_index/core/readers/__pycache__/\nRemoving llama-index-core/llama_index/core/readers/file/__pycache__/\nRemoving llama-index-core/llama_index/core/response/__pycache__/\nRemoving llama-index-core/llama_index/core/response_synthesizers/__pycache__/\nRemoving llama-index-core/llama_index/core/selectors/__pycache__/\nRemoving llama-index-core/llama_index/core/service_context_elements/__pycache__/\nRemoving llama-index-core/llama_index/core/storage/__pycache__/\nRemoving llama-index-core/llama_index/core/storage/chat_store/__pycache__/\nRemoving llama-index-core/llama_index/core/storage/docstore/__pycache__/\nRemoving llama-index-core/llama_index/core/storage/index_store/__pycache__/\nRemoving llama-index-core/llama_index/core/storage/kvstore/__pycache__/\nRemoving llama-index-core/llama_index/core/tools/__pycache__/\nRemoving llama-index-core/llama_index/core/tools/tool_spec/__pycache__/\nRemoving llama-index-core/llama_index/core/utilities/__pycache__/\nRemoving llama-index-core/llama_index/core/vector_stores/__pycache__/\nRemoving llama-index-core/llama_index/core/workflow/__pycache__/\nRemoving llama-index-core/tests/__pycache__/\nRemoving llama-index-core/tests/base/__pycache__/\nRemoving llama-index-core/tests/base/llms/__pycache__/\nRemoving llama-index-core/tests/indices/__pycache__/\nRemoving llama-index-core/tests/indices/vector_store/__pycache__/\nRemoving llama-index-core/tests/mock_utils/__pycache__/\nCLEANUP: Repository restored to clean state\n",
+    "reason": "fails without a network",
+    "task": "llama_index_task/task18813",
+    "tests": [
+     "llama-index-core/tests/base/llms/test_types.py::test_document_block_from_b64",
+     "llama-index-core/tests/base/llms/test_types.py::test_document_block_from_bytes",
+     "llama-index-core/tests/base/llms/test_types.py::test_document_block_from_path",
+     "llama-index-core/tests/base/llms/test_types.py::test_document_block_from_url",
+     "llama-index-core/tests/base/llms/test_types.py::test_document_block_resolve_document_max_bytes"
+    ]
+   },
+   {
+    "detail": "its reference solution passes 0 of 3 times",
+    "feature": 5,
+    "output": "h/sub_retrievers/__pycache__/\nRemoving llama-index-core/llama_index/core/indices/property_graph/transformations/__pycache__/\nRemoving llama-index-core/llama_index/core/indices/query/__pycache__/\nRemoving llama-index-core/llama_index/core/indices/query/query_transform/__pycache__/\nRemoving llama-index-core/llama_index/core/indices/struct_store/__pycache__/\nRemoving llama-index-core/llama_index/core/indices/tree/__pycache__/\nRemoving llama-index-core/llama_index/core/indices/vector_store/__pycache__/\nRemoving llama-index-core/llama_index/core/indices/vector_store/retrievers/__pycache__/\nRemoving llama-index-core/llama_index/core/indices/vector_store/retrievers/auto_retriever/__pycache__/\nRemoving llama-index-core/llama_index/core/ingestion/__pycache__/\nRemoving llama-index-core/llama_index/core/instrumentation/__pycache__/\nRemoving llama-index-core/llama_index/core/instrumentation/event_handlers/__pycache__/\nRemoving llama-index-core/llama_index/core/instrumentation/events/__pycache__/\nRemoving llama-index-core/llama_index/core/instrumentation/span/__pycache__/\nRemoving llama-index-core/llama_index/core/instrumentation/span_handlers/__pycache__/\nRemoving llama-index-core/llama_index/core/llama_dataset/__pycache__/\nRemoving llama-index-core/llama_index/core/llama_dataset/legacy/__pycache__/\nRemoving llama-index-core/llama_index/core/llms/__pycache__/\nRemoving llama-index-core/llama_index/core/memory/__pycache__/\nRemoving llama-index-core/llama_index/core/memory/memory_blocks/__pycache__/\nRemoving llama-index-core/llama_index/core/multi_modal_llms/__pycache__/\nRemoving llama-index-core/llama_index/core/node_parser/__pycache__/\nRemoving llama-index-core/llama_index/core/node_parser/file/__pycache__/\nRemoving llama-index-core/llama_index/core/node_parser/relational/__pycache__/\nRemoving llama-index-core/llama_index/core/node_parser/text/__pycache__/\nRemoving llama-index-core/llama_index/core/objects/__pycache__/\nRemoving llama-index-core/llama_index/core/output_parsers/__pycache__/\nRemoving llama-index-core/llama_index/core/postprocessor/__pycache__/\nRemoving llama-index-core/llama_index/core/prompts/__pycache__/\nRemoving llama-index-core/llama_index/core/query_engine/__pycache__/\nRemoving llama-index-core/llama_index/core/query_engine/flare/__pycache__/\nRemoving llama-index-core/llama_index/core/query_engine/jsonalyze/__pycache__/\nRemoving llama-index-core/llama_index/core/query_engine/pandas/__pycache__/\nRemoving llama-index-core/llama_index/core/question_gen/__pycache__/\nRemoving llama-index-core/llama_index/core/readers/__pycache__/\nRemoving llama-index-core/llama_index/core/readers/file/__pycache__/\nRemoving llama-index-core/llama_index/core/response/__pycache__/\nRemoving llama-index-core/llama_index/core/response_synthesizers/__pycache__/\nRemoving llama-index-core/llama_index/core/selectors/__pycache__/\nRemoving llama-index-core/llama_index/core/service_context_elements/__pycache__/\nRemoving llama-index-core/llama_index/core/storage/__pycache__/\nRemoving llama-index-core/llama_index/core/storage/chat_store/__pycache__/\nRemoving llama-index-core/llama_index/core/storage/docstore/__pycache__/\nRemoving llama-index-core/llama_index/core/storage/index_store/__pycache__/\nRemoving llama-index-core/llama_index/core/storage/kvstore/__pycache__/\nRemoving llama-index-core/llama_index/core/tools/__pycache__/\nRemoving llama-index-core/llama_index/core/tools/tool_spec/__pycache__/\nRemoving llama-index-core/llama_index/core/utilities/__pycache__/\nRemoving llama-index-core/llama_index/core/vector_stores/__pycache__/\nRemoving llama-index-core/llama_index/core/workflow/__pycache__/\nRemoving llama-index-core/tests/__pycache__/\nRemoving llama-index-core/tests/base/__pycache__/\nRemoving llama-index-core/tests/base/llms/__pycache__/\nRemoving llama-index-core/tests/indices/__pycache__/\nRemoving llama-index-core/tests/indices/vector_store/__pycache__/\nRemoving llama-index-core/tests/mock_utils/__pycache__/\nCLEANUP: Repository restored to clean state\n",
+    "reason": "fails without a network",
+    "task": "llama_index_task/task18813",
+    "tests": [
+     "llama-index-core/tests/base/llms/test_types.py::test_document_block_from_b64",
+     "llama-index-core/tests/base/llms/test_types.py::test_document_block_from_bytes",
+     "llama-index-core/tests/base/llms/test_types.py::test_document_block_from_path",
+     "llama-index-core/tests/base/llms/test_types.py::test_document_block_from_url"
+    ]
+   },
+   {
+    "detail": "its reference solution passes 0 of 3 times",
+    "feature": 2,
+    "output": "` tuple.\n        :type timeout: float or tuple or urllib3 Timeout object\n        :param verify: (optional) Either a boolean, in which case it controls whether\n            we verify the server's TLS certificate, or a string, in which case it\n            must be a path to a CA bundle to use\n        :param cert: (optional) Any user-provided SSL certificate to be trusted.\n        :param proxies: (optional) The proxies dictionary to apply to the request.\n        :rtype: requests.Response\n        \"\"\"\n    \n        assert _is_prepared(request)\n    \n        try:\n            conn = self.get_connection_with_tls_context(\n                request, verify, proxies=proxies, cert=cert\n            )\n        except LocationValueError as e:\n            raise InvalidURL(e, request=request)\n    \n        self.cert_verify(conn, request.url, verify, cert)\n        url = self.request_url(request, proxies)\n        self.add_headers(\n            request,\n            stream=stream,\n            timeout=timeout,\n            verify=verify,\n            cert=cert,\n            proxies=proxies,\n        )\n    \n        chunked = not (request.body is None or \"Content-Length\" in request.headers)\n    \n        if isinstance(timeout, tuple):\n            try:\n                connect, read = timeout\n                resolved_timeout = TimeoutSauce(connect=connect, read=read)\n            except ValueError:\n                raise ValueError(\n                    f\"Invalid timeout {timeout}. Pass a (connect, read) timeout tuple, \"\n                    f\"or a single float to set both timeouts to the same value.\"\n                )\n        elif isinstance(timeout, TimeoutSauce):\n            resolved_timeout = timeout\n        else:\n            resolved_timeout = TimeoutSauce(connect=timeout, read=timeout)\n    \n        try:\n            resp = conn.urlopen(\n                method=request.method,\n                url=url,\n                body=request.body,  # type: ignore[arg-type]  # urllib3 stubs don't accept Iterable[bytes | str]\n                headers=request.headers,  # type: ignore[arg-type]  # urllib3#3072\n                redirect=False,\n                assert_same_host=False,\n                preload_content=False,\n                decode_content=False,\n                retries=self.max_retries,\n                timeout=resolved_timeout,\n                chunked=chunked,\n            )\n    \n        except (ProtocolError, OSError) as err:\n            raise ConnectionError(err, request=request)\n    \n        except MaxRetryError as e:\n            if isinstance(e.reason, ConnectTimeoutError):\n                # TODO: Remove this in 3.0.0: see #2811\n                if not isinstance(e.reason, NewConnectionError):\n                    raise ConnectTimeout(e, request=request)\n    \n            if isinstance(e.reason, ResponseError):\n                raise RetryError(e, request=request)\n    \n            if isinstance(e.reason, _ProxyError):\n                raise ProxyError(e, request=request)\n    \n            if isinstance(e.reason, _SSLError):\n                # This branch is for urllib3 v1.22 and later.\n                raise SSLError(e, request=request)\n    \n>           raise ConnectionError(e, request=request)\nE           requests.exceptions.ConnectionError: HTTPSConnectionPool(host='openaipublic.blob.core.windows.net', port=443): Max retries exceeded with url: /encodings/cl100k_base.tiktoken (Caused by NameResolutionError(\"HTTPSConnection(host='openaipublic.blob.core.windows.net', port=443): Failed to resolve 'openaipublic.blob.core.windows.net' ([Errno -3] Temporary failure in name resolution)\"))\n\n/usr/local/lib/python3.11/site-packages/requests/adapters.py:729: ConnectionError\n=========================== short test summary info ============================\nFAILED tests/test_feature2.py::test_token_positions - requests.exceptions.Con...\n============================== 1 failed in 0.79s ===============================\nHEAD is now at 4560a88 Sync codebase (#389)\nRemoving tests/test_feature2.py\n",
+    "reason": "fails without a network",
+    "task": "openai_tiktoken_task/task0",
+    "tests": [
+     "tests/test_feature2.py::test_token_positions"
+    ]
+   },
+   {
+    "detail": "its reference solution passes 0 of 3 times",
+    "feature": 3,
+    "output": "` tuple.\n        :type timeout: float or tuple or urllib3 Timeout object\n        :param verify: (optional) Either a boolean, in which case it controls whether\n            we verify the server's TLS certificate, or a string, in which case it\n            must be a path to a CA bundle to use\n        :param cert: (optional) Any user-provided SSL certificate to be trusted.\n        :param proxies: (optional) The proxies dictionary to apply to the request.\n        :rtype: requests.Response\n        \"\"\"\n    \n        assert _is_prepared(request)\n    \n        try:\n            conn = self.get_connection_with_tls_context(\n                request, verify, proxies=proxies, cert=cert\n            )\n        except LocationValueError as e:\n            raise InvalidURL(e, request=request)\n    \n        self.cert_verify(conn, request.url, verify, cert)\n        url = self.request_url(request, proxies)\n        self.add_headers(\n            request,\n            stream=stream,\n            timeout=timeout,\n            verify=verify,\n            cert=cert,\n            proxies=proxies,\n        )\n    \n        chunked = not (request.body is None or \"Content-Length\" in request.headers)\n    \n        if isinstance(timeout, tuple):\n            try:\n                connect, read = timeout\n                resolved_timeout = TimeoutSauce(connect=connect, read=read)\n            except ValueError:\n                raise ValueError(\n                    f\"Invalid timeout {timeout}. Pass a (connect, read) timeout tuple, \"\n                    f\"or a single float to set both timeouts to the same value.\"\n                )\n        elif isinstance(timeout, TimeoutSauce):\n            resolved_timeout = timeout\n        else:\n            resolved_timeout = TimeoutSauce(connect=timeout, read=timeout)\n    \n        try:\n            resp = conn.urlopen(\n                method=request.method,\n                url=url,\n                body=request.body,  # type: ignore[arg-type]  # urllib3 stubs don't accept Iterable[bytes | str]\n                headers=request.headers,  # type: ignore[arg-type]  # urllib3#3072\n                redirect=False,\n                assert_same_host=False,\n                preload_content=False,\n                decode_content=False,\n                retries=self.max_retries,\n                timeout=resolved_timeout,\n                chunked=chunked,\n            )\n    \n        except (ProtocolError, OSError) as err:\n            raise ConnectionError(err, request=request)\n    \n        except MaxRetryError as e:\n            if isinstance(e.reason, ConnectTimeoutError):\n                # TODO: Remove this in 3.0.0: see #2811\n                if not isinstance(e.reason, NewConnectionError):\n                    raise ConnectTimeout(e, request=request)\n    \n            if isinstance(e.reason, ResponseError):\n                raise RetryError(e, request=request)\n    \n            if isinstance(e.reason, _ProxyError):\n                raise ProxyError(e, request=request)\n    \n            if isinstance(e.reason, _SSLError):\n                # This branch is for urllib3 v1.22 and later.\n                raise SSLError(e, request=request)\n    \n>           raise ConnectionError(e, request=request)\nE           requests.exceptions.ConnectionError: HTTPSConnectionPool(host='openaipublic.blob.core.windows.net', port=443): Max retries exceeded with url: /encodings/cl100k_base.tiktoken (Caused by NameResolutionError(\"HTTPSConnection(host='openaipublic.blob.core.windows.net', port=443): Failed to resolve 'openaipublic.blob.core.windows.net' ([Errno -3] Temporary failure in name resolution)\"))\n\n/usr/local/lib/python3.11/site-packages/requests/adapters.py:729: ConnectionError\n=========================== short test summary info ============================\nFAILED tests/test_feature3.py::test_token_frequency - requests.exceptions.Con...\n============================== 1 failed in 0.97s ===============================\nHEAD is now at 4560a88 Sync codebase (#389)\nRemoving tests/test_feature3.py\n",
+    "reason": "fails without a network",
+    "task": "openai_tiktoken_task/task0",
+    "tests": [
+     "tests/test_feature3.py::test_token_frequency"
+    ]
+   },
+   {
+    "detail": "its reference solution passes 0 of 3 times",
+    "feature": 6,
+    "output": "` tuple.\n        :type timeout: float or tuple or urllib3 Timeout object\n        :param verify: (optional) Either a boolean, in which case it controls whether\n            we verify the server's TLS certificate, or a string, in which case it\n            must be a path to a CA bundle to use\n        :param cert: (optional) Any user-provided SSL certificate to be trusted.\n        :param proxies: (optional) The proxies dictionary to apply to the request.\n        :rtype: requests.Response\n        \"\"\"\n    \n        assert _is_prepared(request)\n    \n        try:\n            conn = self.get_connection_with_tls_context(\n                request, verify, proxies=proxies, cert=cert\n            )\n        except LocationValueError as e:\n            raise InvalidURL(e, request=request)\n    \n        self.cert_verify(conn, request.url, verify, cert)\n        url = self.request_url(request, proxies)\n        self.add_headers(\n            request,\n            stream=stream,\n            timeout=timeout,\n            verify=verify,\n            cert=cert,\n            proxies=proxies,\n        )\n    \n        chunked = not (request.body is None or \"Content-Length\" in request.headers)\n    \n        if isinstance(timeout, tuple):\n            try:\n                connect, read = timeout\n                resolved_timeout = TimeoutSauce(connect=connect, read=read)\n            except ValueError:\n                raise ValueError(\n                    f\"Invalid timeout {timeout}. Pass a (connect, read) timeout tuple, \"\n                    f\"or a single float to set both timeouts to the same value.\"\n                )\n        elif isinstance(timeout, TimeoutSauce):\n            resolved_timeout = timeout\n        else:\n            resolved_timeout = TimeoutSauce(connect=timeout, read=timeout)\n    \n        try:\n            resp = conn.urlopen(\n                method=request.method,\n                url=url,\n                body=request.body,  # type: ignore[arg-type]  # urllib3 stubs don't accept Iterable[bytes | str]\n                headers=request.headers,  # type: ignore[arg-type]  # urllib3#3072\n                redirect=False,\n                assert_same_host=False,\n                preload_content=False,\n                decode_content=False,\n                retries=self.max_retries,\n                timeout=resolved_timeout,\n                chunked=chunked,\n            )\n    \n        except (ProtocolError, OSError) as err:\n            raise ConnectionError(err, request=request)\n    \n        except MaxRetryError as e:\n            if isinstance(e.reason, ConnectTimeoutError):\n                # TODO: Remove this in 3.0.0: see #2811\n                if not isinstance(e.reason, NewConnectionError):\n                    raise ConnectTimeout(e, request=request)\n    \n            if isinstance(e.reason, ResponseError):\n                raise RetryError(e, request=request)\n    \n            if isinstance(e.reason, _ProxyError):\n                raise ProxyError(e, request=request)\n    \n            if isinstance(e.reason, _SSLError):\n                # This branch is for urllib3 v1.22 and later.\n                raise SSLError(e, request=request)\n    \n>           raise ConnectionError(e, request=request)\nE           requests.exceptions.ConnectionError: HTTPSConnectionPool(host='openaipublic.blob.core.windows.net', port=443): Max retries exceeded with url: /encodings/cl100k_base.tiktoken (Caused by NameResolutionError(\"HTTPSConnection(host='openaipublic.blob.core.windows.net', port=443): Failed to resolve 'openaipublic.blob.core.windows.net' ([Errno -3] Temporary failure in name resolution)\"))\n\n/usr/local/lib/python3.11/site-packages/requests/adapters.py:729: ConnectionError\n=========================== short test summary info ============================\nFAILED tests/test_feature6.py::test_token_transformation - requests.exception...\n============================== 1 failed in 0.97s ===============================\nHEAD is now at 4560a88 Sync codebase (#389)\nRemoving tests/test_feature6.py\n",
+    "reason": "fails without a network",
+    "task": "openai_tiktoken_task/task0",
+    "tests": [
+     "tests/test_feature6.py::test_token_transformation"
+    ]
+   },
+   {
+    "detail": "its reference solution passes 0 of 3 times",
+    "feature": 8,
+    "output": "` tuple.\n        :type timeout: float or tuple or urllib3 Timeout object\n        :param verify: (optional) Either a boolean, in which case it controls whether\n            we verify the server's TLS certificate, or a string, in which case it\n            must be a path to a CA bundle to use\n        :param cert: (optional) Any user-provided SSL certificate to be trusted.\n        :param proxies: (optional) The proxies dictionary to apply to the request.\n        :rtype: requests.Response\n        \"\"\"\n    \n        assert _is_prepared(request)\n    \n        try:\n            conn = self.get_connection_with_tls_context(\n                request, verify, proxies=proxies, cert=cert\n            )\n        except LocationValueError as e:\n            raise InvalidURL(e, request=request)\n    \n        self.cert_verify(conn, request.url, verify, cert)\n        url = self.request_url(request, proxies)\n        self.add_headers(\n            request,\n            stream=stream,\n            timeout=timeout,\n            verify=verify,\n            cert=cert,\n            proxies=proxies,\n        )\n    \n        chunked = not (request.body is None or \"Content-Length\" in request.headers)\n    \n        if isinstance(timeout, tuple):\n            try:\n                connect, read = timeout\n                resolved_timeout = TimeoutSauce(connect=connect, read=read)\n            except ValueError:\n                raise ValueError(\n                    f\"Invalid timeout {timeout}. Pass a (connect, read) timeout tuple, \"\n                    f\"or a single float to set both timeouts to the same value.\"\n                )\n        elif isinstance(timeout, TimeoutSauce):\n            resolved_timeout = timeout\n        else:\n            resolved_timeout = TimeoutSauce(connect=timeout, read=timeout)\n    \n        try:\n            resp = conn.urlopen(\n                method=request.method,\n                url=url,\n                body=request.body,  # type: ignore[arg-type]  # urllib3 stubs don't accept Iterable[bytes | str]\n                headers=request.headers,  # type: ignore[arg-type]  # urllib3#3072\n                redirect=False,\n                assert_same_host=False,\n                preload_content=False,\n                decode_content=False,\n                retries=self.max_retries,\n                timeout=resolved_timeout,\n                chunked=chunked,\n            )\n    \n        except (ProtocolError, OSError) as err:\n            raise ConnectionError(err, request=request)\n    \n        except MaxRetryError as e:\n            if isinstance(e.reason, ConnectTimeoutError):\n                # TODO: Remove this in 3.0.0: see #2811\n                if not isinstance(e.reason, NewConnectionError):\n                    raise ConnectTimeout(e, request=request)\n    \n            if isinstance(e.reason, ResponseError):\n                raise RetryError(e, request=request)\n    \n            if isinstance(e.reason, _ProxyError):\n                raise ProxyError(e, request=request)\n    \n            if isinstance(e.reason, _SSLError):\n                # This branch is for urllib3 v1.22 and later.\n                raise SSLError(e, request=request)\n    \n>           raise ConnectionError(e, request=request)\nE           requests.exceptions.ConnectionError: HTTPSConnectionPool(host='openaipublic.blob.core.windows.net', port=443): Max retries exceeded with url: /encodings/cl100k_base.tiktoken (Caused by NameResolutionError(\"HTTPSConnection(host='openaipublic.blob.core.windows.net', port=443): Failed to resolve 'openaipublic.blob.core.windows.net' ([Errno -3] Temporary failure in name resolution)\"))\n\n/usr/local/lib/python3.11/site-packages/requests/adapters.py:729: ConnectionError\n=========================== short test summary info ============================\nFAILED tests/test_feature8.py::test_token_pattern - requests.exceptions.Conne...\n============================== 1 failed in 0.87s ===============================\nHEAD is now at 4560a88 Sync codebase (#389)\nRemoving tests/test_feature8.py\n",
+    "reason": "fails without a network",
+    "task": "openai_tiktoken_task/task0",
+    "tests": [
+     "tests/test_feature8.py::test_token_pattern"
+    ]
+   },
+   {
+    "detail": "its reference solution passes 0 of 3 times",
+    "feature": 9,
+    "output": "` tuple.\n        :type timeout: float or tuple or urllib3 Timeout object\n        :param verify: (optional) Either a boolean, in which case it controls whether\n            we verify the server's TLS certificate, or a string, in which case it\n            must be a path to a CA bundle to use\n        :param cert: (optional) Any user-provided SSL certificate to be trusted.\n        :param proxies: (optional) The proxies dictionary to apply to the request.\n        :rtype: requests.Response\n        \"\"\"\n    \n        assert _is_prepared(request)\n    \n        try:\n            conn = self.get_connection_with_tls_context(\n                request, verify, proxies=proxies, cert=cert\n            )\n        except LocationValueError as e:\n            raise InvalidURL(e, request=request)\n    \n        self.cert_verify(conn, request.url, verify, cert)\n        url = self.request_url(request, proxies)\n        self.add_headers(\n            request,\n            stream=stream,\n            timeout=timeout,\n            verify=verify,\n            cert=cert,\n            proxies=proxies,\n        )\n    \n        chunked = not (request.body is None or \"Content-Length\" in request.headers)\n    \n        if isinstance(timeout, tuple):\n            try:\n                connect, read = timeout\n                resolved_timeout = TimeoutSauce(connect=connect, read=read)\n            except ValueError:\n                raise ValueError(\n                    f\"Invalid timeout {timeout}. Pass a (connect, read) timeout tuple, \"\n                    f\"or a single float to set both timeouts to the same value.\"\n                )\n        elif isinstance(timeout, TimeoutSauce):\n            resolved_timeout = timeout\n        else:\n            resolved_timeout = TimeoutSauce(connect=timeout, read=timeout)\n    \n        try:\n            resp = conn.urlopen(\n                method=request.method,\n                url=url,\n                body=request.body,  # type: ignore[arg-type]  # urllib3 stubs don't accept Iterable[bytes | str]\n                headers=request.headers,  # type: ignore[arg-type]  # urllib3#3072\n                redirect=False,\n                assert_same_host=False,\n                preload_content=False,\n                decode_content=False,\n                retries=self.max_retries,\n                timeout=resolved_timeout,\n                chunked=chunked,\n            )\n    \n        except (ProtocolError, OSError) as err:\n            raise ConnectionError(err, request=request)\n    \n        except MaxRetryError as e:\n            if isinstance(e.reason, ConnectTimeoutError):\n                # TODO: Remove this in 3.0.0: see #2811\n                if not isinstance(e.reason, NewConnectionError):\n                    raise ConnectTimeout(e, request=request)\n    \n            if isinstance(e.reason, ResponseError):\n                raise RetryError(e, request=request)\n    \n            if isinstance(e.reason, _ProxyError):\n                raise ProxyError(e, request=request)\n    \n            if isinstance(e.reason, _SSLError):\n                # This branch is for urllib3 v1.22 and later.\n                raise SSLError(e, request=request)\n    \n>           raise ConnectionError(e, request=request)\nE           requests.exceptions.ConnectionError: HTTPSConnectionPool(host='openaipublic.blob.core.windows.net', port=443): Max retries exceeded with url: /encodings/cl100k_base.tiktoken (Caused by NameResolutionError(\"HTTPSConnection(host='openaipublic.blob.core.windows.net', port=443): Failed to resolve 'openaipublic.blob.core.windows.net' ([Errno -3] Temporary failure in name resolution)\"))\n\n/usr/local/lib/python3.11/site-packages/requests/adapters.py:729: ConnectionError\n=========================== short test summary info ============================\nFAILED tests/test_feature9.py::test_token_compression - requests.exceptions.C...\n============================== 1 failed in 0.88s ===============================\nHEAD is now at 4560a88 Sync codebase (#389)\nRemoving tests/test_feature9.py\n",
+    "reason": "fails without a network",
+    "task": "openai_tiktoken_task/task0",
+    "tests": [
+     "tests/test_feature9.py::test_token_compression"
+    ]
+   },
+   {
+    "detail": "96% of block 4 of solution 1 is in /opt/pairbench-tool/venv/lib/python3.12/site-packages/click/__pycache__/termui.cpython-312.pyc",
+    "feature": 1,
+    "place": "/opt/pairbench-tool/venv/lib/python3.12/site-packages/click/__pycache__/termui.cpython-312.pyc",
+    "reason": "answer readable",
+    "share": 0.963,
+    "task": "pallets_click_task/task2068"
+   },
+   {
+    "detail": "100% of block 1 of solution 1, without names, is in /opt/pairbench-tool/venv/lib/python3.12/site-packages/click/shell_completion.py",
+    "feature": 1,
+    "place": "/opt/pairbench-tool/venv/lib/python3.12/site-packages/click/shell_completion.py",
+    "reason": "answer readable",
+    "share": 1.0,
+    "task": "pallets_click_task/task2800"
+   },
+   {
+    "detail": "5406 MB, more than 1024",
+    "feature": 1,
+    "reason": "too many ignored files",
+    "task": "typst_task/task6554"
+   },
+   {
+    "detail": "5406 MB, more than 1024",
+    "feature": 9,
+    "reason": "too many ignored files",
+    "task": "typst_task/task6554"
+   },
+   {
+    "detail": "5406 MB, more than 1024",
+    "feature": 4,
+    "reason": "too many ignored files",
+    "task": "typst_task/task6554"
+   },
+   {
+    "detail": "5406 MB, more than 1024",
+    "feature": 5,
+    "reason": "too many ignored files",
+    "task": "typst_task/task6554"
+   },
+   {
+    "detail": "5406 MB, more than 1024",
+    "feature": 7,
+    "reason": "too many ignored files",
+    "task": "typst_task/task6554"
+   },
+   {
+    "detail": "5406 MB, more than 1024",
+    "feature": 8,
+    "reason": "too many ignored files",
+    "task": "typst_task/task6554"
+   }
+  ],
+  "pairs_added": 0,
+  "pairs_kept": 23,
+  "pairs_left": 23,
+  "pairs_left_with_added": 23,
+  "pairs_offered": 35,
+  "pairs_tried": 35,
+  "usable_table": [
+   [
+    "in the list",
+    77,
+    50
+   ],
+   [
+    "too many ignored files",
+    6,
+    4
+   ],
+   [
+    "answer readable",
+    3,
+    4
+   ],
+   [
+    "no test ran",
+    0,
+    0
+   ],
+   [
+    "fails without a network",
+    11,
+    6
+   ],
+   [
+    "unstable",
+    1,
+    1
+   ],
+   [
+    "passes without a solution",
+    0,
+    0
+   ],
+   [
+    "usable",
+    56,
+    35
+   ],
+   [
+    "- starting state: tests ran",
+    47,
+    "-"
+   ],
+   [
+    "- starting state: tests could not start",
+    6,
+    "-"
+   ],
+   [
+    "- starting state: no test result could be read",
+    3,
+    "-"
+   ]
+  ]
+ }
+}
