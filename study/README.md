@@ -5,7 +5,10 @@ The data behind experiment E5 ("paired tasks") of the Coagora paper.
 ```sh
 python study/analyse.py            # every E5 result of the paper; standard library only, a few seconds
 python study/analyse.py --blocks   # also one line per block
+python study/more.py               # steps, refused writes, and an estimate; see below
 ```
+
+Some numbers were corrected on 2026-12-29: see [Corrections](#corrections).
 
 | | |
 | --- | --- |
@@ -29,7 +32,13 @@ python study/analyse.py --blocks   # also one line per block
 | `report.md` | the harness's own report. It follows the harness's rule only, so its numbers differ slightly from the paper's |
 | `raw.tar.xz` | per attempt: the patches, the merge, the test output, what the scripted people did, and the tool's session files with the whole conversation (4 MB, 150 MB unpacked). Left out: the room logs, which hold the rooms' access tokens, and three small files of the tool's own bookkeeping |
 | `analyse.py` | computes the numbers from these files |
+| `more.py` | computes three more groups of numbers from them |
 | `void.py`, `rescore.py` | the scripts used for rules 1 and 2, as they were run; their paths are those of the study's machine |
+
+`more.py` computes the lengths of steps in `serial` runs (a step is one model call and the tools it asks for); lock waits
+and refused whole-file writes in `parallel` runs, with who had changed each file; and an **estimate** of how long
+`parallel` would have taken if overlapping model calls had not slowed each other. It replays each run's own calls with
+times fitted to `serial` calls; `serial` replayed in this way takes 1.04 times its measured time (median, kept blocks).
 
 The pilot's runs are not here, only their outcome in `pairs.json`. The patches and conversations contain code of the
 projects in CooperBench, which keep their own licences.
@@ -44,7 +53,7 @@ were added while the comparison was running. **None of them was fixed before it 
    condition and with whatever outcome, and made again. In `results.jsonl` they carry `voided`. Both had counted as
    failures; both repeats passed. **One counted run also had server errors:** in `go_chi_task/task26` 1+2, `separate`,
    repetition 2, 12 calls failed because the server was out of memory; the tool tried again and the run passed.
-   `report.md` misses these failures and says 0. The run is among the 115 blocks, not among the 62.
+   `report.md` misses these failures and says 0. The run is among the 115 blocks, not among the 61.
 2. **Thrown away for slow clock drift (2026-12-25 and 2026-12-28).** The harness throws an attempt away if the time of
    day moves by more than 0.1 s against the hardware clock. This machine's clock drifts by about 0.05 ms per second, so
    the check removes long attempts and thereby favours the condition with the longest ones, `parallel`. An attempt
@@ -58,15 +67,54 @@ were added while the comparison was running. **None of them was fixed before it 
    server too. The rule uses no result of a run, only the server's speed *before B's request*, when all conditions still
    do the same: output tokens divided by the time from first to last token, over the calls that end within 38 s of A's
    first call, have at least 20 output tokens, and take over 0.2 s to write them. A *block* (one pair, one repetition,
-   its three conditions) is kept if all three runs lie within 25 % of the median of the 345 runs. 62 of 115 blocks are
-   kept, from 19 of the 23 pairs. Of the runs outside (33 `separate`, 33 `serial`, 21 `parallel`), 58 were faster and 28
+   its three conditions) is kept if all three runs lie within 25 % of the median of the 345 runs. 61 of 115 blocks are
+   kept, from 19 of the 23 pairs. Of the runs outside (33 `separate`, 33 `serial`, 22 `parallel`), 59 were faster and 28
    slower; one had no measurable call.
 
-The paper's Table I uses the 62 blocks; its text also gives the numbers for all 115. `analyse.py` prints both, and those
+The paper's Table I uses the 61 blocks; its text also gives the numbers for all 115. `analyse.py` prints both, and those
 of the harness's rule without rules 2 and 3. The paper's criterion for a difference is that all five repetitions of one
 condition lie on the same side of all five of the other. By it, the conditions never differ in passing runs. In the time
-until both requests are finished, `serial` < `separate` < `parallel` holds over the 115 blocks. Over the 62, the order is
+until both requests are finished, `serial` < `separate` < `parallel` holds over the 115 blocks. Over the 61, the order is
 the same within each repetition, but only `serial` < `parallel` meets the criterion.
+
+## Corrections
+
+**2026-12-29: when a model call ended.** The tool writes a line of `turns.jsonl` after it has run the tools that the call
+asked for. `analyse.py` took the time of that line for the end of the call, so every call seemed to begin and end later
+than it did, by the time its tools took (`tool_ms`; median 0.02 s, over 1 s for 4 % of the calls). It now subtracts that
+time. No rule was changed.
+
+Rule 3 looks at the calls that end within 38 s, so one block is no longer kept: `dottxt_ai_outlines_task/task1655` 6+7,
+repetition 4. In its `parallel` run, a call ended after 34.6 s and its shell command took 3.8 s more, so it was counted
+as ending after 38.4 s. With this call, the run's early speed is 87 tokens/s instead of 49, too far from the median of
+53.7. The other numbers changed because this block is missing; only the overlap of calls and the early speeds also
+changed by themselves. **No conclusion changed:** which conditions differ by the paper's criterion, and the order of the
+three in every repetition, are as before.
+
+| kept blocks (Table I) | before | now |
+| --- | --- | --- |
+| blocks; in repetition 4 | 62; 14 | 61; 13 |
+| runs outside 25 %: `parallel`; faster | 21; 58 | 22; 59 |
+| early speed, median of the 345 runs, tokens/s | 53.6 | 53.7 |
+| passed: `separate`, `serial`, `parallel` | 51, 53, 55 of 62 | 51, 52, 55 of 61 |
+| both finished, median, s: `separate`, `serial`, `parallel` | 389.45, 198.41, 555.12 | 416.81, 198.41, 557.42 |
+| - in repetition 4 | 389.45, 180.60, 534.65 | 416.81, 182.09, 664.06 |
+| A finished, median, s | 248.48, 198.41, 401.84 | 248.48, 198.41, 408.99 |
+| - in repetition 4 | 267.58, 180.60, 401.84 | 291.93, 182.09, 408.99 |
+| both finished, `parallel` / `serial`: median ratio; `parallel` later | 2.38; 55 of 62 | 2.41; 54 of 61 |
+| both finished, `parallel` / `separate`: median ratio; `parallel` later | 1.43; 49 of 61 | 1.43; 49 of 60 |
+| B's first token sooner under `parallel` than under `serial` | 22 of 62 | 22 of 61 |
+| model calls: `separate`, `serial`, `parallel` | 39, 16, 30 | 40, 17, 31 |
+| input tokens per run, thousands | 544.6, 275.4, 783.4 | 544.7, 277.6, 784.2 |
+| input tokens per call | 13658.5, 19532.5, 21290.8 | 13695.0, 19551.0, 21464.0 |
+| uncached input tokens per call | 2411.2, 2640.8, 3283.8 | 2415.5, 2638.0, 3279.0 |
+| call time that overlaps, % | 71.6, 0.0, 87.4 | 71.7, 0.0, 88.5 |
+| B's request to its first token, s | 9.0, 14.7, 17.0 | 9.0, 14.9, 17.0 |
+| first token of a call, s | 8.8, 6.4, 15.3 | 8.9, 6.4, 15.8 |
+| output tokens per second of a call | 34.3, 60.7, 32.7 | 32.9, 60.8, 32.7 |
+
+Over all 115 blocks, only the overlap of calls in `parallel` changed: from 85.3 % to 85.2 %, and by the harness's rule from
+85.6 % to 85.7 %. `report.md` does not use the times of calls and is unchanged.
 
 ## Limits
 

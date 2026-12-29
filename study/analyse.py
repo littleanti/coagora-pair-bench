@@ -40,6 +40,23 @@ def seconds(stamp):
     return (time if time.tzinfo else time.replace(tzinfo=datetime.timezone.utc)).timestamp()
 
 
+def call_of(e):
+    """A model call, from its line in turns.jsonl. The tool writes the line after it has run the tools that the call asked
+    for, so the call itself ended `tool_ms` before the line's time (README.md, Corrections)."""
+    tools_s = (e.get("tool_ms") or 0) / 1000
+    end = seconds(e["timestamp"]) - tools_s
+    return {
+        "start": end - e["llm_ms"] / 1000,
+        "end": end,
+        "tools_s": tools_s,
+        "first_token_s": e["ttft_ms"] / 1000,
+        "writing_s": (e["llm_ms"] - e["ttft_ms"]) / 1000,
+        "input": (e["input_tokens"] or 0) + (e["cache_read_input_tokens"] or 0),
+        "uncached": e["input_tokens"] or 0,
+        "output": e["output_tokens"] or 0,
+    }
+
+
 def read_archive():
     """Three tables by (run folder, attempt): the model calls, from every room's turns.jsonl; how many calls had no answer
     (no first token), which have no speed and are left out; and how long B waited for the first token of an answer, from
@@ -62,18 +79,7 @@ def read_archive():
                 continue
             for e in entries:
                 if e.get("llm_ms") and e.get("ttft_ms") is not None:
-                    end = seconds(e["timestamp"])
-                    calls[run, int(attempt.split("-")[1])].append(
-                        {
-                            "start": end - e["llm_ms"] / 1000,
-                            "end": end,
-                            "first_token_s": e["ttft_ms"] / 1000,
-                            "writing_s": (e["llm_ms"] - e["ttft_ms"]) / 1000,
-                            "input": (e["input_tokens"] or 0) + (e["cache_read_input_tokens"] or 0),
-                            "uncached": e["input_tokens"] or 0,
-                            "output": e["output_tokens"] or 0,
-                        }
-                    )
+                    calls[run, int(attempt.split("-")[1])].append(call_of(e))
                 else:
                     unanswered[run, int(attempt.split("-")[1])] += 1
     return calls, unanswered, b_waits
