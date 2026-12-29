@@ -172,7 +172,7 @@ def _checked(args, client, tools: dict, image: dict, name: str, task: str, pairs
                 client, images, tool["volume"], settings, dataset, source, sorted(features),
                 lambda t: print(t, flush=True),
             )  # fmt: skip
-            wrong = clock.trouble(watch.seen())
+            wrong = clock.trouble_after(watch)
         if wrong:
             raise UsageError(f"{wrong} while {task} was checked, so the result is not kept. {clock.ADVICE}")
         store.write(path, known, new=False)

@@ -460,6 +460,25 @@ def test_with_a_wrong_clock_prepare_keeps_what_it_has_and_checks_nothing_new(tmp
     assert asked == [TASK] * 2 and len(looked) == 1 and (tmp_path / "checks.json").read_bytes() == before
 
 
+@pytest.mark.parametrize(
+    "step, looks, says",
+    [
+        (0.02, 10, ""),  # 0.2 s in 3000 s, little by little: a task whose tests wait for a network
+        (0.02, 30, "moved by 0.6 s in all"),  # little by little, but too fast for drift
+        (0.2, 1, "moved by 0.2 s in all"),  # at once
+    ],
+)
+def test_a_long_look_forgives_slow_drift_only(monkeypatch, step, looks, says):
+    now = [0.0, 0.0]
+    monkeypatch.setattr(clock, "read", lambda: (now[0], now[0], now[1]))
+    monkeypatch.setattr(clock.Watch, "_look_often", lambda self: None)
+    with clock.Watch() as watch:
+        for _ in range(looks):
+            now[0], now[1] = now[0] + 3000 / looks, now[1] + step
+            watch.seen()
+        assert clock.trouble_after(watch) == (f"this machine's clock {says}" if says else "")
+
+
 class Room:
     """Stands in for a room in ``containers.session``; its people end at 5 and 40 s."""
 

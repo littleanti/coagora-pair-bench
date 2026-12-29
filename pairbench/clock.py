@@ -91,6 +91,12 @@ def only_drifted(seen: dict, seconds: float, step: float) -> bool:
     return speed_is_right and seen["clock_jump_s"] > JUMP_TOLERANCE_S and slowly
 
 
+def trouble_after(watch: Watch) -> str:
+    """What was wrong while ``watch`` looked, in words, or nothing. Slow drift over a long time is not wrong."""
+    seen = watch.seen()
+    return "" if only_drifted(seen, watch.seconds(), watch.largest_step()) else trouble(seen)
+
+
 def check(seconds: float, say: Callable[[str], None]) -> str:
     """Watch for so long, or until something is wrong; what is wrong, or nothing."""
     say(f"looking at this machine's clock for up to {seconds:.0f} s")
