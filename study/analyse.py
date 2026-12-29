@@ -40,18 +40,27 @@ def seconds(stamp):
     return (time if time.tzinfo else time.replace(tzinfo=datetime.timezone.utc)).timestamp()
 
 
-def read_calls():
-    """(run folder, attempt) -> the model calls of that attempt, from every room's turns.jsonl. Also the calls without an
-    answer (no first token), which have no speed and are left out: how many, per attempt."""
+def read_archive():
+    """Three tables by (run folder, attempt): the model calls, from every room's turns.jsonl; how many calls had no answer
+    (no first token), which have no speed and are left out; and how long B waited for the first token of an answer, from
+    concurrency.jsonl."""
     calls = collections.defaultdict(list)
     unanswered = collections.Counter()
+    b_waits = {}
     with tarfile.open(HERE / "raw.tar.xz") as archive:
         for member in archive:
-            if not member.name.endswith("/turns.jsonl"):
+            if not member.name.endswith(("/turns.jsonl", "/concurrency.jsonl")):
                 continue
-            _, run, attempt = member.name.split("/")[:3]
-            for line in archive.extractfile(member).read().decode("utf-8").splitlines():
-                e = json.loads(line)
+            _, run, attempt, room = member.name.split("/")[:4]
+            entries = [json.loads(line) for line in archive.extractfile(member).read().decode("utf-8").splitlines()]
+            if member.name.endswith("/concurrency.jsonl"):
+                people = first_token_waits(entries)
+                if room == "room-2":
+                    b_waits[run, int(attempt.split("-")[1])] = people[0]
+                elif len(people) > 1:
+                    b_waits[run, int(attempt.split("-")[1])] = people[1]
+                continue
+            for e in entries:
                 if e.get("llm_ms") and e.get("ttft_ms") is not None:
                     end = seconds(e["timestamp"])
                     calls[run, int(attempt.split("-")[1])].append(
@@ -61,12 +70,39 @@ def read_calls():
                             "first_token_s": e["ttft_ms"] / 1000,
                             "writing_s": (e["llm_ms"] - e["ttft_ms"]) / 1000,
                             "input": (e["input_tokens"] or 0) + (e["cache_read_input_tokens"] or 0),
+                            "uncached": e["input_tokens"] or 0,
                             "output": e["output_tokens"] or 0,
                         }
                     )
                 else:
                     unanswered[run, int(attempt.split("-")[1])] += 1
-    return calls, unanswered
+    return calls, unanswered, b_waits
+
+
+def first_token_waits(entries):
+    """Per person of a room, in the order of their first requests: seconds until the first token generated for it."""
+    asked, answered, people = {}, {}, {}
+    for e in entries:
+        if e["event"] == "turn" and e["phase"] == "enqueue":
+            asked.setdefault(e["request"], e)
+        if e["event"] == "turn" and e["phase"] == "first_token":
+            answered.setdefault(e["request"], e)
+    for request, e in sorted(asked.items(), key=lambda item: item[1]["mono_ms"]):
+        people.setdefault(e["conn"], (answered[request]["mono_ms"] - e["mono_ms"]) / 1000 if request in answered else None)
+    return list(people.values())
+
+
+def overlapping(calls):
+    """The share of all call time during which another call of the same run was open."""
+    shared = 0.0
+    for call in calls:
+        reached = call["start"]
+        for other in sorted((c for c in calls if c is not call), key=lambda c: c["start"]):
+            begin, end = max(other["start"], reached), min(other["end"], call["end"])
+            if end > begin:
+                shared += end - begin
+                reached = end
+    return shared / sum(c["end"] - c["start"] for c in calls)
 
 
 def long_enough(call):
@@ -109,7 +145,7 @@ def shown(value):
     return "unfinished" if value == math.inf else f"{value:.2f}"
 
 
-def report(name, blocks, rows, rescored, calls):
+def report(name, blocks, rows, rescored, calls, b_waits):
     sizes = [sum(k[3] == r for k in blocks) for r in REPETITIONS]
     print(f"\n== {name}: {len(blocks)} blocks, per repetition {sizes}, from {len({k[:3] for k in blocks})} pairs")
     numbers = {}
@@ -145,6 +181,9 @@ def report(name, blocks, rows, rescored, calls):
             facts["model calls", c].append(len(run))
             facts["input tokens per run, thousands", c].append(sum(x["input"] for x in run) / 1000)
             facts["input tokens per call", c].append(median(x["input"] for x in run))
+            facts["uncached input tokens per call", c].append(median(x["uncached"] for x in run))
+            facts["call time that overlaps, %", c].append(100 * overlapping(run))
+            facts["B's request to its first token, s", c].append(b_waits[folder(key), b[c]["attempt"]])
             facts["first token of a call, s", c].append(median(x["first_token_s"] for x in run))
             speeds = [x["output"] / x["writing_s"] for x in run if long_enough(x)]
             if speeds:
@@ -153,6 +192,9 @@ def report(name, blocks, rows, rescored, calls):
         attempt = b["separate"]["attempt"]
         scored = rescored.get((key, attempt)) or rows[key, attempt]
         merged_clean += bool(scored["merge"]["passed_as_merged"])
+    waits = {c: facts["B's request to its first token, s", c] for c in CONDITIONS}
+    sooner = sum(p < s for p, s in zip(waits["parallel"], waits["serial"], strict=True))
+    print(f"  B's first token came sooner under parallel than under serial in {sooner} of {len(blocks)}")
     print(f"  separate runs that passed as merged by git, without resolving: {merged_clean}")
     for fact in dict.fromkeys(f for f, _ in facts):
         print(f"  {fact:36}" + "".join(f"{c} {median(facts[fact, c]):.1f}   " for c in CONDITIONS))
@@ -161,7 +203,7 @@ def report(name, blocks, rows, rescored, calls):
 def main():
     rows = {(tuple(r["key"]), r["attempt"]): r for r in read_lines(HERE / "results.jsonl")}
     rescored = {(tuple(e["key"]), e["attempt"]): e for e in json.loads((HERE / "rescored.json").read_text(encoding="utf-8"))}
-    calls, unanswered = read_calls()
+    calls, unanswered, b_waits = read_archive()
 
     first_drifted = {}
     for (key, attempt), row in sorted(rows.items(), key=lambda item: item[0][1]):
@@ -188,9 +230,9 @@ def main():
 
     all_blocks = blocks_of(originals)
     kept = {k: b for k, b in all_blocks.items() if all(near["run", k[0], k[1], k[2], c, k[3]] for c in CONDITIONS)}
-    report("harness", blocks_of(harness), rows, rescored, calls)
-    report("originals", all_blocks, rows, rescored, calls)
-    report("kept (Table I)", kept, rows, rescored, calls)
+    report("harness", blocks_of(harness), rows, rescored, calls, b_waits)
+    report("originals", all_blocks, rows, rescored, calls, b_waits)
+    report("kept (Table I)", kept, rows, rescored, calls, b_waits)
 
     if "--blocks" in sys.argv:
         print("\ntask, features, repetition, kept; per condition: early speed, passed, both finished")
