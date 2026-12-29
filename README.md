@@ -13,8 +13,11 @@ The people are scripted. The tasks and the scoring come from
 [CooperBench](https://github.com/cooperbench/CooperBench) at commit
 `5dc92519f5970f441063af6370fd46c52fc7cb6f` ([paper](https://arxiv.org/abs/2601.13295); its README states
 the MIT licence). They are fetched by `pairbench prepare`;
-nothing of them is stored in this repository. The tool under test is `agent-cli`, opened as a room
+nothing of them is stored in this repository, except what appears in the study's patches and conversations. The tool under test is `agent-cli`, opened as a room
 with its `web` command.
+
+The results of the study made with this harness, and a script that computes its numbers, are in
+[`study/`](study/README.md).
 
 ## Requirements
 

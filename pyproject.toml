@@ -29,6 +29,7 @@ version = {attr = "pairbench.__version__"}
 
 [tool.ruff]
 line-length = 120
+extend-exclude = ["study/rescore.py", "study/void.py"]  # kept as they were run
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "B", "UP"]

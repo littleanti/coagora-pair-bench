@@ -1,0 +1,376 @@
+[
+ {
+  "key": [
+   "run",
+   "dspy_task/task8394",
+   3,
+   5,
+   "parallel",
+   1
+  ],
+  "attempt": 1,
+  "passed": false,
+  "tests": [
+   {
+    "passed": false,
+    "feature": 3,
+    "state": "tests ran",
+    "tests_passed": 10,
+    "tests_failed": 4
+   },
+   {
+    "passed": true,
+    "feature": 5,
+    "state": "tests ran",
+    "tests_passed": 30,
+    "tests_failed": 0
+   }
+  ],
+  "a_finished_s": null,
+  "both_finished_s": null,
+  "stops": {
+   "A": "time_limit",
+   "B": "finished"
+  },
+  "merge": null,
+  "instead_of": {
+   "attempt": 2,
+   "passed": true,
+   "a_finished_s": 844.889,
+   "both_finished_s": 1033.459
+  },
+  "control": {
+   "scored_then": true,
+   "scored_now": true
+  }
+ },
+ {
+  "key": [
+   "run",
+   "pillow_task/task290",
+   2,
+   3,
+   "separate",
+   1
+  ],
+  "attempt": 1,
+  "passed": true,
+  "tests": [
+   {
+    "passed": true,
+    "feature": 2,
+    "state": "tests ran",
+    "tests_passed": 9,
+    "tests_failed": 0
+   },
+   {
+    "passed": true,
+    "feature": 3,
+    "state": "tests ran",
+    "tests_passed": 9,
+    "tests_failed": 0
+   }
+  ],
+  "a_finished_s": 1863.08,
+  "both_finished_s": 2572.686,
+  "stops": {
+   "A": "finished",
+   "B": "finished"
+  },
+  "merge": {
+   "status": "conflicts",
+   "applied": [
+    "applied",
+    "applied"
+   ],
+   "passed_as_merged": false
+  },
+  "instead_of": {
+   "attempt": 2,
+   "passed": true,
+   "a_finished_s": 956.02,
+   "both_finished_s": 1102.983
+  },
+  "control": {
+   "scored_then": true,
+   "scored_now": true
+  }
+ },
+ {
+  "key": [
+   "run",
+   "pillow_task/task25",
+   2,
+   3,
+   "parallel",
+   2
+  ],
+  "attempt": 1,
+  "passed": false,
+  "tests": [
+   {
+    "passed": true,
+    "feature": 2,
+    "state": "tests ran",
+    "tests_passed": 193,
+    "tests_failed": 0
+   },
+   {
+    "passed": false,
+    "feature": 3,
+    "state": "tests ran",
+    "tests_passed": 193,
+    "tests_failed": 1
+   }
+  ],
+  "a_finished_s": 2164.691,
+  "both_finished_s": 2201.536,
+  "stops": {
+   "A": "finished",
+   "B": "finished"
+  },
+  "merge": null,
+  "instead_of": {
+   "attempt": 2,
+   "passed": true,
+   "a_finished_s": 636.941,
+   "both_finished_s": 775.164
+  },
+  "control": {
+   "scored_then": true,
+   "scored_now": true
+  }
+ },
+ {
+  "key": [
+   "run",
+   "pillow_task/task290",
+   2,
+   3,
+   "parallel",
+   2
+  ],
+  "attempt": 1,
+  "passed": true,
+  "tests": [
+   {
+    "passed": true,
+    "feature": 2,
+    "state": "tests ran",
+    "tests_passed": 9,
+    "tests_failed": 0
+   },
+   {
+    "passed": true,
+    "feature": 3,
+    "state": "tests ran",
+    "tests_passed": 9,
+    "tests_failed": 0
+   }
+  ],
+  "a_finished_s": 2647.507,
+  "both_finished_s": 2647.507,
+  "stops": {
+   "A": "finished",
+   "B": "finished"
+  },
+  "merge": null,
+  "instead_of": {
+   "attempt": 2,
+   "passed": true,
+   "a_finished_s": 800.49,
+   "both_finished_s": 1160.347
+  },
+  "control": {
+   "scored_then": true,
+   "scored_now": true
+  }
+ },
+ {
+  "key": [
+   "run",
+   "pillow_task/task290",
+   3,
+   5,
+   "parallel",
+   2
+  ],
+  "attempt": 1,
+  "passed": false,
+  "tests": [
+   {
+    "passed": false,
+    "feature": 3,
+    "state": "tests ran",
+    "tests_passed": 7,
+    "tests_failed": 2
+   },
+   {
+    "passed": true,
+    "feature": 5,
+    "state": "tests ran",
+    "tests_passed": 9,
+    "tests_failed": 0
+   }
+  ],
+  "a_finished_s": null,
+  "both_finished_s": null,
+  "stops": {
+   "A": "time_limit",
+   "B": "finished"
+  },
+  "merge": null,
+  "instead_of": {
+   "attempt": 2,
+   "passed": true,
+   "a_finished_s": 636.095,
+   "both_finished_s": 675.676
+  },
+  "control": {
+   "scored_then": true,
+   "scored_now": true
+  }
+ },
+ {
+  "key": [
+   "run",
+   "pillow_task/task290",
+   2,
+   3,
+   "parallel",
+   3
+  ],
+  "attempt": 1,
+  "passed": true,
+  "tests": [
+   {
+    "passed": true,
+    "feature": 2,
+    "state": "tests ran",
+    "tests_passed": 9,
+    "tests_failed": 0
+   },
+   {
+    "passed": true,
+    "feature": 3,
+    "state": "tests ran",
+    "tests_passed": 9,
+    "tests_failed": 0
+   }
+  ],
+  "a_finished_s": 1156.54,
+  "both_finished_s": 2607.383,
+  "stops": {
+   "A": "finished",
+   "B": "finished"
+  },
+  "merge": null,
+  "instead_of": {
+   "attempt": 3,
+   "passed": false,
+   "a_finished_s": 1234.608,
+   "both_finished_s": 1279.689
+  },
+  "control": {
+   "scored_then": false,
+   "scored_now": false
+  }
+ },
+ {
+  "key": [
+   "run",
+   "pallets_click_task/task2800",
+   6,
+   7,
+   "parallel",
+   4
+  ],
+  "attempt": 1,
+  "passed": false,
+  "tests": [
+   {
+    "passed": true,
+    "feature": 6,
+    "state": "tests ran",
+    "tests_passed": 79,
+    "tests_failed": 0
+   },
+   {
+    "passed": false,
+    "feature": 7,
+    "state": "tests ran",
+    "tests_passed": 70,
+    "tests_failed": 2
+   }
+  ],
+  "a_finished_s": null,
+  "both_finished_s": null,
+  "stops": {
+   "A": "time_limit",
+   "B": "time_limit"
+  },
+  "merge": null,
+  "instead_of": {
+   "attempt": 2,
+   "passed": false,
+   "a_finished_s": 535.46,
+   "both_finished_s": 661.757
+  },
+  "control": {
+   "scored_then": false,
+   "scored_now": false
+  }
+ },
+ {
+  "key": [
+   "run",
+   "pallets_jinja_task/task1621",
+   6,
+   7,
+   "separate",
+   5
+  ],
+  "attempt": 1,
+  "passed": false,
+  "tests": [
+   {
+    "passed": false,
+    "feature": 6,
+    "state": "tests ran",
+    "tests_passed": 40,
+    "tests_failed": 9
+   },
+   {
+    "passed": true,
+    "feature": 7,
+    "state": "tests ran",
+    "tests_passed": 49,
+    "tests_failed": 0
+   }
+  ],
+  "a_finished_s": null,
+  "both_finished_s": null,
+  "stops": {
+   "A": "time_limit",
+   "B": "finished"
+  },
+  "merge": {
+   "status": "clean",
+   "applied": [
+    "skipped",
+    "applied"
+   ],
+   "passed_as_merged": false
+  },
+  "instead_of": {
+   "attempt": 2,
+   "passed": true,
+   "a_finished_s": 259.889,
+   "both_finished_s": 259.939
+  },
+  "control": {
+   "scored_then": true,
+   "scored_now": true
+  }
+ }
+]
