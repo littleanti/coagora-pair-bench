@@ -16,7 +16,7 @@ import time
 import uuid
 from pathlib import Path
 
-from pairbench.relay import Relay, read_usage
+from pairbench.relay import BROKE, Relay, broke, read_usage
 
 RECORDED = Path(__file__).with_name("e5_calls.json")
 #: If more of the calls fail, the server was not as busy as it should have been.
@@ -109,6 +109,8 @@ class Load:
             for line in answer:
                 if b'"usage"' in line:
                     read_usage(line, seen)
+                if broke(line):
+                    failure = BROKE
             if answer.status != 200:
                 failure = f"HTTP {answer.status}"
             elif answer.length or (answer.chunked and answer.chunk_left is not None):

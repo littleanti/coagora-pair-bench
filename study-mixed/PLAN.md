@@ -229,3 +229,16 @@ differs from run to run, so the right answer does too. `serial-load` leaves out 
   other condition. For this decision we looked at the
   sizes of the extra calls, at the share of overlapping call time and at the output speed, not at answers, tests or
   times until something was finished.
+- **2026-12-30, after 54 counted runs: runs without a working model server were counted.** At about 7:00 local time the
+  server ran out of memory. From then on it began almost every answer well (status 200) and then sent an error in place
+  of the text. The harness knew only failures with another status or a broken connection, so it did not see these. The
+  tool asks again at once in this case and gives up with "No progress: the last 10 responses produced nothing new (last:
+  server error)". By the rule above, a request that ended because a model call failed says nothing, so the harness now
+  treats this ending like "LLM call failed", and counts such errors as failures of the server, also for the extra calls.
+  An answer that breaks off within a tool call is reported in the same form but is the model's doing, and stays a result.
+  The rule itself is unchanged. It voids six runs, all of `pallets_jinja_task/task1465` (2+3: `parallel`, `choice`; 2+6:
+  `serial-late`, `serial`, `parallel`, `choice`); in five of them no call at all was answered. They are made again when
+  the server works. A script picked them only by how each request ended; the calls' error records agree, and none of the
+  other 48 runs has such an error. We did not look at answers, tests or times until something was finished. Two things to
+  know: the first error came during a `parallel` run, and the records cannot tell whether its load had a part in it; and
+  2+3 keeps its `serial-late` and `serial` runs from before the outage beside later runs of `parallel` and `choice`.

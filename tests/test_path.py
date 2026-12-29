@@ -226,6 +226,11 @@ def _error(status: str, extra: str = "") -> bytes:
     return f"HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra}Content-Length: {len(text)}\r\n\r\n".encode() + text
 
 
+def _stream(*events: str) -> bytes:
+    return HEAD + b"\r\n" + b"".join(f"data: {event}\n\n".encode() for event in (*events, "[DONE]"))
+
+
+BEGUN = '{"choices": [{"delta": {"reasoning_content": "User"}}]}'
 FAULTS = {
     "busy": (_error("429 Too Many Requests", "Retry-After: 7\r\n"), "HTTP 429"),
     "down": (_error("503 Service Unavailable"), "HTTP 503"),
@@ -233,6 +238,16 @@ FAULTS = {
     "no answer": (b"", "connection failed (RemoteDisconnected)"),
     "breaks off in chunks": (HEAD + b"Transfer-Encoding: chunked\r\n\r\n" + chunk(b"data: 1\n\n"), "connection failed (IncompleteRead)"),
     "breaks off in a chunk": (HEAD + b"Transfer-Encoding: chunked\r\n\r\n64\r\ndata: 1\n\n", "connection failed (IncompleteRead)"),
+    "error in the answer": (
+        _stream(BEGUN, '{"error": {"message": "Insufficient Memory", "type": "server_error"}}'),
+        "HTTP 200, then a server error",
+    ),
+    "error as a word": (_stream(BEGUN, '{"error": "busy"}'), "HTTP 200, then a server error"),
+    "the model stops in a tool call": (
+        _stream(BEGUN, '{"error": {"message": "cut", "type": "x", "code": "incomplete_tool_call"}}'),
+        None,
+    ),
+    "the model writes about an error": (_stream('{"choices": [{"delta": {"content": "{\\"error\\": 1}"}}], "error": null}'), None),
     "shorter than announced": (HEAD + b"Content-Length: 500\r\n\r\ndata: 1\n\n", "connection failed (IncompleteRead)"),
 }  # fmt: skip
 
@@ -255,6 +270,25 @@ def test_the_tool_sees_a_fault_as_it_would_without_us(fault):
     assert [what for _, what in relay.failures] == ([noted] if noted else [])
     if fault.startswith(("breaks", "shorter", "no")):
         assert len(through) == 1 and relay.outage(10) == noted
+
+
+def test_an_error_counts_too_if_the_tool_reads_no_further():
+    def answer(sock, body) -> None:
+        sock.sendall(HEAD + b'\r\ndata: {"error": {"message": "Insufficient Memory"}}\n\n')
+        server.wait_for_hang_up(sock)
+
+    server = Server(answer)
+    with way(server) as (port, relay):
+        conn, there = call(port, {})
+        assert b"error" in there.readline()
+        there.close()
+        conn.close()
+        for _ in range(200):
+            if relay.failures:
+                break
+            time.sleep(0.05)
+    assert [what for _, what in relay.failures] == ["HTTP 200, then a server error"]
+    assert relay.latest == {"": "HTTP 200, then a server error"} and relay.outage(10) == ""
 
 
 def test_a_server_that_is_not_there():

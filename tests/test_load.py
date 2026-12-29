@@ -44,6 +44,10 @@ def server():
                 except OSError:
                     not_there.set()
                     return
+            if state.get("error"):
+                self.wfile.write(b'data: {"error": {"message": "Insufficient Memory", "type": "server_error"}}\n\n')
+                self.wfile.write(b"data: [DONE]\n\n")
+                return
             words = len(body["messages"][0]["content"].split())
             usage = {"prompt_tokens": 2 * words, "completion_tokens": body["max_tokens"]}
             self.wfile.write(f"data: {json.dumps({'choices': [], 'usage': usage})}\n\ndata: [DONE]\n\n".encode())
@@ -127,7 +131,12 @@ def test_the_open_call_ends_at_the_server_too(server, recorded):
 
 
 @pytest.mark.parametrize(
-    "trouble, failure", [({"status": 503}, "HTTP 503"), ({"breaks": True}, "the answer broke off")]
+    "trouble, failure",
+    [
+        ({"status": 503}, "HTTP 503"),
+        ({"breaks": True}, "the answer broke off"),
+        ({"error": True}, "HTTP 200, then a server error"),
+    ],
 )
 def test_a_failure_is_written_down_and_the_next_call_comes_a_second_later(server, recorded, trouble, failure):
     relay, seen, state = server

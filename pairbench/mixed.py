@@ -38,8 +38,11 @@ BEFORE_B_S = 2.0
 
 _EDITORS = ("write_file", "edit_file")
 #: A request that the tool gave up because a model call failed says nothing about the condition, unless the server
-#: refused what the tool had sent (too long, malformed).
-_CUT_OFF = re.compile(r"LLM call failed(?!.*\b4(?:00|13|22) Client Error)", re.S)
+#: refused what the tool had sent (too long, malformed). If the error comes in an answer that began well, the tool asks
+#: again at once and stops after ten responses in a row without anything new.
+_CUT_OFF = re.compile(
+    r"LLM call failed(?!.*\b4(?:00|13|22) Client Error)|No progress: .*\(last: server error\)", re.S
+)
 
 
 # --------------------------------------------------------------------------- the questions

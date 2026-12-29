@@ -381,6 +381,8 @@ def test_a_room_that_ends_before_somebody_sent_is_a_result():
         ("tool_error", "LLM call failed (iter=13): 409 Client Error: Conflict for url: x", True),
         ("tool_error", "LLM call failed (iter=12): ConnectionError: closed by the server", True),
         ("tool_error", "LLM call failed (iter=1): 400 Client Error: too long", False),
+        ("tool_error", "No progress: the last 10 responses produced nothing new (last: server error). Stopping.", True),
+        ("tool_error", "No progress: the last 10 responses produced nothing new (last: wait refused). Stopping.", False),
         ("tool_error", "the turn ended without an answer", False),
         ("finished", "LLM call failed", False),
     ],

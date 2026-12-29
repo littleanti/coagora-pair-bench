@@ -81,6 +81,23 @@ def read_usage(line: bytes, seen: dict[str, int]) -> None:
             seen[name] = max(seen.get(name, 0), value)
 
 
+#: An error that arrives in an answer that began well (status 200), for example when the server ran out of memory.
+BROKE = "HTTP 200, then a server error"
+
+
+def broke(line: bytes) -> bool:
+    """Whether the server says in this line of a streamed answer that it failed. An answer that ends within a tool
+    call is reported in the same form, but there the model stopped, not the server."""
+    if b'"error"' not in line:
+        return False
+    try:
+        error = json.loads(line.strip().removeprefix(b"data:")).get("error")
+    except (ValueError, AttributeError):
+        return False
+    codes = (error.get("code"), error.get("type")) if isinstance(error, dict) else ()
+    return bool(error) and "incomplete_tool_call" not in codes
+
+
 _TURN = b"## Your turn\\n"
 _NAME = re.compile(rb"\[([^\]\\]+)\]")
 
@@ -242,8 +259,9 @@ class Relay:
             _end_together(handler.connection, conn.sock, hung_up)
             conn.request("POST", self._path(handler.path), raw, {**headers, **self._auth()})
             self._over(owner, self._answer(handler, conn.getresponse(), seen))
-        except _Tool:
-            pass  # it does not want the rest (a stopped turn)
+        except _Tool as e:  # it does not want the rest (a stopped turn, or the server's error is all it needs)
+            if e.failure:
+                self._over(owner, e.failure)
         except (OSError, http.client.HTTPException) as e:
             # The connection closes without an end: the tool sees what it would see without us.
             if not hung_up.is_set():
@@ -267,11 +285,13 @@ class Relay:
         handler.send_header("Transfer-Encoding", "chunked")
         handler.send_header("Connection", "close")
 
+        failure = ""
+
         def pass_on(data: bytes) -> None:
             try:
                 handler.wfile.write(data)
             except OSError:
-                raise _Tool from None
+                raise _Tool(failure) from None
 
         try:
             handler.end_headers()
@@ -282,6 +302,8 @@ class Relay:
         for line in lines:
             if b'"usage"' in line:
                 read_usage(line, seen)
+            if good and broke(line):
+                failure = BROKE
             line = real.sub(lambda m: m.group(1) + label, line)
             pass_on(b"%x\r\n%s\r\n" % (len(line), line) if line else b"")
         # http.client does not mind an answer that ends between two chunks or before its announced length.
@@ -289,11 +311,14 @@ class Relay:
             raise http.client.IncompleteRead(b"")
         pass_on(b"0\r\n\r\n")
         trouble = answer.status in SERVER_TROUBLE or answer.status >= 500
-        return f"HTTP {answer.status}" if trouble else ""
+        return f"HTTP {answer.status}" if trouble else failure
 
 
 class _Tool(Exception):
     """The tool ended the call."""
+
+    def __init__(self, failure: str = "") -> None:
+        self.failure = failure  # of the server, before that
 
 
 def _end_together(tool: socket.socket, server: socket.socket, hung_up: threading.Event) -> None:
