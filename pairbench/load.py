@@ -21,6 +21,8 @@ from pairbench.relay import Relay, read_usage
 RECORDED = Path(__file__).with_name("e5_calls.json")
 #: If more of the calls fail, the server was not as busy as it should have been.
 MAX_FAILED = 0.1
+#: If the calls that ended by themselves wrote a smaller share of their output, neither.
+MIN_WRITTEN = 0.8
 #: Common words, about one token each.
 _WORDS = (
     "the of and to in is that for it was on are as with his they at be this from have or by one had not but what all "
@@ -28,9 +30,11 @@ _WORDS = (
     "would other into has more her two like him see time could no make than first been its who now people my made over "
     "did down only way find use may water long little very after words called just where most know"
 ).split()
+#: Long enough for the longest recorded output (6979 tokens). A request without an end ("go on and on") does not work:
+#: the model gives up early.
 _TASK = (
-    "\n\nThe text above has no meaning. Count upwards from 1 in digits, with a space between the numbers. Go on and on "
-    "without a comment, and do not stop before 1000000."
+    "\n\nThe text above has no meaning. Write out every whole number from 1 to 3000 in digits, separated by spaces, "
+    "leaving none out. Begin at once with 1 2 3."
 )
 
 

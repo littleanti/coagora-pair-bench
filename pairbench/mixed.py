@@ -170,7 +170,7 @@ class MixedLab(runner.Lab):
         trouble += [f"model server: {p['detail']}" for p in people.values() if was_cut_off(p)]
         extra = done.results[0].get("load", [])
         if row["condition"] == LOAD:
-            row["load"], wrong = describe_load(extra, people.get("B", {}).get("sent_s") is not None)
+            row["load"], wrong = describe_load(extra, people.get("B", {}).get("sent_s") is not None, not self.mock)
             trouble.append(wrong)
             (folder / "load.json").write_text(json.dumps(extra, indent=1) + "\n", encoding="utf-8")
         row["early_answers"] = collect.early_answers(folder)
@@ -213,20 +213,27 @@ def was_cut_off(person: dict) -> bool:
     return person["stop_reason"] == TOOL_ERROR and bool(_CUT_OFF.match(person["detail"]))
 
 
-def describe_load(calls: list[dict], expected: bool) -> tuple[dict, str]:
+def describe_load(calls: list[dict], expected: bool, real: bool = True) -> tuple[dict, str]:
     """The extra calls of a run in numbers, and what is wrong with them. The last one is cut off when both features
-    are finished, so its tokens are not known. None are ``expected`` if the room ended before B's request."""
+    are finished, so its tokens are not known. None are ``expected`` if the room ended before B's request. Only a
+    ``real`` model writes as much as it is asked for."""
     failures = [c["failure"] for c in calls if c["failure"]]
+    whole = [c for c in calls if not (c["cut"] or c["failure"])]
+    asked = {k: sum(c["asked"][k] for c in whole) for k in ("input", "output")}
     kept = {
         "calls": len(calls), "failed": len(failures), "failures": failures[-20:],
         **{k: sum(c["tokens"].get(k, 0) for c in calls) for k in ("input", "cached", "output")},
         # What the calls that ended by themselves should have had.
-        "asked": {k: sum(c["asked"][k] for c in calls if not (c["cut"] or c["failure"])) for k in ("input", "output")},
+        "asked": asked,
     }  # fmt: skip
     if not calls:
         return kept, "no extra call was made" if expected else ""
-    many = len(failures) > load.MAX_FAILED * len(calls)
-    return kept, f"{len(failures)} of {len(calls)} extra calls failed ({failures[-1]})" if many else ""
+    if len(failures) > load.MAX_FAILED * len(calls):
+        return kept, f"{len(failures)} of {len(calls)} extra calls failed ({failures[-1]})"
+    wrote = sum(c["tokens"].get("output", 0) for c in whole)
+    if real and wrote < load.MIN_WRITTEN * asked["output"]:
+        return kept, f"the extra calls wrote {wrote} of {asked['output']} tokens"
+    return kept, ""
 
 
 def describe_times(row: dict, people: dict[str, dict], delays: dict[str, float]) -> list[str]:

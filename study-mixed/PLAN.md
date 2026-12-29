@@ -217,3 +217,15 @@ One model on one server, one benchmark, and pairs whose features the agent solve
 always knows that its feature belongs with A's work. The two questions are simple. What has been changed when D asks
 differs from run to run, so the right answer does too. `serial-load` leaves out the short turns that C and D have in
 `parallel`, and the input that the server had in its cache.
+
+## Changes since the plan was published
+
+- **2026-12-30, after the first block (5 runs): the extra calls of `serial-load`.** They were asked to count without an
+  end, and the model gave up early: the six calls that ended by themselves wrote 912 of 2408 tokens, so the load was
+  weaker than planned. They are now asked for the numbers from 1 to 3000. In six test calls outside the study, this filled
+  the 35, 219, 476, 1385, 3000 and 6979 tokens asked for (6979 is the longest recorded output). A new reason for
+  exclusion: such a run is repeated if its extra calls wrote less than 80 % of the tokens asked for. It voids the one run
+  made so far, whose repeat follows after a pause and with the new code, not at once. Only the diagnosis is concerned, no
+  other condition. For this decision we looked at the
+  sizes of the extra calls, at the share of overlapping call time and at the output speed, not at answers, tests or
+  times until something was finished.

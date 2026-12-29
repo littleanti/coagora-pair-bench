@@ -317,6 +317,17 @@ def test_a_tenth_of_the_extra_calls_may_fail(failed, of, wrong):
     assert kept["asked"]["input"] == 5 * max(of - failed - 1, 0)
 
 
+@pytest.mark.parametrize("wrote, said", [(80, ""), (79, "the extra calls wrote 79 of 100 tokens")])
+def test_extra_calls_that_write_too_little_are_no_load(wrote, said):
+    def one(output, failure="", cut=False):
+        return {"tokens": {"output": output}, "failure": failure, "cut": cut, "asked": {"input": 5, "output": 50}}
+
+    # Neither the call that was cut off nor the one that failed says how much the model writes.
+    calls = [one(50), one(wrote - 50), one(0, failure="x"), *[one(0, cut=True)] * 9]
+    assert mixed.describe_load(calls, True)[1] == said
+    assert mixed.describe_load(calls, True, real=False)[1] == ""
+
+
 def test_questions_need_a_list_and_name_the_pairs_they_cannot_serve(work, monkeypatch, capsys):
     assert call(work, "questions") == 2  # no list in the folder of the mock
     monkeypatch.setattr(mixed, "read_state", lambda client, options: lambda image: (["src/lib.rs"], {}))
