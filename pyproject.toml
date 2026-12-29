@@ -22,7 +22,7 @@ pairbench = "pairbench.cli:main"
 packages = ["pairbench", "pairbench.inroom"]
 
 [tool.setuptools.package-data]
-pairbench = ["known_unstable.json"]
+pairbench = ["known_unstable.json", "e5_calls.json"]
 
 [tool.setuptools.dynamic]
 version = {attr = "pairbench.__version__"}

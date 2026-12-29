@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from pairbench import builds, clock, collect, containers, evaluate, mock_model, store
 from pairbench.inroom.driver import FINISHED, HARNESS_ERROR
@@ -114,7 +114,7 @@ class Lab:
     # ------------------------------------------------------------------ one run
 
     def attempt(self, key: tuple, task_id: str, features: list[int], condition: str) -> dict:
-        raw = self.folder / "raw" / "_".join(str(k).replace("/", "-") for k in key)
+        raw = raw_folder(self.folder, key)
         number = 1 + sum(1 for _ in raw.glob("attempt-*"))
         folder = raw / f"attempt-{number}"
         folder.mkdir(parents=True)
@@ -138,7 +138,7 @@ class Lab:
                 row["harness_error"] = str(e)
             row.update(watch.seen())  # with the scoring: a hidden test can depend on the time of day
         if not self.mock and not row["harness_error"]:
-            row["harness_error"] = clock.trouble(row)
+            row["harness_error"] = self._clock_trouble(row, watch)
         row["wall_s"] = round(time.monotonic() - started, 1)
         store.append(self.folder / "results.jsonl", row)
         return row
@@ -150,32 +150,22 @@ class Lab:
             raise UsageError(f"{task.id} is not prepared: run 'pairbench prepare' for it")
         row["image"] = image["id"]
         volume = self.prepared["tools"][image["flavour"]]["volume"]
-        delays = (0.0, self.config.get("b_delay_s", 0.0))
-        requests = [
-            (role, task.text(f), delay)
-            for role, f, delay in zip("AB", features, delays, strict=False)
-        ]
-        rooms = [[r] for r in requests] if condition == SEPARATE else [requests]
-        jobs = [make_job(self.settings, self.label, people, condition) for people in rooms]
+        jobs = self._jobs(task, features, condition)
         row["commands"] = [" ".join(job["room_cmd"]) for job in jobs]
-        keep = [folder / f"room-{n}" for n in range(1, len(rooms) + 1)]
-        steps = {
-            person["name"]: mock_steps(self.mock, task, feature)
-            for person, feature in zip((p for j in jobs for p in j["people"]), features, strict=True)
-        }
-        with self._model(steps, task) as access:
+        keep = [folder / f"room-{n}" for n in range(1, len(jobs) + 1)]
+        with self._model(self._steps(jobs, task, features), task) as access:
             done = containers.session(
                 self.client, image["id"], volume, self.settings, jobs, access, keep,
                 evaluate.as_scored if condition == SEPARATE else None,
             )  # fmt: skip
         row.update(watch.seen())
-        describe(row, folder, features, done, delays[1])
+        self._describe(row, folder, task, features, done, watch)
         if row["harness_error"]:
             return
         images = {name: entry["id"] for name, entry in self.prepared["images"].items()}
         scored = evaluate.score(
-            self.client, images, self.settings, self.dataset, task, features, condition,
-            done.patches, done.joined,
+            self.client, images, self.settings, self.dataset, task, features,
+            self.SCORED_AS.get(condition, condition), done.patches, done.joined,
         )  # fmt: skip
         # A step that fails here but not with the reference solutions: a broken build, or a new package.
         seen = self.prepared["seen"].get(task.id, {})
@@ -194,6 +184,37 @@ class Lab:
                 raise evaluate.EvaluationError(
                     f"the merge in B's copy ({in_copy}) and test_merged ({by_evaluator}) disagree"
                 )
+
+    # What :mod:`pairbench.mixed` does in another way.
+
+    #: Conditions that the evaluation knows by another name.
+    SCORED_AS: ClassVar[dict[str, str]] = {}
+
+    def _jobs(self, task: Task, features: list[int], condition: str) -> list[dict]:
+        """One job for each room."""
+        delays = (0.0, self.config.get("b_delay_s", 0.0))
+        requests = [
+            (role, task.text(f), delay)
+            for role, f, delay in zip("AB", features, delays, strict=False)
+        ]
+        rooms = [[r] for r in requests] if condition == SEPARATE else [requests]
+        return [make_job(self.settings, self.label, people, condition) for people in rooms]
+
+    def _steps(self, jobs: list[dict], task: Task, features: list[int]) -> dict[str, list[dict]]:
+        """What the scripted model does for each person."""
+        people = (p for j in jobs for p in j["people"])
+        return {p["name"]: mock_steps(self.mock, task, f) for p, f in zip(people, features, strict=True)}
+
+    def _describe(self, row: dict, folder: Path, task: Task, features: list[int], done: containers.Outcome,
+                  watch: clock.Watch) -> None:  # fmt: skip
+        describe(row, folder, features, done, self.config.get("b_delay_s", 0.0))
+
+    def _clock_trouble(self, row: dict, watch: clock.Watch) -> str:
+        return clock.trouble(row)
+
+    def _line(self, row: dict) -> str:
+        """What is said about an attempt when it is over."""
+        return summary(row)
 
     @contextmanager
     def _model(self, steps: dict, task: Task) -> Iterator[dict]:
@@ -232,7 +253,7 @@ class Lab:
                     return count, False
                 row = self.attempt(key, task, features, condition)
                 count += 1
-                self.say(f"[{label or f'{index}/{len(todo)}'}] {summary(row)}")
+                self.say(f"[{label or f'{index}/{len(todo)}'}] {self._line(row)}")
                 if not row["harness_error"]:
                     self.failures_in_a_row = 0
                     break
@@ -247,14 +268,8 @@ class Lab:
         return count, complete
 
 
-def describe(
-    row: dict, folder: Path, features: list[int], done: containers.Outcome, b_delay_s: float = 0.0
-) -> None:  # fmt: skip
-    """The part of a result row that comes from the rooms.
-
-    Times are in seconds. A request is over when the last turn that handled it ends. Both finish
-    times count from A's request. Merging and resolving count for "both", not for A; the harness's
-    own steps and the scoring count for neither."""
+def record(row: dict, folder: Path, features: list[int], done: containers.Outcome) -> tuple[dict, list[str]]:
+    """Write down what the rooms report: ``(people by role, what went wrong)``."""
     results = done.results
     trouble = [r["failure"] for r in results if r["failure"]]
     people = {role: p for result in results for role, p in result["people"].items()}
@@ -273,7 +288,19 @@ def describe(
         row[name] = all(r[name] for r in results)
     row["parallel_seen"] = [r["parallel"] for r in results]
     row["way_ms"] = [r["way_ms"] for r in results]
+    return people, trouble
 
+
+def describe(
+    row: dict, folder: Path, features: list[int], done: containers.Outcome, b_delay_s: float = 0.0
+) -> None:  # fmt: skip
+    """The part of a result row that comes from the rooms.
+
+    Times are in seconds. A request is over when the last turn that handled it ends. Both finish
+    times count from A's request. Merging and resolving count for "both", not for A; the harness's
+    own steps and the scoring count for neither."""
+    people, trouble = record(row, folder, features, done)
+    results = done.results
     sent = {role: p["sent_s"] for role, p in people.items() if p["sent_s"] is not None}
     if len(sent) == 2:
         row["b_off_s"] = round(sent["B"] - sent["A"] - b_delay_s, 3)
@@ -334,6 +361,11 @@ def make_config(prepared: dict, settings: Settings, label: str, mock: str, **mor
         "mock": mock,
         **more,
     }
+
+
+def raw_folder(folder: Path, key: tuple) -> Path:
+    """Where the attempts of a run are."""
+    return folder / "raw" / "_".join(str(k).replace("/", "-") for k in key)
 
 
 def bound(folder: Path) -> bool:

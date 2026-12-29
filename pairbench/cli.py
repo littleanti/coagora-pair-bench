@@ -1,4 +1,5 @@
-"""``pairbench prepare | pilot | select | run | report``."""
+"""``pairbench prepare | pilot | select | run | report``, and
+``pairbench mixed questions | run | audit | report``."""
 
 from __future__ import annotations
 
@@ -9,7 +10,10 @@ from collections import Counter
 from pathlib import Path
 from statistics import median
 
-from pairbench import __version__, clock, containers, evaluate, hiding, plan, report, runner, store, testoutput, toolbundle, upstream
+from pairbench import (
+    __version__, audit, clock, containers, evaluate, hiding, mixed, mixed_report, plan, report, runner, store, testoutput,
+    toolbundle, upstream,
+)  # fmt: skip
 from pairbench.inroom import scan
 from pairbench.settings import (
     CONDITIONS,
@@ -182,7 +186,7 @@ def _checked(args, client, tools: dict, image: dict, name: str, task: str, pairs
 FROM_PREPARE = ("candidates", "pairs", "features", "left_out", "usable_table")
 
 
-def _lab(args, folder: Path, **more) -> runner.Lab:
+def _lab(args, folder: Path, kind: type[runner.Lab] = runner.Lab, **more) -> runner.Lab:
     prepared = _prepared(args.work)
     if args.mock:
         access, label, profile = runner.MOCK_ACCESS, "mock", MOCK_PROFILE
@@ -205,7 +209,7 @@ def _lab(args, folder: Path, **more) -> runner.Lab:
     for container in containers.leftovers(client, settings.work_id):
         print(f"removing a container left behind by an earlier run: {container.name}")
         container.remove(force=True, v=True)
-    return runner.Lab(
+    return kind(
         client, args.work / "cooperbench" / "dataset", prepared, settings, label,
         access, folder, config, args.mock, args.max_attempts,
         lambda text: print(text, flush=True),
@@ -369,11 +373,140 @@ def make_report(args) -> None:
     # The folder of an attempt is made before it starts, its row is written when it has ended.
     begun = Counter(p.parent.name.split("_")[-2] for p in (folder / "run" / "raw").glob("*/attempt-*"))
     text = report.build(config, pairs, rows, report.pilot_section(*tried, pilot_rows), frozen["tried"], begun)
-    if args.output:
-        args.output.write_text(text, encoding="utf-8")
-        print(f"written to {args.output}")
+    _put(text, args.output)
+
+
+def _put(text: str, output: Path | None) -> None:
+    if output:
+        output.write_text(text, encoding="utf-8")
+        print(f"written to {output}")
     else:
         print(text, end="")
+
+
+# ------------------------------------------------------------------------------ mixed
+
+
+def mixed_questions(args) -> None:
+    folder = _results(args) / "mixed"
+    if runner.bound(folder):
+        raise UsageError(f"there are runs in {folder} already; the questions are not made again after that")
+    source = args.pairs or _results(args) / "pairs.json"
+    frozen = _json(source, "run 'pairbench select' first, or name a list with --pairs")
+    prepared = _prepared(args.work)
+    options = Settings(model_profile=MOCK_PROFILE, work_id=work_id(args.work))
+    with store.only_one(args.work):
+        state = mixed.read_state(containers.connect(), options)
+        made = mixed.make_questions(frozen, prepared, args.work / "cooperbench" / "dataset", state)
+        store.write(folder / "questions.json", made)
+    for pair in made["pairs"]:
+        q, (a, b) = pair["question"], pair["features"]
+        print(f"  {pair['task']}: {a} + {b}: {q['kind']} {q['name']} in {q['path']} (one of {q['of']})")
+    for pair in made["without"]:
+        print(f"  {pair['task']}: {pair['features'][0]} + {pair['features'][1]}: NO QUESTION, {pair['reason']}")
+    print(f"{len(made['pairs'])} pairs with a code question, {len(made['without'])} without")
+    print(f"frozen in {folder / 'questions.json'} (sha256 {made['sha256']}); next: pairbench mixed run")
+
+
+def _delays(args) -> dict[str, float]:
+    delays = {"B": args.b_delay, "C": args.c_delay, "D": args.d_delay}
+    if not all(0 <= d < args.time_limit for d in delays.values()):
+        raise UsageError("the delays must be shorter than the time limit")
+    return delays
+
+
+def mixed_run(args) -> None:
+    folder = _results(args) / "mixed"
+    frozen = _json(folder / "questions.json", "run 'pairbench mixed questions' first")
+    pairs = plan.check_frozen(frozen, args.allow_few_pairs)
+    with store.only_one(args.work):
+        fixed = mixed.fixed(frozen, _delays(args), args.repetitions, args.serial_load)
+        lab = _lab(args, folder, mixed.MixedLab, **fixed)
+        assert isinstance(lab, mixed.MixedLab)
+        lab.frozen = frozen
+        if any(a.partition("=")[0] == mixed.LATE_OPTIONS[0] for a in lab.settings.tool_args):
+            raise UsageError(f"{mixed.LATE_OPTIONS[0]} is what serial-late differs in, not an option for all")
+        if args.serial_load and lab.settings.model_profile.get("provider") == "anthropic":
+            raise UsageError("the extra calls of serial-load have the OpenAI form; --no-serial-load leaves it out")
+        now = {entry["id"] for entry in lab.prepared["images"].values()}
+        if other := sorted(t for t, image in frozen["images"].items() if image not in now):
+            raise UsageError(f"the questions were made from another image of {', '.join(other)}")
+        usable = {(t, f) for t, f in lab.prepared["features"]}
+        for task, a, b in pairs:
+            if gone := [f for f in (a, b) if (task, f) not in usable]:
+                print(f"note: 'prepare' leaves out {task} feature {gone} now; the pair is run all the same")
+        done = plan.usable(lab.open())
+        todo = [
+            (("mixed", *p), p[0], [p[1], p[2]], p[3])
+            for p in mixed.schedule(pairs, args.repetitions, args.serial_load)
+            if ("mixed", *p) not in done
+        ]
+        notes = {
+            mixed.CHOICE: ", B into A's turn", mixed.LATE: ", first repetition only",
+            mixed.LOAD: ", more calls beside it, first repetition only",
+        }  # fmt: skip
+        for condition in mixed.conditions(args.serial_load):
+            job = mixed.make_job(lab.settings, lab.label, [("B", "", 0)], [], condition)
+            print(f"{condition}: {' '.join(job['room_cmd'])}{notes.get(condition, '')}")
+        if todo:
+            lab.check_clock()
+        lab.bind()
+        count, complete = lab.work_through(todo, args.limit)
+        if complete:
+            print("all runs done; next: pairbench mixed audit")
+        else:
+            rows = lab.rows()
+            left = sum(t[0] not in plan.usable(rows) for t in todo)
+            print(f"{count} runs now; {_left(rows, left)}. The same command goes on from here.")
+
+
+def _mixed_results(args) -> tuple[Path, dict, dict, list[dict]]:
+    """``(folder, questions, configuration, rows)``."""
+    folder = _results(args) / "mixed"
+    frozen = _json(folder / "questions.json", "run 'pairbench mixed questions' first")
+    plan.check_frozen(frozen, allow_few=True)
+    config = runner.read_config(folder)
+    rows, _ = store.read(folder / "results.jsonl")
+    report.check_rows(rows, digest(config))
+    if config["questions"] != frozen["sha256"]:
+        raise UsageError("the results belong to other questions; refusing to mix them")
+    return folder, frozen, config, rows
+
+
+def _to_read(folder: Path, frozen: dict, config: dict, rows: list[dict]) -> tuple[list[audit.Answer], dict]:
+    """The answers for the second reading, and the sheet for the reader. Only when all runs are done."""
+    done = plan.usable(rows)
+    pairs = plan.check_frozen(frozen, allow_few=True)
+    todo = mixed.schedule(pairs, config["repetitions"], bool(config["serial_load"]))
+    if left := sum(("mixed", *p) not in done for p in todo):
+        raise UsageError(f"{left} runs are missing; the second reading begins when all are done")
+
+    def answers(key: tuple) -> dict:
+        path = runner.raw_folder(folder, key) / f"attempt-{done[key]['attempt']}" / "answers.json"
+        return _json(path, "the second reading needs the raw data of the runs")
+
+    given = audit.to_read(done)
+    return given, audit.sheet(given, answers, frozen["files"])
+
+
+def mixed_audit(args) -> None:
+    folder, frozen, config, rows = _mixed_results(args)
+    given, sheet = _to_read(folder, frozen, config, rows)
+    output = args.output or folder / "audit.json"
+    store.write(output, sheet)
+    print(f"{len(given)} answers to read, written to {output}")
+    print("a reader who gets nothing but this file fills in the verdicts; next: pairbench mixed report --audit FILE")
+
+
+def mixed_make_report(args) -> None:
+    folder, frozen, config, rows = _mixed_results(args)
+    read = None
+    if args.audit:
+        given, sheet = _to_read(folder, frozen, config, rows)
+        read = audit.verdicts(given, sheet, _json(args.audit, "run 'pairbench mixed audit' first"))
+    pairs = plan.check_frozen(frozen, allow_few=True)
+    begun = Counter(p.parent.name.split("_")[-2] for p in (folder / "raw").glob("*/attempt-*"))
+    _put(mixed_report.build(config, pairs, frozen["without"], rows, begun, read), args.output)
 
 
 # ------------------------------------------------------------------------------ arguments
@@ -384,8 +517,8 @@ def parser() -> argparse.ArgumentParser:
     top.add_argument("--version", action="version", version=__version__)
     commands = top.add_subparsers(dest="command", required=True)
 
-    def command(name: str, action, text: str, mock: bool = True):
-        p = commands.add_parser(name, help=text, description=text)
+    def command(name: str, action, text: str, mock: bool = True, among=commands):
+        p = among.add_parser(name, help=text, description=text)
         p.set_defaults(action=action)
         p.add_argument("--work", type=Path, default=Path("work"), help="folder for everything (default: work)")
         if mock:
@@ -400,11 +533,8 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--pull-again", action="store_true", help="look for newer task images")
 
     defaults = Settings(model_profile=MOCK_PROFILE)
-    for name, action, text in (
-        ("pilot", pilot, "try each feature alone"),
-        ("run", run, "run the frozen pairs in all three conditions"),
-    ):
-        p = command(name, action, text)
+
+    def options_of_runs(p) -> None:
         p.add_argument("--model-label", default="", help="public name of the model, written into the results")
         p.add_argument("--model-profile", type=Path, help="JSON file: dialect, context_window, ...")
         p.add_argument("--time-limit", type=float, default=defaults.time_limit_s, help="seconds per run")
@@ -415,6 +545,13 @@ def parser() -> argparse.ArgumentParser:
         p.add_argument("--tool-arg", action="append", default=[], help="extra option of 'agent-cli web' (repeatable)")
         p.add_argument("--max-attempts", type=int, default=3, help="tries per run when the harness fails")
         p.add_argument("--limit", type=int, help="stop after this many runs")
+
+    for name, action, text in (
+        ("pilot", pilot, "try each feature alone"),
+        ("run", run, "run the frozen pairs in all three conditions"),
+    ):
+        p = command(name, action, text)
+        options_of_runs(p)
         if name == "run":
             p.add_argument("--repetitions", type=int, default=report.MIN_REPETITIONS)
             p.add_argument("--allow-few-pairs", action="store_true", help=f"run with fewer than {plan.MIN_PAIRS} pairs")
@@ -426,6 +563,24 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--pairs", type=int, help="keep only this many, spread over repositories (default: all that are left)")
     p.add_argument("--first", type=int, help="as given to pilot")
     p = command("report", make_report, "summarise the results")
+    p.add_argument("--output", type=Path, help="write to this file instead of the screen")
+
+    text = "two features and two questions in one room: another comparison, with the same pairs"
+    steps = commands.add_parser("mixed", help=text, description=text).add_subparsers(dest="step", required=True)
+    p = command("questions", mixed_questions, "make and freeze the questions, before any run", among=steps)
+    p.add_argument("--pairs", type=Path, help="a frozen pair list, e.g. study/pairs.json (default: that of the work folder)")
+    p = command("run", mixed_run, "run the pairs in all conditions", among=steps)
+    options_of_runs(p)
+    p.add_argument("--repetitions", type=int, default=mixed.REPETITIONS)
+    p.add_argument("--allow-few-pairs", action="store_true", help=f"run with fewer than {plan.MIN_PAIRS} pairs")
+    text = "leave out the diagnostic condition, serial while the model server is kept busy"
+    p.add_argument("--no-serial-load", dest="serial_load", action="store_false", help=text)
+    for role, delay in mixed.DELAYS.items():
+        p.add_argument(f"--{role.lower()}-delay", type=float, default=delay, help=f"seconds from A's to {role}'s request")
+    p = command("audit", mixed_audit, "after all runs: write the answers for a blind second reading", among=steps)
+    p.add_argument("--output", type=Path, help="the file to write (default: audit.json beside the results)")
+    p = command("report", mixed_make_report, "summarise the results", among=steps)
+    p.add_argument("--audit", type=Path, metavar="FILE", help="the file of 'mixed audit' with the reader's verdicts, which decide")
     p.add_argument("--output", type=Path, help="write to this file instead of the screen")
     return top
 

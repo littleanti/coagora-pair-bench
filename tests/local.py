@@ -12,6 +12,7 @@ from pathlib import Path
 
 from pairbench import mock_model
 from pairbench.inroom import driver, tunnel
+from pairbench.load import Load
 from pairbench.relay import Relay
 from pairbench.settings import PARALLEL, SERIAL, Settings, make_job
 
@@ -60,12 +61,14 @@ def job_for(tmp: Path, room_cmd: list[str] | None, condition=SERIAL, people=2, d
     return job
 
 
-def drive(tmp: Path, job: dict, access: dict, more: dict | None = None) -> dict:
+def drive(tmp: Path, job: dict, access: dict, more: dict | None = None, go_after: float = 0.7) -> dict:
     """The harness's half, as in ``containers``: relay, tunnel and protocol; returns the result.
-    ``more``: one further request."""
+    ``more``: one further request; ``go_after``: seconds that the room has to come up before the requests."""
     path = tmp / "job.json"
     path.write_text(json.dumps(job), encoding="utf-8")
     relay, pipes = Relay(access, job["model_label"]), {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE}
+    if job.get("load"):
+        relay.load = Load(relay, job["load"])
     way_out = subprocess.Popen([sys.executable, tunnel.__file__], **pipes)
 
     def write(data: bytes) -> None:
@@ -77,7 +80,7 @@ def drive(tmp: Path, job: dict, access: dict, more: dict | None = None) -> dict:
     assert ours.ready.wait(10) and ours.port
     command = [sys.executable, driver.__file__, str(path), str(ours.port)]
     process = subprocess.Popen(command, text=True, **pipes)
-    answers = {"READY": [f"GO {time.time() + 0.7}"], "SETTLED": ["END"]}
+    answers = {"READY": [f"GO {time.time() + go_after}"], "SETTLED": ["END"]}
     if more:
         answers["SETTLED"].insert(0, "MORE " + json.dumps(more))
     while (line := process.stdout.readline()).split(" ")[0] in answers:

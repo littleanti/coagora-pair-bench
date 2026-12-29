@@ -14,6 +14,8 @@ from collections.abc import Callable
 
 #: So much may the speed differ from the hardware's, and so far may the time of day move in all.
 SPEED_TOLERANCE, JUMP_TOLERANCE_S = 0.005, 0.1
+#: A time of day that moves by no more than this for each second is drifting and does not jump.
+DRIFT_TOLERANCE = 0.0001
 #: So long is the look before the first run. In WSL the time of day was set back every 29 s.
 CHECK_S, MOCK_CHECK_S = 35.0, 1.0
 ADVICE = (
@@ -36,7 +38,8 @@ class Watch:
     def __enter__(self) -> Watch:
         self._lock, self._ended = threading.Lock(), threading.Event()
         self._begin = read()
-        self._least = self._most = self._begin[2]
+        self._least = self._most = self._last = self._begin[2]
+        self._step = 0.0
         self._thread = threading.Thread(target=self._look_often, daemon=True)
         self._thread.start()
         return self
@@ -55,8 +58,18 @@ class Watch:
         with self._lock:
             now = read()
             self._least, self._most = min(self._least, now[2]), max(self._most, now[2])
+            self._step, self._last = max(self._step, abs(now[2] - self._last)), now[2]
             speed = (now[0] - self._begin[0]) / (now[1] - self._begin[1])
             return {"clock_ratio": round(speed, 5), "clock_jump_s": round(self._most - self._least, 3)}
+
+    def seconds(self) -> float:
+        """How long it has been looking."""
+        return read()[0] - self._begin[0]
+
+    def largest_step(self) -> float:
+        """The furthest that the time of day moved between two looks."""
+        with self._lock:
+            return self._step
 
 
 def trouble(seen: dict) -> str:
@@ -68,6 +81,14 @@ def trouble(seen: dict) -> str:
     if jump > JUMP_TOLERANCE_S:
         found.append(f"moved by {jump:.1f} s in all")
     return f"this machine's clock {' and '.join(found)}" if found else ""
+
+
+def only_drifted(seen: dict, seconds: float, step: float) -> bool:
+    """The time of day moved further in all than is allowed, but slowly, never by that much at once (``step``), and
+    the speed is right. That spoils no time and no test; a rule without this exception takes out the longest runs."""
+    speed_is_right = abs(seen["clock_ratio"] - 1) <= SPEED_TOLERANCE
+    slowly = seen["clock_jump_s"] <= DRIFT_TOLERANCE * seconds and step <= JUMP_TOLERANCE_S
+    return speed_is_right and seen["clock_jump_s"] > JUMP_TOLERANCE_S and slowly
 
 
 def check(seconds: float, say: Callable[[str], None]) -> str:

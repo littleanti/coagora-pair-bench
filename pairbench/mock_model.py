@@ -8,9 +8,9 @@ person's request makes the "model" do::
 
 ``further`` is for the request that begins with ``head``, whoever sends it.
 
-A step is ``{"op": {...}}`` (one tool call), ``{"hang_s": n}`` (no answer for n seconds) or
-``{"break": true}`` (the connection closes without an answer). After its last step a request is
-answered with ``complete``.
+A step is ``{"op": {...}}`` (one tool call), ``{"answer": "..."}`` (this answer, which ends the request),
+``{"hang_s": n}`` (no answer for n seconds) or ``{"break": true}`` (the connection closes without an
+answer). After its last step a request is answered with ``complete``.
 
 **Telling turns apart.** All turns of a room share one conversation, so neither "the last request"
 nor "the number of tool results so far" says whose turn a model call belongs to. Two facts do:
@@ -18,7 +18,8 @@ nor "the number of tool results so far" says whose turn a model call belongs to.
 1. *Whose turn?* Every call ends with the tool's own list of what this turn still has to close
    (``## Open Items``, lines such as ``[u-2] (birch) "..."``). The list belongs to the calling turn
    and is not kept in the conversation, so the last such block in the call names the request. If a
-   turn carries several requests (serial room), the first open one is worked on first.
+   turn carries several requests (serial room), the first open one is worked on first, unless the tool asks for
+   each answer when it is ready: then one that needs no work is answered first.
 2. *How far?* Each step's text carries a mark that no other step has (``pairbench-step birch/3``).
    A step is done when its mark stands in an assistant message. Marks of different requests differ,
    so the other turn's progress is never counted, and a call that is sent again gets the same step.
@@ -36,6 +37,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 #: The section with this title, wherever it stands; other sections mention its name.
 OPEN_ITEMS = re.compile(r"^## Open Items.*?(?=^## |\Z)", re.M | re.S)
+#: In its title when the tool asks for each answer as soon as there is one.
+EARLY = "close each one when it is ready"
 _REQUEST = re.compile(r"\[(u-\d+)\] \(([^)\n]+)\)[ \"]*([^\n]*)")
 MARK = "pairbench-step {name}/{index}."
 
@@ -47,18 +50,22 @@ def text_of(message: dict) -> str:
     return str(content or "")
 
 
+def open_items(messages: list[dict]) -> str:
+    """The list of the turn that makes this call."""
+    return next((s[-1] for m in reversed(messages) if (s := OPEN_ITEMS.findall(text_of(m)))), "")
+
+
 def open_requests(messages: list[dict]) -> list[tuple[str, str, str]]:
     """``[(request id, person, how it begins), ...]`` of the turn that makes this call, oldest first."""
-    for message in reversed(messages):
-        if sections := OPEN_ITEMS.findall(text_of(message)):
-            return list(dict.fromkeys(_REQUEST.findall(sections[-1])))
-    return []
+    return list(dict.fromkeys(_REQUEST.findall(open_items(messages))))
 
 
 def next_step(script: dict, messages: list[dict]) -> tuple[str, dict]:
     """``(text before the tool call, step)`` for this call."""
     said = "\n".join(text_of(m) for m in messages if m.get("role") == "assistant")
     requests = open_requests(messages)
+    if EARLY in open_items(messages).partition("\n")[0]:
+        requests.sort(key=lambda r: "answer" not in next(iter(script["people"].get(r[1], [])), {}))
     for request_id, name, begins in requests[:1]:
         steps = script["people"].get(name, [])
         further = script.get("further")
@@ -67,6 +74,8 @@ def next_step(script: dict, messages: list[dict]) -> tuple[str, dict]:
         for index, step in enumerate(steps):
             mark = MARK.format(name=name, index=index)
             if mark not in said:
+                if "answer" in step:
+                    step = {"op": {"action": "complete", "result": step["answer"], "answers": [request_id]}}
                 return mark, step
         return f"All steps of {request_id} are done.", {
             "op": {"action": "complete", "result": "The change is in place.", "answers": [request_id]}

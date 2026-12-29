@@ -162,7 +162,9 @@ def check_frozen(frozen: dict, allow_few: bool = False) -> list[tuple[str, int, 
     return pairs
 
 
-def schedule(pairs: list[tuple[str, int, int]], repetitions: int) -> list[tuple]:
+def schedule(
+    pairs: list[tuple[str, int, int]], repetitions: int, conditions: tuple[str, ...] = CONDITIONS
+) -> list[tuple]:
     """``(task, a, b, condition, repetition)`` in the order of running.
 
     One repetition is one pass over all pairs. The order of the three conditions moves on by one
@@ -171,7 +173,7 @@ def schedule(pairs: list[tuple[str, int, int]], repetitions: int) -> list[tuple]
     plan = []
     for repetition in range(1, repetitions + 1):
         for index, (task, a, b) in enumerate(pairs):
-            shift = (repetition - 1 + index) % len(CONDITIONS)
-            for condition in CONDITIONS[shift:] + CONDITIONS[:shift]:
+            shift = (repetition - 1 + index) % len(conditions)
+            for condition in conditions[shift:] + conditions[:shift]:
                 plan.append((task, a, b, condition, repetition))
     return plan

@@ -14,6 +14,7 @@ from pathlib import Path
 import docker
 
 from pairbench.inroom import driver, tunnel
+from pairbench.load import Load
 from pairbench.relay import Relay, RelayError, scrub
 from pairbench.settings import IN_DIR, OUT_DIR, REPO, RESOLVE, TOOL_DIR, Settings
 
@@ -245,6 +246,8 @@ class RoomContainer:
     def __init__(self, client, image, volume, settings: Settings, job: dict, access: dict) -> None:
         self.client, self.job, self.access = client, job, access
         self.relay = Relay(access, job["model_label"])
+        if job.get("load"):
+            self.relay.load = Load(self.relay, job["load"])
         self.container = start(client, image, settings, "room", REPO, {volume: {"bind": TOOL_DIR, "mode": "ro"}})
         self.patch_is_utf8 = self.patch_saved_as_is = True
         self._processes: list[Process] = []
@@ -341,6 +344,8 @@ class RoomContainer:
         return {**result, **self.relay.counts(), **kept}
 
     def remove(self) -> None:
+        if self.relay.load:
+            self.relay.load.end()
         try:
             for process in self._processes:
                 process.close()

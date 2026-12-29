@@ -16,10 +16,13 @@ the relay's port (see :mod:`pairbench.inroom.tunnel`), a dummy key and the publi
 
 * :class:`Watcher` - turns the room's event stream into "whose request is over, when and how".
 * :class:`Person` - one scripted person: an event stream, requests, fixed answers.
+* :class:`Record`, :class:`Changes` - what people could see, and which files were changed when; only for a
+  job that asks for it (``record``).
 """
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
 import os
@@ -68,6 +71,7 @@ class Watcher:
         self.confirms: dict[str, dict] = {}
         self.questions: dict[str, dict] = {}
         self.owners: dict[str, str] = {}  # parallel: turn -> person
+        self.beside: dict[str, set[str]] = {}  # parallel: turn -> the turns that were open when it began
         self.busy = False
         self.jobs = 0
         self.quiet_since = 0.0
@@ -102,7 +106,7 @@ class Watcher:
         if handler and isinstance(data, dict):
             handler(data, t)
 
-    def _turn(self, data: dict) -> str:
+    def turn_of(self, data: dict) -> str:
         """The tool names parallel turns (``t-N``). A serial room has one at a time: from busy to
         idle, which the tool reports between any two turns."""
         return str(data.get("turn_id") or "") if self.parallel else f"turn-{self._count}"
@@ -125,14 +129,15 @@ class Watcher:
             return
         if self.busy:
             self._count += 1
-            self._people[self._turn({})] = []
-            self._began[self._turn({})] = t
+            self._people[self.turn_of({})] = []
+            self._began[self.turn_of({})] = t
         else:
-            self._ended(self._turn({}), t)
+            self._ended(self.turn_of({}), t)
 
     def _on_scope_start(self, data: dict, t: float) -> None:
         if self.parallel and data.get("kind") == "turn":
             turn = str(data.get("task_id"))
+            self.beside[turn] = set(self._began)
             self._began[turn] = t
             self.owners[turn] = str(data.get("agent") or "").rsplit(" · ", 1)[-1]
             self._handles(turn, self.owners[turn])
@@ -142,12 +147,13 @@ class Watcher:
             self._ended(str(data.get("task_id")), t)
 
     def _on_user_message(self, data: dict, t: float) -> None:
-        if not self.parallel:
-            self._handles(self._turn({}), str(data.get("author") or ""))
+        # In a parallel room a turn shows its owner's message, and one that somebody sent into it (``join``).
+        if turn := self.turn_of(data):
+            self._handles(turn, str(data.get("author") or ""))
 
     def _on_assistant_turn(self, data: dict, t: float) -> None:
         # ``task_id`` other than the turn itself is a helper agent or a skill, not the answer.
-        turn = self._turn(data)
+        turn = self.turn_of(data)
         if "final" not in data or data.get("task_id", "") not in ("", turn):
             return
         self._final.add(turn)
@@ -158,7 +164,7 @@ class Watcher:
                 self.named[name] = t
 
     def _on_turn_error(self, data: dict, t: float) -> None:
-        turn = self._turn(data)
+        turn = self.turn_of(data)
         if data.get("failed", True) and data.get("task_id", "") in ("", turn):
             self._error[turn] = str(data.get("content") or "")
 
@@ -177,6 +183,14 @@ class Watcher:
     def _tray(store: dict, items: list, t: float) -> None:
         for item in items:
             store.setdefault(str(item.get("id")), {**item, "seen": t})
+
+    def _host(self, name: str) -> str:
+        """Whose turn this person's request is in: the calls of a joined turn may carry only its owner's name."""
+        return self.owners.get(self.taken.get(name, ""), name)
+
+    def turn_with(self, name: str) -> str:
+        """Parallel: the latest turn that this person opened, running or not; ``""`` if there was none."""
+        return next((turn for turn, owner in reversed(self.owners.items()) if owner == name), "")
 
     # ------------------------------------------------------------------ conclusions
 
@@ -253,11 +267,80 @@ class Watcher:
                 continue
             if name in self.named:
                 self._judge(name, FINISHED, t, "named")
-            elif failure := latest.get(name) or latest.get(""):
+            elif failure := latest.get(name) or latest.get(self._host(name)) or latest.get(""):
                 self._judge(name, HARNESS_ERROR, t, f"model server: {failure}, still at the time limit")
             else:
                 self._judge(name, reason, t, detail)
         self._closed = True
+
+
+class Record:
+    """What people could see of the agent's work, step by step. The harness draws the conclusions."""
+
+    def __init__(self, watcher: Watcher) -> None:
+        self.watcher = watcher
+        self.steps: list[dict] = []
+        self.answered: set[str] = set()  # whose request an answer has named
+        self._seen: set[tuple[str, str]] = set()
+
+    def feed(self, event: str, raw: str, t: float) -> None:
+        """After the watcher, which knows the turn."""
+        if event not in ("user_message", "assistant_turn", "observation") or (event, raw) in self._seen:
+            return
+        self._seen.add((event, raw))  # a reconnecting stream replays them
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return
+        turn = self.watcher.turn_of(data)
+        step: dict = {"at": t, "turn": turn}
+        if event == "user_message":
+            step["read"] = str(data.get("author") or "")
+        elif event == "observation":
+            step |= {"done": str(data.get("tool_name") or ""), "ok": bool(data.get("success"))}
+        else:
+            step["words"] = str(data.get("thought") or "")
+            if "final" in data:
+                step["final"] = str(data["final"] or "")
+                own = data.get("task_id", "") in ("", turn)  # else a helper's result, not an answer
+                step["answers"] = [str(r.get("author") or "") for r in data.get("requests") or [] if own]
+                self.answered |= set(step["answers"])
+            else:
+                action = data.get("action") or {}
+                step |= {"call": str(action.get("tool_name") or ""), "input": str(action.get("tool_input") or "")}
+        self.steps.append(step)
+
+
+class Changes:
+    """Which files differ from the starting commit: what ``git status --porcelain -uall`` lists, also after a
+    commit of the agent's, and without what was so before the room opened."""
+
+    def __init__(self, folder: str) -> None:
+        self.folder = folder
+        self.base = self._git("rev-parse", "HEAD").strip()
+        self.before = {path: self._content(path) for path in self._listed()}
+
+    def _git(self, *args: str) -> str:
+        # Never takes git's lock, which a command of the agent may need just then.
+        env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+        done = subprocess.run(["git", "-C", self.folder, *args], capture_output=True, env=env)
+        if done.returncode != 0:
+            raise HarnessError(f"git {args[0]} failed: {done.stderr.decode('utf-8', 'replace').strip()[-200:]}")
+        return done.stdout.decode("utf-8", "replace")
+
+    def _listed(self) -> list[str]:
+        tracked = self._git("diff", "--name-only", "--no-renames", "--no-ext-diff", "-z", self.base)
+        new = self._git("ls-files", "--others", "--exclude-standard", "--exclude=/.agent-cli/", "-z")
+        return sorted({path for path in (tracked + new).split("\0") if path})
+
+    def _content(self, path: str) -> str:
+        try:
+            return hashlib.sha256((Path(self.folder) / path).read_bytes()).hexdigest()
+        except OSError:
+            return ""
+
+    def now(self) -> list[str]:
+        return [p for p in self._listed() if p not in self.before or self.before[p] != self._content(p)]
 
 
 # --------------------------------------------------------------------------- the room
@@ -377,8 +460,11 @@ class Person:
     def __init__(self, spec: dict, room: Room, grace: float, on_event) -> None:
         self.role, self.name, self.text = spec["role"], spec["name"], spec["text"]
         self.delay = float(spec["delay_s"])
+        self.join_role = str(spec.get("join") or "")  # into whose open turn the request goes
+        self.watches_files = bool(spec.get("watch_files"))
         self.room, self.grace, self.on_event = room, grace, on_event
         self.conn_id = ""
+        self.conns: list[str] = []  # every one so far: the tool's records name a person by it
         self.sent: float | None = None
         self.drops = 0
         self.lost = ""
@@ -431,18 +517,27 @@ class Person:
             conn_id = json.loads(raw)["conn_id"]
             self.room.call("/api/nickname", {"conn_id": conn_id, "name": self.name})
             self.conn_id = conn_id
+            self.conns.append(conn_id)
             self.joined.set()
         self.on_event(self, event, raw, time.monotonic())
 
-    def send(self, text: str) -> None:
+    def send(self, text: str, turn: str = "") -> tuple[int, str]:
+        """``turn``: the open turn that is to take the request. If the room refuses that (4xx), nothing was sent
+        and nothing has gone wrong; the answer says why."""
         body = {"kind": "chat", "content": text, "conn_id": self.conn_id, "viewer": self.name}
+        if turn:
+            body["join"] = turn
         try:
             status, answer = self.room.call("/api/input", body)
-            self.sent = time.monotonic()  # the room has it: times count from here
+            sent = time.monotonic()  # the room has it: times count from here
         except (OSError, http.client.HTTPException) as e:
             raise HarnessError(f"the request could not be sent ({type(e).__name__})") from None
+        if turn and 400 <= status < 500:
+            return status, str(answer.get("detail") or "")
+        self.sent = sent
         if status != 200:
             raise HarnessError(f"the room refused the request (HTTP {status}: {answer.get('detail')})")
+        return status, ""
 
     def leave(self) -> None:
         self._leaving = True
@@ -463,9 +558,16 @@ class Session:
         self.start = 0.0
         self.rounds: list[dict] = []  # state(): after the requests, after the further one
         self.way: float | None = None
+        self.record = Record(self.watcher) if job.get("record") else None
+        self.changes: Changes | None = None
+        self.load_told = ""
+        self.looks: dict[str, dict] = {}  # role -> the changed files when it sent and when it was answered
+        self.join: dict | None = None  # what became of a request that was to go into somebody's turn
 
     def open(self) -> None:
         self.way = self.way_ms()
+        if self.record:
+            self.changes = Changes(self.job["cwd"])
         self.room = Room(self.job, self.model_port)
         self.room.wait_ready(self.job["ready_timeout_s"])
         for spec in self.job["people"]:
@@ -517,6 +619,8 @@ class Session:
         if person is self.people[0]:  # everyone sees the same events; one stream is enough
             with self.changed:
                 self.watcher.feed(event, raw, t)
+                if self.record:
+                    self.record.feed(event, raw, t)
                 self.changed.notify_all()
 
     def run(self, start_wall: float) -> None:
@@ -538,16 +642,67 @@ class Session:
             now = time.monotonic()
             for item in [w for w in waiting if now >= w[0]]:
                 waiting.remove(item)
-                item[1].send(item[2])
+                self._send(item[1], item[2])
+            self._look()
+            self._load()
             self._answer_trays(now)
             if self._over(now, deadline):
+                self._look()
+                self._load()
                 self.rounds.append(self.state())
                 return
             with self.changed:
                 self.changed.wait(0.1)
 
+    def _send(self, person: Person, text: str) -> None:
+        """A request that is to go into somebody's open turn becomes an ordinary one if that turn is over."""
+        if person.join_role:
+            host = next(p.name for p in self.people if p.role == person.join_role)
+            with self.lock:
+                turn = self.watcher.turn_with(host)
+            status, why = person.send(text, turn) if turn else (None, "no turn of that person was seen")
+            self.join = {"by": person.role, "turn": turn, "status": status, "accepted": status == 200, "detail": why}
+            if status == 200:
+                return
+        person.send(text)
+
+    def _check_join(self) -> None:
+        """An older build knows no ``join`` and says nothing: the request opens a turn of its own beside the one that
+        it was sent into. (If that one ends before it has read the request, the new turn begins after it.)"""
+        if self.join and self.join["accepted"]:
+            name = next(p.name for p in self.people if p.role == self.join["by"])
+            if self.join["turn"] in self.watcher.beside.get(self.watcher.turn_with(name), ()):
+                raise HarnessError("the room took no notice of 'join': this build of the tool does not have it")
+
+    def _look(self) -> None:
+        """The changed files when a question has been sent, and when the first answer to it is there."""
+        for person in self.people:
+            if not (self.changes and self.record and person.watches_files):
+                continue
+            looks = self.looks.setdefault(person.role, {})
+            for when, is_so in (("sent", person.sent is not None), ("answered", person.name in self.record.answered)):
+                if is_so and when not in looks:
+                    files = self.changes.now()
+                    looks[when] = {"at_s": _since(self.start, time.monotonic()), "files": files}
+
+    def _load(self) -> None:
+        """Tell the harness, which keeps the model server busy beside this room if the job says so, when a second turn
+        would begin (B's request is there) and when both features are over."""
+        if not self.job.get("load"):
+            return
+        workers = [p for p in self.people if p.role in ("A", "B")]
+        with self.lock:
+            over = all(p.name in self.watcher.verdicts for p in workers)
+        if not self.load_told and workers[-1].sent is not None:
+            self._ask_relay("/load/begin")
+            self.load_told = "begin"
+        if self.load_told == "begin" and over:
+            self._ask_relay("/load/end")
+            self.load_told = "end"
+
     def _over(self, now: float, deadline: float) -> bool:
         with self.lock:
+            self._check_join()
             if self.watcher.over(now, self.job["hold_s"]):
                 return True
             if not self.room.alive():
@@ -642,7 +797,17 @@ class Session:
                 for i, c in items.items()
             ]
 
+        kept = {}
+        if self.record:
+            steps = [{"at_s": _since(self.start, s["at"]), **s} for s in self.record.steps]
+            kept["record"] = {
+                "steps": [{k: v for k, v in s.items() if k != "at"} for s in steps],
+                "looks": self.looks,
+                "join": self.join,
+                "conns": {p.role: p.conns for p in self.people},
+            }
         return {
+            **kept,
             "failure": failure,
             "parallel": w.is_parallel,
             "way_ms": self.way,

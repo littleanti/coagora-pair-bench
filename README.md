@@ -121,6 +121,48 @@ the task are candidates, not only those of the subset. So its checks cover more 
 `--mock reference` (also `stubborn`, `nothing`, `hang`, `crash`) replaces the model by a script and needs no
 model server. It checks the harness; its results go to `work/mock/` and their report carries a banner.
 
+## Two features and two questions: `pairbench mixed`
+
+Another comparison with the same pairs, four scripted people and three conditions: `serial`, `parallel`, and `choice`,
+the parallel room in which B sends the request into A's open turn. C asks where something is defined, D which files have
+been changed so far. Questions, measures and analysis are in [`study-mixed/PLAN.md`](study-mixed/PLAN.md).
+
+In the first repetition there are two more. `serial-late` is `serial` with `--early-answers off`: the tool does not ask
+the agent to answer each request as soon as it can. `serial-load` is `serial` while the harness, from B's request on,
+makes the model calls of a second turn. It only serves to tell more work from a shared server; `--no-serial-load` leaves
+it out. Its calls cost about as many tokens as one turn of `parallel`. Their sizes come from `pairbench/e5_calls.json`,
+which `study-mixed/calls.py` makes from the first study's data.
+
+```sh
+pairbench mixed questions --pairs study/pairs.json   # by rule, frozen before the first run; needs 'prepare', no model
+pairbench mixed run --model-label <public name> --model-profile profile.json     # the options of 'run'
+pairbench mixed audit                                # when all runs are done: writes work/mixed/audit.json
+pairbench mixed report --audit work/mixed/audit.json # or without --audit
+```
+
+Code grades the answers, but it cannot read every phrasing. So `audit` writes out every answer, in random order and
+without the condition or the code's grade. A reader who gets nothing but this file sets each `verdict` to `right` or
+`wrong`. The report then gives both counts, and the reader's verdicts decide; without them it says nothing about right
+answers. `audit` never writes over a file that exists.
+
+The tool must be a build that takes `join` in `POST /api/input` and has `--early-answers`; with an older one `choice` and
+`serial-late` end as harness errors. Until all runs are done, neither `run` nor `report` tells a time or an outcome.
+Everything is in `work/mixed/`, apart from the results of `run`. The two do not mix, and neither changes the other. A line
+of `results.jsonl` has these fields besides those below:
+
+| field | meaning |
+| --- | --- |
+| `asked.C`, `asked.D` | `answered_s`, `read_s`, `first_token_s` (from the question; empty if it never came); `right`: it names what it must, whatever else it names, as the code graded it; `strict`: and nothing wrong beside it, which decides nothing; `shared_answer`: it answers somebody else too; `own_turn`, `edits`, `shell_commands` of that turn; `seen_s`, `seen_with_calls_s` (C): when any text of the agent first named the file, from the question on |
+| `join` | `choice` only: whether the room accepted it (`status`, `detail`), and whether that turn read it |
+| `off_s` | how much later (or earlier) than planned B, C and D came |
+| `early_speed`, `speed` | output tokens per second before B's request; of a call, the median |
+| `call_overlap` | the share of the room's call time during which another call was open, one of the room or an extra one |
+| `load` | `serial-load` only: the extra calls and their tokens (not in `tokens`), how many failed, and the size `asked` of those that ended by themselves. Each call is in `raw/<run>/attempt-<n>/load.json` |
+| `early_answers` | whether the room asks for early answers, as it says itself; if that does not fit the condition, or it says nothing, the attempt does not count |
+| `clock_drifted`, `clock_step_s` | the time of day drifted slowly by more than 0.1 s; unlike in `run`, the attempt counts. The furthest it moved between two looks |
+
+`raw/<run>/attempt-<n>/answers.json` has the answers in full with the files they were graded against.
+
 ## What is fixed, and why
 
 **The same in every condition:** tool, model, options, limits per room, the text people send, their
@@ -400,8 +442,8 @@ the time of a small call that the relay answers itself, before the run starts.
 ```sh
 pip install .[dev]
 ruff check . && mypy                                 # their versions and settings are in pyproject.toml
-pytest                                               # no Docker, a minute
-PAIRBENCH_TOOL=/path/to/agent-cli pytest             # also a real room with a scripted model, three minutes
+pytest                                               # no Docker, two minutes
+PAIRBENCH_TOOL=/path/to/agent-cli pytest             # also a real room with a scripted model, six minutes; needs `join` and `--early-answers`
 PAIRBENCH_DOCKER_TESTS=1 PAIRBENCH_WHEEL=$(ls ../Coagora/dist/agent_cli-*.whl) pytest tests/test_docker.py
 PAIRBENCH_DOCKER_TESTS=1 pytest tests/test_builds.py # changes that do not build, in three tasks of pillow
 ```

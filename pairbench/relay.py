@@ -16,6 +16,7 @@ import ssl
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from pairbench.inroom.driver import SERVER_TROUBLE
@@ -102,6 +103,8 @@ class Relay:
         self.failures: list[tuple[float, str]] = []
         #: By owner of the turn: how its latest call that is over failed at the server, "" if it did not.
         self.latest: dict[str, str] = {}
+        #: ``pairbench.load.Load``, if this room's work is to have one beside it.
+        self.load: Any = None
         self._lock = threading.Lock()
         relay = self
 
@@ -119,6 +122,9 @@ class Relay:
                 elif self.path == "/latest":  # also by the driver
                     with relay._lock:
                         self._json(relay.latest)
+                elif self.path in ("/load/begin", "/load/end") and relay.load:  # also by the driver
+                    relay.load.begin() if self.path == "/load/begin" else relay.load.end()
+                    self._json({})
                 elif self.path.rstrip("/").endswith("/models"):
                     # Checked against the real server in preflight(); the tool only sees the label.
                     self._json({"object": "list", "data": [{"id": relay.label, "object": "model"}]})
@@ -144,9 +150,11 @@ class Relay:
         self._server.process_request(sock, ("room", 0))
 
     def counts(self) -> dict:
+        load = {"load": self.load.calls()} if self.load else {}
         with self._lock:
             failures = [what for _, what in self.failures]
             return {
+                **load,
                 "tokens": dict(self.usage),
                 "model_failures": failures[-20:],
                 "model_failure_count": len(failures),
