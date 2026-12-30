@@ -242,3 +242,8 @@ differs from run to run, so the right answer does too. `serial-load` leaves out 
   other 48 runs has such an error. We did not look at answers, tests or times until something was finished. Two things to
   know: the first error came during a `parallel` run, and the records cannot tell whether its load had a part in it; and
   2+3 keeps its `serial-late` and `serial` runs from before the outage beside later runs of `parallel` and `choice`.
+- **2026-12-30, a look at the results before the end.** The run stands still at 48 of 184 counted runs, first for the
+  server's failure and then at an author's request. The authors now look at these 48, which the plan did not provide for.
+  This entry was written before the look. If the study goes on, conditions, questions, comparisons and rules stay as they
+  are, and the final report says that there was a look. Its p-values then do not account for the choice to go on or stop
+  after this look.
