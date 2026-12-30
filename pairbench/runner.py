@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import json
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any, ClassVar
 
-from pairbench import builds, clock, collect, containers, evaluate, mock_model, store
+from pairbench import builds, clock, collect, containers, costs, evaluate, mock_model, store
 from pairbench.inroom.driver import FINISHED, HARNESS_ERROR
+from pairbench.relay import Relay, RelayError, scrub
 from pairbench.settings import RESOLVE, SEPARATE, Settings, UsageError, digest, make_job
 from pairbench.upstream import Task
 
@@ -111,6 +115,41 @@ class Lab:
         if wrong:
             self.say(f"warning: {wrong} just now. {clock.ADVICE}")
 
+    def log(self, call: dict, **where) -> None:
+        """Every call to the model server is written to ``calls.jsonl``, also those of attempts that are cut off: a line
+        when it leaves and one when it is over (:func:`pairbench.costs.calls`)."""
+        store.append(self.folder / "calls.jsonl", {**where, **call})
+
+    def before(self, key: tuple) -> None:
+        """Called once before the attempts of each run."""
+
+    def check_spending(self) -> None:
+        """Before every run: no further one once the calls of the whole work folder have cost the limit."""
+        if not (limit := self.access.get("server", {}).get("spending_limit")):
+            return
+        spent = costs.spent(self.folder.parent)
+        if spent.at_most >= limit:
+            raise UsageError(
+                f"the spending limit of ${limit:g} is reached: the calls of this work folder cost {spent}. No new run "
+                "starts. To go on, raise spending_limit in the server file and start the same command again."
+            )
+
+    def check_server(self) -> None:
+        """Before the first run, for a server named in a file: a small call shows a wrong key, model or provider."""
+        if not (server := self.access.get("server")):
+            if not self.mock:
+                self.say("model server: that of AGENT_CLI_BASE_URL, with no check of the provider and no spending limit")
+            return
+        self.check_spending()
+        limit = f"the limit is ${server['spending_limit']:g}" if server.get("spending_limit") else "there is no limit"
+        self.say(f"model server {server['base_url']}; spent so far: {costs.spent(self.folder.parent)}; {limit}")
+        if self.mock:
+            return  # it runs only during a run
+        try:
+            Relay(self.access, self.label, self.settings.model_profile.get("request_fields"), self.log, self.say).preflight()
+        except RelayError as e:
+            raise UsageError(scrub(str(e), self.access)) from None
+
     # ------------------------------------------------------------------ one run
 
     def attempt(self, key: tuple, task_id: str, features: list[int], condition: str) -> dict:
@@ -136,6 +175,9 @@ class Lab:
                 self._run(row, folder, Task(self.dataset, task_id), features, condition, watch)
             except (containers.RoomError, evaluate.EvaluationError) as e:
                 row["harness_error"] = str(e)
+            except UsageError:  # before anything was run
+                folder.rmdir()
+                raise
             row.update(watch.seen())  # with the scoring: a hidden test can depend on the time of day
         if not self.mock and not row["harness_error"]:
             row["harness_error"] = self._clock_trouble(row, watch)
@@ -153,10 +195,11 @@ class Lab:
         jobs = self._jobs(task, features, condition)
         row["commands"] = [" ".join(job["room_cmd"]) for job in jobs]
         keep = [folder / f"room-{n}" for n in range(1, len(jobs) + 1)]
-        with self._model(self._steps(jobs, task, features), task) as access:
+        with self._model(self._steps(jobs, task, features), mock_resolution(self.mock, task)) as access:
             done = containers.session(
                 self.client, image["id"], volume, self.settings, jobs, access, keep,
                 evaluate.as_scored if condition == SEPARATE else None,
+                partial(self.log, key=row["key"], attempt=row["attempt"]), self.say,
             )  # fmt: skip
         row.update(watch.seen())
         self._describe(row, folder, task, features, done, watch)
@@ -217,7 +260,7 @@ class Lab:
         return summary(row)
 
     @contextmanager
-    def _model(self, steps: dict, task: Task) -> Iterator[dict]:
+    def _model(self, steps: dict, further: list[dict] | None = None) -> Iterator[dict]:
         """The model server's address, key and model id; for a mock, of one that runs meanwhile."""
         if not self.mock:
             yield self.access
@@ -227,7 +270,8 @@ class Lab:
                 "key_sha256": hashlib.sha256(self.access["api_key"].encode()).hexdigest(),
                 "model": self.access["model"],
                 "people": steps,
-                "further": {"head": RESOLVE[:40], "steps": mock_resolution(self.mock, task)},
+                "further": {"head": RESOLVE[:40], "steps": further or []},
+                "provider": self.access.get("server", {}).get("provider"),  # then it answers as that server would
             },
             0,
         )
@@ -248,9 +292,13 @@ class Lab:
         count = 0
         complete = True
         for index, (key, task, features, condition) in enumerate(todo, 1):
-            for _ in range(self.max_attempts):
+            for n in range(self.max_attempts):
                 if limit is not None and count >= limit:
                     return count, False
+                check_ended(self.folder)
+                self.check_spending()
+                if n == 0:
+                    self.before(key)
                 row = self.attempt(key, task, features, condition)
                 count += 1
                 self.say(f"[{label or f'{index}/{len(todo)}'}] {self._line(row)}")
@@ -274,6 +322,7 @@ def record(row: dict, folder: Path, features: list[int], done: containers.Outcom
     trouble = [r["failure"] for r in results if r["failure"]]
     people = {role: p for result in results for role, p in result["people"].items()}
     trouble += [p["detail"] for p in people.values() if p["stop_reason"] == HARNESS_ERROR]
+    trouble += [s for r in results for s in r.get("strays", ())]
     for (_, person), feature in zip(sorted(people.items()), features, strict=False):
         person["feature"] = feature
     row["people"] = people
@@ -281,7 +330,11 @@ def record(row: dict, folder: Path, features: list[int], done: containers.Outcom
     row["questions"] = [q for r in results for q in r["questions"]]
     row["model_failures"] = [f for r in results for f in r["model_failures"]]
     row["model_failure_count"] = sum(r["model_failure_count"] for r in results)
-    row["tokens"] = {k: sum(r["tokens"][k] for r in results) for k in results[0]["tokens"]}
+    row["tokens"] = {k: round(sum(r["tokens"][k] for r in results), 12) for k in results[0]["tokens"]}
+    if "providers" in results[0]:
+        row["first_call"] = results[0]["first_call"]
+        row["strays"] = list(dict.fromkeys(s for r in results for s in r["strays"]))
+        row["providers"] = dict(sum((Counter(r["providers"]) for r in results), Counter()))
     row["concurrency"] = collect.concurrency(folder)
     row["patch_bytes"] = [len(p.encode()) for p in done.patches]
     for name in ("patch_is_utf8", "patch_saved_as_is"):
@@ -373,9 +426,19 @@ def bound(folder: Path) -> bool:
     return (folder / "config.json").is_file() and any((folder / name).exists() for name in ("results.jsonl", "raw"))
 
 
-def read_config(folder: Path) -> dict:
-    import json
+def ended(folder: Path) -> dict | None:
+    """When and why a study was ended before all its runs were done (``mixed report --ended``); ``None``: it was not."""
+    path = folder / "ended.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
 
+
+def check_ended(folder: Path) -> None:
+    """Before every run: none is added to a study that was ended."""
+    if end := ended(folder):
+        raise UsageError(f"the study was ended on {end['at']} ({end['why']}) and its results have been looked at; no run is added")
+
+
+def read_config(folder: Path) -> dict:
     path = folder / "config.json"
     if not path.is_file():
         raise UsageError(f"no results in {folder}")

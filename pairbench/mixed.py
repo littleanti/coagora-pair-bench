@@ -5,7 +5,8 @@ request into A's open turn, because both work on the same code, while everybody 
 ``serial-late`` is ``serial`` in which the tool does not ask the agent to answer each request as soon as it can.
 ``serial-load`` is a diagnosis and no way to work: ``serial`` while the harness, from B's request on, keeps the model
 server as busy as a second turn would.
-The plan with its reasons is ``study-mixed/PLAN.md``.
+The plans with their reasons are ``study-mixed/PLAN.md`` and ``study-deepseek/PLAN.md``; how the two studies differ is in
+:mod:`pairbench.studies`.
 """
 
 from __future__ import annotations
@@ -17,22 +18,19 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import ClassVar
 
-from pairbench import clock, collect, containers, load, plan, questions, runner, settings
+from pairbench import clock, collect, containers, load, plan, questions, runner, settings, store
 from pairbench.inroom.driver import FINISHED, TOOL_ERROR
+from pairbench.relay import Relay, RelayError
 from pairbench.settings import PARALLEL, REPO, SERIAL, Settings, UsageError
+from pairbench.studies import CHOICE, LATE, LOAD, MIXED, Study
 from pairbench.upstream import Task
 
-CHOICE = "choice"
-CONDITIONS = (SERIAL, PARALLEL, CHOICE)
-#: These two are in the first repetition only.
-LATE, LOAD = "serial-late", "serial-load"
 #: The one difference between ``serial`` and ``serial-late``.
 LATE_OPTIONS = ("--early-answers", "off")
 #: Names like the two in :mod:`pairbench.settings`, for the two who ask.
 NAMES = {"C": "cedar", "D": "dogwood"}
 #: Seconds from the common start to each person's request, unless told otherwise.
 DELAYS = {"B": 40.0, "C": 80.0, "D": 120.0}
-REPETITIONS = 2
 #: The server's speed is measured before this many seconds are left until B's request, as in ``study/analyse.py``.
 BEFORE_B_S = 2.0
 
@@ -49,10 +47,11 @@ _CUT_OFF = re.compile(
 
 
 def make_questions(
-    frozen: dict, prepared: dict, dataset: Path, state: Callable[[str], tuple[list[str], dict[str, str]]]
+    frozen: dict, prepared: dict, dataset: Path, state: Callable[[str], tuple[list[str], dict[str, str]]], **more
 ) -> dict:
     """The list that ``mixed run`` works through: the pairs with their code questions, and the pairs for which the
-    rule finds none, with the reason. ``state(image)``: see :func:`pairbench.questions.starting_state`."""
+    rule finds none, with the reason. ``state(image)``: see :func:`pairbench.questions.starting_state`; ``more`` is
+    frozen with them."""
     pairs, without, files, images = [], [], {}, {}
     known: dict[str, dict[str, str]] = {}
     for task_id, a, b in plan.check_frozen(frozen, allow_few=True):
@@ -76,7 +75,7 @@ def make_questions(
     return plan.freeze(
         {
             "rule": questions.RULE, "code_question": questions.CODE, "progress_question": questions.PROGRESS,
-            "pair_list": frozen["sha256"], "pairs": pairs, "without": without, "images": images, "files": files,
+            "pair_list": frozen["sha256"], "pairs": pairs, "without": without, "images": images, "files": files, **more,
         }
     )  # fmt: skip
 
@@ -113,25 +112,48 @@ def make_job(
     return {**job, "record": True}
 
 
-def conditions(with_load: bool) -> tuple[str, ...]:
-    """Those of the first repetition."""
-    return (LATE, *CONDITIONS, LOAD) if with_load else (LATE, *CONDITIONS)
+def solo_runs(config: dict, rows: list[dict]) -> tuple[list[dict], int]:
+    """One run of each usable feature alone (``pilot --once``), and how many of these are still to be made."""
+    done = plan.usable(rows)
+    runs = [done.get(("pilot", task, feature, 1)) for task, feature in config["features"]]
+    return [r for r in runs if r], runs.count(None)
 
 
-def schedule(pairs: list[tuple[str, int, int]], repetitions: int, with_load: bool) -> list[tuple]:
-    """The order of ``run``, over more conditions in the first repetition than in the others."""
-    later = [r for r in plan.schedule(pairs, repetitions, CONDITIONS) if r[4] > 1]
-    return plan.schedule(pairs, 1, conditions(with_load)) + later
+def solo_times(runs: list[dict]) -> list[float]:
+    """What the rule for B's delay goes by (:func:`pairbench.plan.b_delay`)."""
+    return sorted(r["a_finished_s"] for r in runs if r["passed"] and r["a_finished_s"])
 
 
-def fixed(frozen: dict, delays: dict[str, float], repetitions: int, with_load: bool) -> dict:
-    """What the configuration holds besides what every configuration does."""
+def solo(config: dict, rows: list[dict]) -> dict:
+    """When B, C and D ask, by the rule of the first study: from the solo runs, C at twice and D at three times B's
+    delay. These runs have no say in the pairs."""
+    runs, left = solo_runs(config, rows)
+    if left:
+        raise UsageError(f"{left} of {len(runs) + left} usable features have no solo run yet: run 'pairbench pilot --once'")
+    times = solo_times(runs)
+    if not times:
+        raise UsageError("no solo run passed, so there is no rule for the delays")
+    b = float(plan.b_delay(times))
     return {
+        "delays_s": {"B": b, "C": 2 * b, "D": 3 * b},
+        "solo": {"runs": len(runs), "passed": sum(r["passed"] for r in runs), "times_s": times,
+                 "config": {k: v for k, v in config.items() if k not in plan.FROM_PREPARE}},
+    }  # fmt: skip
+
+
+def fixed(frozen: dict, delays: dict[str, float], repetitions: int, with_load: bool, study: Study = MIXED) -> dict:
+    """What the configuration holds besides what every configuration does."""
+    more: dict = {}
+    if study != MIXED:
+        more = {"study": study.name, "orders": [list(o) for o in study.orders], "block_calls": load.SIZE | {"at_once": load.GROUPS},
+                "pair_order": [[p["task"], *p["features"]] for p in frozen["pairs"]]}  # fmt: skip
+    return {
+        **more,
         "questions": frozen["sha256"],
         "pair_list": frozen["pair_list"],
         "delays_s": {"A": 0.0, **delays},
         "names": {**settings.NAMES, **NAMES},
-        "conditions": [*CONDITIONS, LATE],
+        "conditions": list(study.conditions),
         "repetitions": repetitions,
         # In the first repetition, or not at all; the recorded calls that it draws from.
         "serial_load": settings.digest(json.loads(load.RECORDED.read_text(encoding="utf-8"))) if with_load else None,
@@ -144,6 +166,32 @@ class MixedLab(runner.Lab):
 
     SCORED_AS: ClassVar[dict[str, str]] = {CHOICE: PARALLEL, LATE: SERIAL, LOAD: SERIAL}
     frozen: dict = field(default_factory=dict)  # the questions
+    study: Study = MIXED
+
+    def before(self, key: tuple) -> None:
+        """For a hosted model, calls of the same size alone and at once before each block: do they slow each other down?
+        They belong to no run. A block of which a run is done has had its time."""
+        block = [*key[1:4], key[5]]
+        if not self.study.hosted or block in [[*k[1:4], k[5]] for k in plan.usable(self.rows())]:
+            return
+        path = self.folder / "blocks.jsonl"
+        had = store.read(path)[0]
+        if any(b["block"] == block and b["whole"] for b in had):
+            return
+        # In turn from one alone to three at once, and back.
+        order = load.GROUPS[:: -1 if len({tuple(b["block"]) for b in had if b["block"] != block}) % 2 else 1]
+        fields = self.settings.model_profile.get("request_fields")
+        with self._model({}) as access:
+            relay = Relay(access, self.label, fields, lambda call: self.log(call, block=block))
+            try:
+                groups = {str(count): load.together(relay, count) for count in order}
+            except RelayError as e:
+                raise UsageError(f"the calls before a block: {e}. No run was started and no attempt is used up. Put it right and "
+                                 "start the same command again; all six calls are then made again") from None  # fmt: skip
+        if relay.strays:
+            raise UsageError(f"the calls before a block: {relay.strays[0]}")
+        whole = all(len(calls) == int(n) for n, calls in groups.items())  # all made; one that failed counts, too
+        store.append(path, {"block": block, "order": order, "groups": groups, "whole": whole})
 
     def question(self, task: Task, features: list[int]) -> dict:
         wanted = {"task": task.id, "features": features}
@@ -154,6 +202,8 @@ class MixedLab(runner.Lab):
         requests = [(role, task.text(f), delays[role]) for role, f in zip("AB", features, strict=True)]
         texts = {"C": questions.CODE.format(**asked), "D": questions.PROGRESS}
         job = make_job(self.settings, self.label, requests, [(r, t, delays[r]) for r, t in texts.items()], condition)
+        if self.study.hosted:
+            job["refused_counts"] = True
         if condition == LOAD:
             job["load"] = f"{task.id} {features[0]}+{features[1]}"  # the seed: the same calls for this pair
         return [job]
@@ -206,8 +256,9 @@ class MixedLab(runner.Lab):
         return "" if row["clock_drifted"] else clock.trouble(row)
 
     def _line(self, row: dict) -> str:
-        """No time and no outcome: nobody shall read the comparisons off the screen before all runs are done."""
-        if self.mock or row["harness_error"]:
+        """No time and no outcome: nobody shall read the comparisons off the screen before all runs are done. A trial
+        is made to be looked at."""
+        if self.mock or row["harness_error"] or "trial" in self.config:
             return runner.summary(row)
         return f"{' '.join(map(str, row['key']))}: counts"
 
@@ -225,7 +276,7 @@ def describe_load(calls: list[dict], expected: bool, real: bool = True) -> tuple
     asked = {k: sum(c["asked"][k] for c in whole) for k in ("input", "output")}
     kept = {
         "calls": len(calls), "failed": len(failures), "failures": failures[-20:],
-        **{k: sum(c["tokens"].get(k, 0) for c in calls) for k in ("input", "cached", "output")},
+        **{k: round(sum(c["tokens"].get(k, 0) for c in calls), 12) for k in ("input", "cached", "output", "cost")},
         # What the calls that ended by themselves should have had.
         "asked": asked,
     }  # fmt: skip

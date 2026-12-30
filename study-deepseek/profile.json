@@ -1,0 +1,20 @@
+{
+ "provider": "openai",
+ "dialect": "json_fc",
+ "context_window": 1048576,
+ "max_output_tokens": 262144,
+ "supports_thinking": true,
+ "supports_grammar": false,
+ "supports_vision": false,
+ "request_fields": {
+  "provider": {
+   "only": [
+    "baidu"
+   ],
+   "allow_fallbacks": false
+  },
+  "reasoning": {
+   "enabled": false
+  }
+ }
+}

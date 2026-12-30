@@ -12,6 +12,9 @@ A step is ``{"op": {...}}`` (one tool call), ``{"answer": "..."}`` (this answer,
 ``{"hang_s": n}`` (no answer for n seconds) or ``{"break": true}`` (the connection closes without an
 answer). After its last step a request is answered with ``complete``.
 
+With ``"provider": "..."`` in the script the answers look like those of OpenRouter: they name this upstream provider,
+and their usage has a cost, by the prices of 2026-12-30 of the model of ``study-deepseek/PLAN.md``.
+
 **Telling turns apart.** All turns of a room share one conversation, so neither "the last request"
 nor "the number of tool results so far" says whose turn a model call belongs to. Two facts do:
 
@@ -132,21 +135,33 @@ class Handler(BaseHTTPRequestHandler):
                 return
             op = step.get("op") or {"action": "shell", "command": "true"}
             text = f"{thought}\n{json.dumps([op], ensure_ascii=False)}"
-        usage = {
+        usage: dict = {
             "prompt_tokens": sum(len(text_of(m)) for m in messages) // 4,
             "completion_tokens": max(1, len(text) // 4),
         }
+        who = {"model": self.script["model"]}
+        if self.script.get("provider"):
+            name = self.script["provider"]
+            who |= {"id": "gen-mock", "provider": name[0].upper() + name[1:]}  # asked for as "baidu", it calls itself "Baidu"
+            given, cached, written = usage["prompt_tokens"], usage["prompt_tokens"] // 2, usage["completion_tokens"]
+            cost = (0.015 * (given - cached) + 0.0003 * cached + 0.06 * written) / 1e6
+            usage |= {
+                "total_tokens": given + written, "cost": cost, "is_byok": False,
+                "prompt_tokens_details": {"cached_tokens": cached, "cache_write_tokens": 0},
+                "cost_details": {"upstream_inference_cost": cost},
+                "completion_tokens_details": {"reasoning_tokens": 0},
+            }  # fmt: skip
         try:
             if body.get("stream"):
-                self._stream(text, usage)
+                self._stream(text, usage, who)
             else:
                 message = {"role": "assistant", "content": text}
                 choice = {"index": 0, "message": message, "finish_reason": "stop"}
-                self._json({"model": self.script["model"], "choices": [choice], "usage": usage})
+                self._json({**who, "choices": [choice], "usage": usage})
         except (BrokenPipeError, ConnectionResetError):
             pass
 
-    def _stream(self, text: str, usage: dict) -> None:
+    def _stream(self, text: str, usage: dict, who: dict) -> None:
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -157,7 +172,7 @@ class Handler(BaseHTTPRequestHandler):
             ({}, "stop", {"usage": usage}),
         ):
             choice = {"index": 0, "delta": delta, "finish_reason": reason}
-            chunk = {"id": "mock", "object": "chat.completion.chunk", "model": self.script["model"]}
+            chunk = {"id": "mock", "object": "chat.completion.chunk", **who}
             line = json.dumps({**chunk, "choices": [choice], **extra})
             self.wfile.write(b"data: " + line.encode() + b"\n\n")
             self.wfile.flush()

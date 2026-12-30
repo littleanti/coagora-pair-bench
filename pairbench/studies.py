@@ -1,0 +1,127 @@
+"""What tells one study of ``pairbench mixed`` from another: its conditions and their order, its comparisons, how its
+report counts, and which failures of the model server are results. The code is the same for all.
+
+A condition is a name here; what it means for a room is in :func:`pairbench.mixed.make_job`."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from itertools import permutations
+
+from pairbench import plan
+from pairbench.settings import PARALLEL, SERIAL, UsageError
+
+CHOICE = "choice"
+CONDITIONS = (SERIAL, PARALLEL, CHOICE)
+LATE, LOAD = "serial-late", "serial-load"
+
+C_ANSWER, D_ANSWER, BOTH = "C's answer (code), s", "D's answer (progress), s", "A and B both finished, s"
+
+#: What can count against a way to work, besides that it is not faster (:func:`pairbench.mixed_report.against`).
+RIGHT, SEEN, LONGER, PASSED, EDITS = "right answers", "seen as early", "features take longer", "passing runs", "edits"
+
+SOONER, LATER = "sooner", "later"
+
+#: ``(name, measure, first condition, against, what the first is expected to be)``; ``""``: no direction is predicted.
+Comparison = tuple[str, str, str, str, str]
+
+
+@dataclass(frozen=True)
+class Study:
+    """Fixed before its first run. A field that is not set stands for what the mixed study does."""
+
+    name: str  #: of its folder, and the first part of its runs' keys
+    title: str
+    #: The columns of its tables.
+    conditions: tuple[str, ...]
+    #: Corrected together, by Holm's method.
+    primary: tuple[Comparison, ...]
+    #: ``(first condition, against)``: what is described without a test.
+    described: tuple[tuple[str, str], ...]
+    #: ``(idea, first condition, against, what would count against it)``
+    against: tuple[tuple[str, str, str, tuple[str, ...]], ...]
+    seed: int
+    repetitions: int = 2
+    #: Given with their intervals and without a test. The sentence for an interval that lies wholly on the side of the
+    #: first condition was fixed in advance (:func:`pairbench.mixed_report.sides`).
+    worded: tuple[Comparison, ...] = ()
+    #: The conditions of a block (a pair in one repetition), used in turn over the blocks. ``()``: :func:`_moving_on`.
+    orders: tuple[tuple[str, ...], ...] = ()
+    #: Pairs of one task are alike: tests flip the signs of whole tasks, and intervals draw tasks.
+    by_task: bool = False
+    #: The model is another party's service: ``--server`` with a pinned provider and a limit is needed, a request that
+    #: ends because of too many calls (HTTP 429 or 529) is a result, and all usable pairs run, in an order drawn with the
+    #: seed and with delays from solo runs.
+    hosted: bool = False
+    #: If it ends early, this many complete blocks are needed for a test.
+    least_blocks: int = 0
+    #: The tasks of the probes that the study was designed after.
+    probed: tuple[str, ...] = ()
+
+    def schedule(self, pairs: list[plan.Pair], repetitions: int, with_load: bool = False) -> list[tuple]:
+        """``(task, a, b, condition, repetition)`` in the order of running: one repetition is one pass over all pairs."""
+        if not self.orders:
+            return _moving_on(pairs, repetitions, with_load)
+        blocks = [(pair, n) for n in range(1, repetitions + 1) for pair in pairs]
+        return [(*pair, c, n) for i, (pair, n) in enumerate(blocks) for c in self.orders[i % len(self.orders)]]
+
+
+def conditions(with_load: bool) -> tuple[str, ...]:
+    """Those of the mixed study's first repetition."""
+    return (LATE, *CONDITIONS, LOAD) if with_load else (LATE, *CONDITIONS)
+
+
+def _moving_on(pairs: list[plan.Pair], repetitions: int, with_load: bool) -> list[tuple]:
+    """The order of ``run``, over more conditions in the first repetition than in the others."""
+    later = [r for r in plan.schedule(pairs, repetitions, CONDITIONS) if r[4] > 1]
+    return plan.schedule(pairs, 1, conditions(with_load)) + later
+
+
+#: ``study-mixed/PLAN.md``
+MIXED = Study(
+    name="mixed",
+    title="Two features and two questions in one room",
+    conditions=(*CONDITIONS, LATE),
+    primary=(
+        ("1. answering early, code question", C_ANSWER, SERIAL, LATE, SOONER),
+        ("2. answering early, progress question", D_ANSWER, SERIAL, LATE, SOONER),
+        ("3. an own turn, code question", C_ANSWER, CHOICE, SERIAL, ""),
+        ("4. an own turn, progress question", D_ANSWER, CHOICE, SERIAL, ""),
+        ("5. related work in one turn, both features", BOTH, CHOICE, PARALLEL, SOONER),
+    ),
+    described=((SERIAL, LATE), (CHOICE, SERIAL), (CHOICE, PARALLEL)),
+    against=(
+        ("answering early", SERIAL, LATE, (RIGHT, SEEN, LONGER, PASSED)),
+        ("an own turn", CHOICE, SERIAL, (RIGHT, SEEN, LONGER, PASSED, EDITS)),
+        ("related work in one turn", CHOICE, PARALLEL, (PASSED,)),
+    ),
+    seed=20261229,
+    probed=("go_chi_task/task26", "pallets_jinja_task/task1559", "pallets_jinja_task/task1621"),
+)
+
+#: ``study-deepseek/PLAN.md``
+DEEPSEEK = Study(
+    name="deepseek",
+    title="Two features and two questions in one room, with a hosted model",
+    conditions=(SERIAL, LATE, PARALLEL),
+    primary=(*MIXED.primary[:2], ("3. one turn or two, both features", BOTH, PARALLEL, SERIAL, LATER)),
+    described=((SERIAL, LATE), (PARALLEL, SERIAL)),
+    worded=(("the code question", C_ANSWER, PARALLEL, SERIAL, ""), ("the progress question", D_ANSWER, PARALLEL, SERIAL, "")),
+    against=(("answering early", SERIAL, LATE, (RIGHT, PASSED, LONGER)),),
+    seed=20261230,
+    repetitions=1,
+    orders=tuple(permutations((SERIAL, LATE, PARALLEL))),
+    by_task=True,
+    hosted=True,
+    least_blocks=24,
+)
+
+STUDIES = {s.name: s for s in (MIXED, DEEPSEEK)}
+
+
+def of(config: dict) -> Study:
+    """The study that a configuration belongs to. That of the mixed study, which came first, does not say so."""
+    name = config.get("study", MIXED.name)
+    if name not in STUDIES:
+        raise UsageError(f"these results are of the study {name}, which this version of the harness does not know")
+    return STUDIES[name]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import sys
@@ -13,10 +14,13 @@ from pathlib import Path
 
 import pytest
 import requests
+from local import ACCESS, model_server
 
-from pairbench import builds, cli, clock, collect, containers, evaluate, hiding, mock_model, plan, runner, store, testoutput, upstream
+from pairbench import (
+    builds, cli, clock, collect, containers, costs, evaluate, hiding, mock_model, plan, report, runner, store, testoutput, upstream,
+)  # fmt: skip
 from pairbench.inroom import scan
-from pairbench.relay import Relay, RelayError
+from pairbench.relay import Call, Refused, Relay, RelayError
 from pairbench.settings import (
     CONDITIONS,
     LARGEST_IGNORED_MB,
@@ -25,6 +29,7 @@ from pairbench.settings import (
     Settings,
     UsageError,
     check_label,
+    check_server,
     make_job,
     read_access,
 )
@@ -62,15 +67,18 @@ def work(tmp_path, monkeypatch):
     (tmp_path / "cooperbench/dataset/lib_task/task1/combined.patch").write_text("patch")
     (tmp_path / "prepared.json").write_text(json.dumps(PREPARED))
     state = types.SimpleNamespace(path=tmp_path, errors=[], jobs=[], passed=True, merge="clean", scored="clean", late=1,
-                                  first=0.5, takes=10, further="finished", speed=1.0, jump=0.0, why=builds.PACKAGE)  # A sends half a second after the common start
+                                  first=0.5, takes=10, further="finished", speed=1.0, jump=0.0, why=builds.PACKAGE, cost=None)  # A sends half a second after the common start
     now = iter(range(1_000_000))
     monkeypatch.setattr(clock, "read", lambda: ((n := next(now)) * state.speed, n, n % 2 * state.jump))
     monkeypatch.setattr(clock, "CHECK_S", 0)
     monkeypatch.setattr(clock, "MOCK_CHECK_S", 0)
     monkeypatch.setattr(builds, "_why", lambda *a: state.why)
 
-    def session(client, image, volume, settings, jobs, access, keep, as_scored):
+    def session(client, image, volume, settings, jobs, access, keep, as_scored, log, say):
         state.jobs.append(jobs)
+        state.access, state.say = access, say
+        if state.cost is not None:
+            log({"call": str(len(state.jobs)), "kind": "room", "sent": True, "status": 200, "cost": state.cost})
         if state.errors:
             raise containers.RoomError(state.errors.pop(0))
         results = []
@@ -485,7 +493,7 @@ class Room:
     merges_as, alive = "clean", True
     asked: list[dict]
 
-    def __init__(self, client, image, volume, settings, job, access) -> None:
+    def __init__(self, client, image, volume, settings, job, access, log, say) -> None:
         self.container, self.number, self.waited = None, job, []
 
     def begin(self): ...
@@ -544,6 +552,59 @@ def test_the_change_is_tested_as_it_is_and_saved_without_private_values(tmp_path
     assert room.patch(tmp_path, "patch.diff") == change
     assert (tmp_path / "patch.diff").read_text() == change.replace("gpu7.example.net", "[redacted-address]")
     assert room.patch_saved_as_is is False
+
+
+def test_the_relay_of_a_room_knows_the_fields_the_server_and_where_calls_are_written(monkeypatch):
+    monkeypatch.setattr(containers, "start", lambda *a: None)
+    job = make_job(Settings(model_profile={**PROFILE, "request_fields": PIN}), "label", [("A", "x", 0)], "serial")
+    calls: list[dict] = []
+    relay = containers.RoomContainer(None, "i", "v", None, job, {**ACCESS, "server": {"provider": "baidu"}}, calls.append).relay
+    call = Call("extra")
+    call.end()
+    relay.note(call)
+    assert relay.fields == PIN and [c["kind"] for c in calls] == ["extra"]
+    assert relay.refusal(json.dumps(PIN).encode()) == "" and "was not pinned" in relay.refusal(b"{}")
+
+
+def test_a_server_that_goes_on_refusing_is_no_failure_of_the_attempt(monkeypatch, tmp_path):
+    """The plan of the study with a hosted model: HTTP 429 is not a reason to exclude an attempt."""
+    monkeypatch.setattr(containers, "start", lambda *a: types.SimpleNamespace(remove=lambda **_: None))
+    settings = Settings(model_profile=PROFILE)
+    job = make_job(settings, "label", [("A", "x", 0)], "serial")
+
+    def ends_with(error: RelayError) -> Exception:
+        monkeypatch.setattr(Relay, "preflight", lambda self: (_ for _ in ()).throw(error))
+        with pytest.raises(Exception) as e:
+            containers.session(None, "i", "v", settings, [job], ACCESS, [tmp_path])
+        return e.value
+
+    assert isinstance(ends_with(RelayError("unreachable")), containers.RoomError)  # an attempt that does not count
+    refused = ends_with(Refused("one too many"))
+    assert isinstance(refused, UsageError) and str(refused) == "one too many"
+
+
+def test_what_the_small_call_has_to_say_comes_to_the_screen(work, monkeypatch, capsys):
+    monkeypatch.setattr(Relay, "preflight", lambda self: self._say("before it opens"))
+    assert hosted(work, monkeypatch, "pilot", "--limit", "1") == 0
+    work.say("in the room")  # what the harness gives to every session
+    printed, said = capsys.readouterr().out, list[str]()
+    assert "before it opens\n" in printed and "in the room\n" in printed
+    monkeypatch.setattr(containers, "start", lambda *a: types.SimpleNamespace(remove=lambda **_: None))
+    job = make_job(settings := Settings(model_profile=PROFILE), "label", [("A", "x", 0)], "serial")
+    containers.RoomContainer(None, "i", "v", settings, job, ACCESS, None, said.append).relay.preflight()
+    assert said == ["before it opens"]
+
+
+def test_a_command_that_stops_before_the_room_opens_has_used_up_no_attempt(work, monkeypatch, capsys):
+    def refuses(*_):
+        raise UsageError("one too many")
+
+    there = containers.session
+    monkeypatch.setattr(containers, "session", refuses)
+    assert call(work, "pilot") == 2 and "one too many" in capsys.readouterr().err
+    assert rows(work, "pilot") == [] and not list((work.path / "pilot/raw").glob("*/attempt-*"))
+    monkeypatch.setattr(containers, "session", there)
+    assert call(work, "pilot", "--limit", "1") == 0 and rows(work, "pilot")[0]["attempt"] == 1
 
 
 def test_nothing_of_the_merge_is_left_in_the_room(monkeypatch):
@@ -721,6 +782,258 @@ def test_an_address_that_cannot_be_used_is_refused_without_naming_it():
     for address in ("http://host:99x99/v1", "http://:80/v1"):
         with pytest.raises(UsageError, match="no valid host and port$"):
             read_access({**ENV, "AGENT_CLI_BASE_URL": address})
+
+
+# ------------------------------------------------------------------ a server from a file
+
+
+HOSTED = {"base_url": "https://router.example.net/api/v1", "model": "maker/public-1214", "key_variable": "ROUTER_API_KEY"}
+KEY = "sk-or-v1-fake-5b1c09e2"
+PIN = {"provider": {"only": ["baidu"], "allow_fallbacks": False}, "reasoning": {"enabled": False}}
+
+
+def hosted(work, monkeypatch, command="pilot", *more, answers_as="Baidu", profile=None, **server) -> int:
+    """``command`` with a server file; the scripted model stands in for that server. AGENT_CLI_* names another one."""
+    access = model_server({}, {**ACCESS, "api_key": KEY, "model": HOSTED["model"]}, provider=answers_as)
+    monkeypatch.setenv("ROUTER_API_KEY", KEY)
+    entries = {**HOSTED, "base_url": access["base_url"], "provider": "baidu", **server}
+    if "url" not in work.__dict__:
+        work.url = entries["base_url"]
+    entries["base_url"] = work.url  # the same one again
+    (work.path / "server.json").write_text(json.dumps({k: v for k, v in entries.items() if v is not None}))
+    (work.path / "profile.json").write_text(json.dumps({**PROFILE, "request_fields": PIN} if profile is None else profile))
+    return call(work, command, "--server", str(work.path / "server.json"), *more)
+
+
+def test_a_server_from_a_file_is_used_and_its_key_is_written_nowhere(work, monkeypatch, capsys):
+    for command in (["pilot"], ["select"], ["run", "--allow-few-pairs"]):
+        assert (call(work, *command) if command == ["select"] else hosted(work, monkeypatch, *command)) == 0
+        if command != ["select"]:
+            assert (work.access["base_url"], work.access["api_key"], work.access["model"]) == (work.url, KEY, HOSTED["model"])
+    assert call(work, "report") == 0
+    printed = "".join(capsys.readouterr())
+    assert "spent so far: $0.0000; there is no limit" in printed and "AGENT_CLI_BASE_URL" not in printed
+    config = json.loads((work.path / "run/config.json").read_text())
+    assert config["server"] == {**HOSTED, "base_url": work.url, "provider": "baidu"}
+    assert config["options"]["model_profile"]["request_fields"] == PIN
+    (check,) = costs.calls(work.path / "run/calls.jsonl")  # before the first run
+    assert check["kind"] == "check" and check["provider"] == "Baidu" and check["cost"] > 0
+    check_label("public-1214", work.access)  # a part of the model id, which is public here
+    with pytest.raises(UsageError, match="never written"):
+        check_label("x" + KEY, work.access)
+    files = [p for p in work.path.rglob("*") if p.is_file()]
+    for value in (KEY, *ENV.values(), "model-host.example.net"):
+        assert value not in printed and not [p for p in files if p.name != "profile.json" and value.encode() in p.read_bytes()]
+
+
+def test_without_the_named_key_nothing_else_is_used(work, monkeypatch, capsys):
+    monkeypatch.setattr("pairbench.relay.Relay._connect", lambda *a: pytest.fail("no call may be made"))
+    (work.path / "server.json").write_text(json.dumps({**HOSTED, "provider": "baidu"}))
+    (work.path / "profile.json").write_text(json.dumps({**PROFILE, "request_fields": PIN}))
+    monkeypatch.delenv("ROUTER_API_KEY", raising=False)  # AGENT_CLI_API_KEY is set
+    assert call(work, "pilot", "--server", str(work.path / "server.json")) == 2
+    assert "set ROUTER_API_KEY in the environment; no other variable is used" in capsys.readouterr().err
+    monkeypatch.setenv("ROUTER_API_KEY", "sk-or-with a space")
+    assert call(work, "pilot", "--server", str(work.path / "server.json")) == 2
+    said = capsys.readouterr().err
+    assert "ROUTER_API_KEY holds no key" in said and "sk-or" not in said
+    assert call(work, "pilot") == 2  # the profile is made for a server that is not named
+    assert "the model profile chooses a provider, so --server must name" in capsys.readouterr().err
+    assert not work.jobs and not (work.path / "pilot").exists()
+
+
+def test_a_work_folder_with_a_server_never_goes_back_to_the_environment(work, monkeypatch, capsys):
+    assert hosted(work, monkeypatch, "pilot", "--limit", "1") == 0 and len(work.jobs) == 1
+    (work.path / "profile.json").write_text(json.dumps(PROFILE))
+    for command in (["pilot"], ["pilot", "--model-label", "other"]):
+        assert call(work, *command) == 2 and len(work.jobs) == 1
+        assert "used a server from a file: name it again with --server" in capsys.readouterr().err
+    assert hosted(work, monkeypatch, "pilot", "--limit", "1", provider="deepinfra", profile={
+        **PROFILE, "request_fields": {"provider": {"only": ["deepinfra"], "allow_fallbacks": False}}}) == 2  # fmt: skip
+    said = capsys.readouterr().err
+    assert "different settings (options.model_profile.request_fields.provider.only, " in said and "server.provider)" in said
+
+
+@pytest.mark.parametrize(
+    "change, says",
+    [
+        ({"api_key": KEY}, "can hold base_url, .*, and nothing else"),
+        ({KEY: "OPENROUTER_API_KEY"}, "and nothing else"),
+        ({"key_variable": KEY}, "name of the environment variable"),
+        ({"key_variable": "AGENT_CLI_API_KEY"}, "belong to another server"),
+        ({"model": ""}, "a proper value for model"),
+        ({"base_url": f"https://me:{KEY}@router.example.net"}, "must not contain a user"),
+        ({"base_url": "router.example.net"}, "must start with http"),
+        ({"spending_limit": 0}, "spending_limit"),
+        ({"spending_limit": -1}, "spending_limit"),
+        ({"spending_limit": "20"}, "spending_limit"),
+        ({"spending_limit": math.nan}, "spending_limit"),
+        ({"spending_limit": math.inf}, "spending_limit"),
+    ],
+)
+def test_a_server_file_that_is_wrong_is_refused_without_its_values(change, says):
+    with pytest.raises(UsageError, match=says) as e:
+        check_server({**HOSTED, **change})
+    assert KEY not in str(e.value)
+    with pytest.raises(UsageError, match="is a JSON object"):
+        check_server([KEY])
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        None, {}, {"provider": {"only": ["baidu"]}}, {"provider": {"only": ["baidu"], "allow_fallbacks": True}},
+        {"provider": {"only": ["baidu", "deepinfra"], "allow_fallbacks": False}},
+        {"provider": {"order": ["baidu"], "allow_fallbacks": False}}, {"provider": "baidu"},
+    ],
+)  # fmt: skip
+def test_a_profile_that_does_not_pin_the_expected_provider_is_refused(work, monkeypatch, capsys, fields):
+    profile = PROFILE if fields is None else {**PROFILE, "request_fields": fields}
+    assert hosted(work, monkeypatch, profile=profile) == 2 and not work.jobs
+    assert '{"request_fields": {"provider": {"only": ["baidu"], "allow_fallbacks": false}}}' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "server, answers_as, says",
+    [
+        ({}, "DeepInfra", "an answer came from the provider DeepInfra, not from baidu"),
+        ({}, "", "an answer did not say which provider it came from"),
+        ({"provider": None, "spending_limit": 1}, "", "states no cost"),
+        ({"model": "maker/other"}, "Baidu", "did not answer a small call (HTTP 404"),
+        ({"key_variable": "ANOTHER_KEY"}, "Baidu", "refused the key (HTTP 401"),
+    ],
+)
+def test_the_small_call_before_the_first_run_shows_what_is_wrong(work, monkeypatch, capsys, server, answers_as, says):
+    monkeypatch.setenv("ANOTHER_KEY", "sk-or-v1-wrong-77aa")
+    profile = PROFILE if "provider" in server else None  # without a provider nothing is pinned
+    assert hosted(work, monkeypatch, answers_as=answers_as, profile=profile, **server) == 2
+    said = capsys.readouterr().err
+    assert says in said and KEY not in said and "wrong-77aa" not in said
+    assert not work.jobs and not runner.bound(work.path / "pilot")
+
+
+def test_a_provider_that_calls_itself_otherwise_can_be_named(work, monkeypatch):
+    assert hosted(work, monkeypatch, "pilot", "--limit", "1", answers_as="Qianfan", provider_name="Qianfan") == 0
+
+
+def test_no_run_starts_once_the_limit_is_spent(work, monkeypatch, capsys):
+    """Discarded attempts have been paid for, too. The limit can be raised; everything else stays as it is."""
+    work.cost, work.errors = 1.0, ["docker: x"]
+    assert hosted(work, monkeypatch, spending_limit=3) == 2
+    assert [bool(r["harness_error"]) for r in rows(work, "pilot")] == [True, False, False]
+    said = capsys.readouterr().err
+    assert "the spending limit of $3 is reached: the calls of this work folder cost $3.00" in said and "No new run starts" in said
+    assert hosted(work, monkeypatch, spending_limit=3) == 2 and len(work.jobs) == 3  # nor does the small call
+    assert len(costs.calls(work.path / "pilot/calls.jsonl")) == 4
+    assert hosted(work, monkeypatch, spending_limit=100) == 0 and len(rows(work, "pilot")) == 7
+    assert "spent so far: $3.00" in capsys.readouterr().out
+    assert call(work, "select") == 0  # the comparison goes on counting where the pilot was
+    assert hosted(work, monkeypatch, "run", "--allow-few-pairs", spending_limit=8) == 2 and len(rows(work, "run")) == 1
+
+
+def test_a_call_without_a_stated_cost_counts_as_the_dearest_one(tmp_path):
+    def written(number: int, **more) -> dict:
+        return {"call": str(number), "kind": "room", "sent": True, "over": True, "status": 200, "cost": None, **more}
+
+    def spent(*calls: dict) -> costs.Spent:
+        (tmp_path / "x/calls.jsonl").unlink(missing_ok=True)
+        for one in calls:
+            store.append(tmp_path / "x/calls.jsonl", one)
+        return costs.spent(tmp_path)
+
+    left = [written(n, status=None) for n in range(300)]  # abandoned before an answer
+    assert (spent(*left).known, spent(*left).at_most) == (0, pytest.approx(3))
+    check = written(400, kind="check", cost=0.000001)  # says nothing about what the others cost
+    assert spent(*left, check).at_most == pytest.approx(3.000001)
+    known = [written(500, cost=0.02), written(501, cost=0.01)]
+    assert spent(*left, *known).at_most == pytest.approx(0.03 + 300 * 0.02)
+    assert str(spent(*left, *known)) == "$0.0300, at most about $6.0300 with 300 calls whose cost is not known"
+    refused = [written(600, status=429), written(601, status=None, sent=False)]
+    assert spent(*known, *refused).at_most == pytest.approx(0.03) and str(spent(*known, *refused)) == "$0.0300"
+    # The harness was killed while the second one was under way.
+    begun = [written(n, over=False, status=None) for n in (700, 701)]
+    assert spent(*begun, written(700, cost=0.005)) == costs.Spent(0.005, 1, 0.005)
+
+
+def test_small_amounts_are_not_shown_as_nothing():
+    amounts = (0, 3.9e-07, 0.000712, 0.0125, 1.5, 21.17)
+    assert [costs.dollars(v) for v in amounts] == ["0.0000", "0.000000390", "0.000712", "0.0125", "1.5000", "21.1700"]
+    assert [costs.dollars(v, 2) for v in amounts[2:]] == ["0.000712", "0.0125", "1.50", "21.17"]
+    assert str(costs.Spent(3.9e-07, 1, 3.9e-07)) == "$0.000000390, at most about $0.000000780 with 1 calls whose cost is not known"
+
+
+def test_the_summary_tells_calls_with_reasoning_that_the_profile_turns_off():
+    def said(reasoning: dict | None, *tokens: int | None) -> str:
+        profile = {"request_fields": {"reasoning": reasoning}} if reasoning else {}
+        config = {"model": "m", "options": {"model_profile": profile}, "trial": {"name": "one", "pairs": ["t:1+2"], "conditions": ["serial"]}}
+        made = [{"key": ["mixed", "t", 1, 2, "serial", 1], "kind": "room", "sent": True, "status": 200, "cost": 0.001, "limited": False,
+                 "reasoning": n} for n in tokens]  # fmt: skip
+        return costs.summary(config, [], made, 1, [])
+
+    off = {"enabled": False}
+    assert "none of the 2 calls with token counts had reasoning tokens" in said(off, 0, 0, None)
+    text = said(off, 0, 5, 7, None)
+    assert "**The profile turns reasoning off, but 2 of the 3 calls with token counts had reasoning tokens, 12 in all:**" in text
+    assert "t 1 2 serial 1: 2 calls." in text
+    assert "but 1 of the 1 calls" in said({"effort": "none"}, 3)
+    assert "reasoning off" not in said({"enabled": True}, 5) + said(None, 5)
+
+
+def test_the_limit_stops_the_next_run_for_calls_of_unknown_cost(work, monkeypatch, capsys):
+    assert hosted(work, monkeypatch, spending_limit=1) == 0
+    for n in range(300):
+        store.append(work.path / "pilot/calls.jsonl", {"call": f"x{n}", "kind": "room", "sent": True, "status": None, "cost": None})
+    done = len(work.jobs)
+    assert call(work, "select") == 0 and hosted(work, monkeypatch, "run", "--allow-few-pairs", spending_limit=1) == 2
+    assert len(work.jobs) == done and "at most about $3.0" in capsys.readouterr().err
+
+
+def test_a_reason_of_the_server_is_cleaned_before_it_is_cut(work, monkeypatch, capsys):
+    """Half of a key would not be recognised any more."""
+    said = "x" * 190 + KEY
+    monkeypatch.setattr(mock_model.Handler, "do_POST", lambda self: self._json({"error": {"message": said}}))
+    assert hosted(work, monkeypatch) == 2
+    text = capsys.readouterr().err
+    assert "x" * 190 + "[redacted-" in text and KEY[:6] not in text
+
+
+def test_the_screen_says_which_way_the_model_server_was_named(work, capsys):
+    assert call(work, "pilot", "--limit", "1") == 0
+    said = capsys.readouterr().out
+    assert "model server: that of AGENT_CLI_BASE_URL" in said and not [v for v in ENV.values() if v and v in said]
+
+
+def test_a_report_names_the_providers_and_the_refused_calls():
+    rows = [
+        {"providers": {"Baidu": 5, "": 1}, "tokens": {"http_429": 2}},
+        {"providers": {"Baidu": 1, "Novita": 1}, "tokens": {"http_429": 0}, "harness_error": "x"},
+        {"harness_error": "docker"},
+    ]
+    assert report.service({}, rows) == []  # the published studies had a server of their own
+    text = "\n".join(report.service({"server": {}}, rows))
+    assert "Baidu 6, " in text and "Novita 1" in text and "without a name 1" in text
+    assert "(HTTP 429 or 529), all attempts: 2, in 1 of 3 attempts" in text
+
+
+def test_a_trial_of_the_comparison_needs_no_pilot_and_stays_apart(work, capsys):
+    (work.path / "old.json").write_text(json.dumps(plan.freeze({"pairs": [{"task": TASK, "features": [1, 2]}], "b_delay_s": 4})))
+    old = ["--pairs", str(work.path / "old.json")]
+    trial = ["run", "--trial", "one", *old, "--pair", f"{TASK}:1+2", "--condition", "separate", "parallel"]
+    assert call(work, *trial, "--limit", "1") == call(work, *trial) == 0
+    assert [r["condition"] for r in rows(work, "trial-one")] == ["separate", "parallel"]
+    capsys.readouterr()
+    assert cli.main(["summary", "--work", str(work.path), "--trial", "one"]) == 0
+    text = capsys.readouterr().out
+    assert "| features passed | 2 of 2 | 2 of 2 |" in text and "| cost of 1 runs, $ | - | - |" in text  # this server states none
+    assert "would cost" not in text
+    assert call(work, "run", *old, "--allow-few-pairs") == call(work, *trial[:2], "../run", *trial[3:]) == 2
+    assert not (work.path / "run").exists() and not (work.path / "pilot").exists()
+    # Its folder in the place of the study's is refused: the configuration says that it is a trial.
+    call(work, "pilot")
+    call(work, "select")
+    (work.path / "trial-one").rename(work.path / "run")
+    capsys.readouterr()
+    assert call(work, "run", "--allow-few-pairs", "--repetitions", "1") == 2 and "trial" in capsys.readouterr().err
 
 
 def test_options_of_the_harness_cannot_be_overridden():

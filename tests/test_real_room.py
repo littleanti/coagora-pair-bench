@@ -54,10 +54,10 @@ def test_answers_are_streamed_to_two_turns_at_once_only_in_parallel(tmp_path, co
         def __init__(self, out) -> None:
             self.write, self.flush = lambda data: (time.sleep(0.15), out.write(data)), out.flush
 
-    def slow_stream(self, text, usage):
+    def slow_stream(self, *answer):
         begun, self.wfile = time.monotonic(), Slowly(self.wfile)
-        stream(self, text, usage)
-        calls.append((text.split("/")[0].split()[-1], begun, time.monotonic()))
+        stream(self, *answer)
+        calls.append((answer[0].split("/")[0].split()[-1], begun, time.monotonic()))
 
     monkeypatch.setattr(mock_model.Handler, "_stream", slow_stream)
     access = model_server({"alder": steps("alder"), "birch": steps("birch")})
@@ -143,6 +143,16 @@ def test_a_server_that_fails_until_the_time_limit_says_nothing_about_the_request
     expected = {"A": ("time_limit", ""), "B": lost} if case == PARALLEL else dict.fromkeys(ends, lost)
     assert ends == expected and len(ends) == len(names) and calls.count(hit) > 3
     assert result["model_failure_count"] >= 3
+
+
+def test_with_a_hosted_model_a_refused_request_is_a_result(tmp_path, monkeypatch):
+    """The tool gives up after eight refusals in a row; the other person's turn goes on."""
+    calls = server_trouble(monkeypatch, lambda owner, n, raw: "429" if owner == "birch" and n > 1 else "")
+    access = model_server({"alder": steps("alder"), "birch": steps("birch")})
+    job = {**job_for(tmp_path, None, PARALLEL, tool=TOOL, time_limit_s=60), "refused_counts": True}
+    result = drive(tmp_path, job, access)
+    assert {r: p["stop_reason"] for r, p in result["people"].items()} == {"A": "finished", "B": "rate_limit"}, result
+    assert calls.count("birch") == 1 + 8 and result["tokens"]["http_429"] == 8 and result["tokens"]["waited_s"] >= 7
 
 
 def test_a_server_that_fails_and_then_answers_leaves_a_result(tmp_path, monkeypatch):

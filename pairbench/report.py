@@ -153,6 +153,19 @@ def _even(by: dict[str, list[dict]], errors: list[dict]) -> list[str]:
     ]  # fmt: skip
 
 
+def service(config: dict, rows: list[dict]) -> list[str]:
+    """For a hosted model, over all attempts: who answered, and how often there were too many calls at once."""
+    if "server" not in config:
+        return []
+    names = sum((Counter(r.get("providers", {})) for r in rows), Counter())
+    refused = [r["tokens"]["http_429"] for r in rows if r.get("tokens", {}).get("http_429")]
+    who = ", ".join(f"{name or 'without a name'} {count}" for name, count in names.most_common())
+    return [
+        f"- answers by upstream provider, all attempts: {who or 'none'}",
+        f"- calls refused as too many (HTTP 429 or 529), all attempts: {sum(refused)}, in {len(refused)} of {len(rows)} attempts", "",
+    ]  # fmt: skip
+
+
 def build(
     config: dict, pairs: list[tuple], rows: list[dict], pilot: list[str], tried: dict, begun: dict[str, int]
 ) -> str:  # fmt: skip
@@ -287,6 +300,8 @@ def build(
     if unfinished:
         lines += ["", f"{unfinished} run(s) passed although not everything was finished."]
 
+    if about := service(config, rows):
+        lines += ["", "## The hosted model", "", *about[:-1]]
     lines += ["", "## Tokens (recorded, not a measure of this comparison)", ""]
     lines += _table(
         ["condition", "input, median per run", "output, median per run", "model calls without a count"],

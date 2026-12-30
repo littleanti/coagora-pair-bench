@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import sys
 import time
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from local import ACCESS, FAKE_ROOM, drive, job_for, model_server
 
-from pairbench.inroom.driver import Watcher
+from pairbench.inroom.driver import Session, Watcher
 from pairbench.relay import Relay, RelayError, owner_of, scrub
 
 
@@ -57,6 +59,19 @@ def test_model_server_trouble_is_named_without_any_value(change, detail):
     with pytest.raises(RelayError, match=detail) as e:
         Relay(access, "label").preflight()
     assert not any(value in str(e.value) for value in access.values())
+
+
+def test_an_event_may_come_before_its_person_is_listed(tmp_path):
+    """The thread that listens starts within ``Person()``. If it met an empty list, it died, and nobody could join."""
+    session, read = Session(job_for(tmp_path, []), 0), list[str]()
+    session.watcher = SimpleNamespace(feed=lambda event, raw, t: read.append(event))  # type: ignore[assignment]
+    first: Any = object()
+    second: Any = object()
+    session._event(first, "early", "{}", 1.0)
+    session.people.append(first)
+    session._event(first, "later", "{}", 2.0)
+    session._event(second, "again", "{}", 2.0)
+    assert read == ["early", "later"]
 
 
 # ----------------------------------------------------------------------- the event reader
@@ -204,6 +219,47 @@ def test_whose_trouble_a_failed_turn_is_follows_from_its_own_error(error, broken
     assert watcher.verdicts["alder"]["stop_reason"] == reason
     assert watcher.verdicts["alder"]["detail"].startswith(detail)
     assert asked in ([], [1.0])  # since this turn began
+
+
+@pytest.mark.parametrize(
+    "error, latest, counts, reason",
+    [
+        ("LLM call failed (iter=1): 429 Client Error: x for url: y", "HTTP 429", True, "rate_limit"),
+        ("LLM call failed (iter=1): 429 Client Error: x for url: y", "HTTP 429", False, "harness_error"),
+        ("LLM call failed (iter=1): 529 Server Error: x for url: y", "HTTP 529", True, "rate_limit"),  # the provider has too many
+        ("LLM call failed (iter=1): 529 Server Error: x for url: y", "HTTP 529", False, "harness_error"),
+        ("No progress: 10 responses in a row (last: server error). Stopping.", "HTTP 200, then HTTP 529", True, "rate_limit"),
+        ("LLM call failed (iter=1): 502 Server Error: x for url: y", "HTTP 502", True, "harness_error"),
+        ("No progress: 10 responses in a row (last: server error). Stopping.", "HTTP 200, then HTTP 429", True, "rate_limit"),
+        ("No progress: 10 responses in a row (last: server error). Stopping.", "HTTP 200, then a server error", True, "tool_error"),
+        ("LLM call failed (iter=1): 402 Client Error: x for url: y", "HTTP 402", True, "harness_error"),
+        ("LLM call failed (iter=1): 403 Client Error: x for url: y", "HTTP 429", True, "harness_error"),
+        ("LLM call failed (iter=1): 503 Server Error: x for url: y", "HTTP 503", True, "harness_error"),
+    ],
+)
+def test_a_request_that_ends_because_of_refused_calls_is_a_result_only_where_the_job_says_so(error, latest, counts, reason):
+    """With a hosted model too many calls at once are a cost of working that way; money and access are not."""
+    watcher = Watcher(["alder"], True, lambda since: "", (lambda: {"alder": latest, "birch": ""}) if counts else None)
+    watcher.feed("scope_start", json.dumps({"kind": "turn", "task_id": "t-1", "agent": "main · t-1 · alder"}), 1.0)
+    watcher.feed("turn_error", json.dumps({"turn_id": "t-1", "content": error}), 5.0)
+    watcher.feed("scope_end", json.dumps({"kind": "turn", "task_id": "t-1"}), 7.0)
+    assert watcher.verdicts["alder"]["stop_reason"] == reason
+
+
+@pytest.mark.parametrize(
+    "failure, counts, reason",
+    [
+        ("HTTP 429", True, "time_limit"), ("HTTP 200, then HTTP 429", True, "time_limit"), ("HTTP 429", False, "harness_error"),
+        ("HTTP 529", True, "time_limit"), ("HTTP 200, then HTTP 529", True, "time_limit"), ("HTTP 529", False, "harness_error"),
+        ("HTTP 402", True, "harness_error"), ("HTTP 503", True, "harness_error"), ("connection failed (X)", True, "harness_error"),
+    ],
+)  # fmt: skip
+def test_a_refused_call_that_is_the_last_failure_at_the_time_limit(failure, counts, reason):
+    watcher = Watcher(["alder"], True, lambda since: "", dict if counts else None)
+    watcher.feed("scope_start", json.dumps({"kind": "turn", "task_id": "t-1", "agent": "main · t-1 · alder"}), 1.0)
+    watcher.cut("time_limit", 9.0, "", {"alder": failure})
+    assert watcher.verdicts["alder"]["stop_reason"] == reason
+    assert watcher.verdicts["alder"]["detail"] == f"model server: {failure}, still at the time limit"
 
 
 def test_the_relay_remembers_broken_connections_for_as_long_as_asked():

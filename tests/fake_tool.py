@@ -3,7 +3,8 @@
 Takes the options that the harness gives to the real one, asks the (scripted) model over the same way, runs its shell
 commands, and leaves the records that the harness reads. With ``FAKE_OLD=1`` it takes no notice of ``join``, like a
 build that does not have it; with ``FAKE_SHORT=1`` a joined message is never read by the turn that it was sent into;
-with ``FAKE_EARLY=1`` the room says that early answers are on, whatever it was told.
+with ``FAKE_EARLY=1`` the room says that early answers are on, whatever it was told; with ``FAKE_UNPINNED=1`` it leaves
+the ``request_fields`` of the model's entry out of its requests.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -25,6 +27,8 @@ PARALLEL = "--concurrency-contract" in sys.argv
 EARLY = "--early-answers off" not in " ".join(sys.argv)
 RECORDS = Path(os.environ["AGENT_CLI_SESSIONS_DIR"]) / "1"
 SERVER = json.loads((Path(os.environ["HOME"]) / ".agent-cli" / "config.json").read_text())["endpoints"]["bench"]
+MODELS = json.loads((Path(os.environ["HOME"]) / ".agent-cli" / "models.json").read_text())["endpoints"]["bench"]["models"]
+FIELDS = {} if "FAKE_UNPINNED" in os.environ else MODELS[SERVER["default_model"]].get("request_fields", {})
 RECORDS.mkdir(parents=True)
 
 changed = threading.Condition(threading.RLock())
@@ -62,7 +66,7 @@ def ask_model(turn: dict, items: list[dict]) -> tuple[str, dict]:
     title = "## Open Items" + (" — close each one when it is ready" if EARLY and len(items) > 1 else "")
     with changed:
         messages = [*said, {"role": "user", "content": block + title + "\n" + "\n".join(lines)}]
-    body = json.dumps({"model": SERVER["default_model"], "messages": messages}).encode()
+    body = json.dumps({"model": SERVER["default_model"], "messages": messages, **FIELDS}).encode()
     call = urllib.request.Request(f"{SERVER['base_url']}/chat/completions", body, {"Content-Type": "application/json"})
     begun = time.monotonic()
     with urllib.request.urlopen(call) as answer:
@@ -102,7 +106,12 @@ def work(turn_id: str) -> None:
             phase("dispatch", request, turn_id, joined=not first)
             emit("user_message", {"content": request["text"], "author": request["name"], **here})
         first = False
-        words, op = ask_model(turn, items)
+        try:
+            words, op = ask_model(turn, items)
+        except urllib.error.HTTPError as e:
+            emit("turn_error", {"content": f"LLM call failed: {e.code} Client Error", **here})
+            items = []
+            continue
         for request in fresh:
             phase("first_token", request, turn_id, kind="text")
         with changed:

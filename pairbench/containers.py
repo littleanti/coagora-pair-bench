@@ -15,8 +15,8 @@ import docker
 
 from pairbench.inroom import driver, tunnel
 from pairbench.load import Load
-from pairbench.relay import Relay, RelayError, scrub
-from pairbench.settings import IN_DIR, OUT_DIR, REPO, RESOLVE, TOOL_DIR, Settings
+from pairbench.relay import Refused, Relay, RelayError, scrub
+from pairbench.settings import IN_DIR, OUT_DIR, REPO, RESOLVE, TOOL_DIR, Settings, UsageError
 
 LABEL = "org.coagora.pair-bench"
 #: Second label: which work folder a container belongs to, so that two harnesses on one machine
@@ -243,9 +243,9 @@ class Process:
 class RoomContainer:
     """One container with one room. It has no network; model calls leave through a tunnel."""
 
-    def __init__(self, client, image, volume, settings: Settings, job: dict, access: dict) -> None:
+    def __init__(self, client, image, volume, settings: Settings, job: dict, access: dict, log=None, say=None) -> None:
         self.client, self.job, self.access = client, job, access
-        self.relay = Relay(access, job["model_label"])
+        self.relay = Relay(access, job["model_label"], job["model_profile"].get("request_fields"), log, say)
         if job.get("load"):
             self.relay.load = Load(self.relay, job["load"])
         self.container = start(client, image, settings, "room", REPO, {volume: {"bind": TOOL_DIR, "mode": "ro"}})
@@ -356,16 +356,19 @@ class RoomContainer:
 
 def session(client, image: str, volume: str, settings: Settings, jobs: list[dict], access: dict,
             keep: list[Path],
-            as_scored: Callable[[str], str] | None = None) -> Outcome:  # fmt: skip
+            as_scored: Callable[[str], str] | None = None,
+            log: Callable[[dict], None] | None = None,
+            say: Callable[[str], None] | None = None) -> Outcome:  # fmt: skip
     """Run one room per job at the same time; every room gets the same start signal.
 
     With ``as_scored`` (``separate``) the first room's change is merged into the second room's copy
     when both are done, and its person asks once more if there are conflicts. ``as_scored`` gives a
-    patch the form in which the evaluator merges it."""
+    patch the form in which the evaluator merges it. ``log`` takes every call to the model server, and ``say`` what the
+    person at the screen should know meanwhile."""
     rooms: list[RoomContainer] = []
     try:
         for job in jobs:
-            rooms.append(RoomContainer(client, image, volume, settings, job, access))
+            rooms.append(RoomContainer(client, image, volume, settings, job, access, log, say))
         _each(rooms, RoomContainer.begin)
         ready = [r.read_line(300) for r in rooms]
         for room in rooms:  # running by now; the agent need not find who is who and what is measured
@@ -392,6 +395,8 @@ def session(client, image: str, volume: str, settings: Settings, jobs: list[dict
             room.end()
         results = [r.collect(k) for r, k in zip(rooms, keep, strict=True)]
         return Outcome(results, patches, merge, joined)
+    except Refused as e:  # no reason to exclude an attempt, so there is none
+        raise UsageError(str(e)) from None
     except RelayError as e:
         raise RoomError(scrub(str(e), access)) from None
     except DOCKER_TROUBLE as e:

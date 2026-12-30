@@ -12,6 +12,8 @@ Pair = tuple[str, int, int]  # task, A's feature, B's feature
 Feature = tuple[str, int]  # task, number
 
 MIN_PAIRS = 6
+#: What the configuration of the pilot has from ``prepare``, besides what those of all runs share.
+FROM_PREPARE = ("candidates", "pairs", "features", "left_out", "usable_table")
 PILOT_RUNS = 3
 PILOT_PASSES = 2
 RULE = (
@@ -75,32 +77,32 @@ def other_pairs(pairs: list[Pair], features: list[Feature]) -> list[Pair]:
     return [p for p in every if p not in set(pairs)]
 
 
-def _passes(done: dict[tuple, dict], task: str, feature: int) -> tuple[int, int]:
+def _passes(done: dict[tuple, dict], task: str, feature: int, at_most: int = PILOT_RUNS) -> tuple[int, int]:
     """``(runs that passed, runs still to do)``; a failed first run ends it."""
-    runs = [done.get(("pilot", task, feature, n)) for n in range(1, PILOT_RUNS + 1)]
+    runs = [done.get(("pilot", task, feature, n)) for n in range(1, at_most + 1)]
     if runs[0] is not None and not runs[0]["passed"]:
         return 0, 0
     return sum(bool(r and r["passed"]) for r in runs), sum(r is None for r in runs)
 
 
-def pilot_next(features: list[Feature], rows: list[dict]) -> tuple[str, int, int] | None:
+def pilot_next(features: list[Feature], rows: list[dict], at_most: int = PILOT_RUNS) -> tuple[str, int, int] | None:
     """``(task, feature, run)`` to do next: one feature after the other."""
     done = usable(rows)
     for task, feature in features:
-        for n in range(1, PILOT_RUNS + 1):
-            if ("pilot", task, feature, n) not in done and _passes(done, task, feature)[1]:
+        for n in range(1, at_most + 1):
+            if ("pilot", task, feature, n) not in done and _passes(done, task, feature, at_most)[1]:
                 return task, feature, n
     return None
 
 
-def pilot_left(features: list[Feature], rows: list[dict]) -> tuple[int, int]:
+def pilot_left(features: list[Feature], rows: list[dict], at_most: int = PILOT_RUNS) -> tuple[int, int]:
     """How many runs are left: at least (all first runs fail), at most (all of them pass)."""
     done = usable(rows)
     least = most = 0
     for task, feature in features:
-        left = _passes(done, task, feature)[1]
+        left = _passes(done, task, feature, at_most)[1]
         most += left
-        least += 1 if left == PILOT_RUNS else left
+        least += 1 if left == at_most else left
     return least, most
 
 

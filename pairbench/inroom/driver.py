@@ -43,8 +43,14 @@ STEP_LIMIT = "step_limit"
 TOOL_ERROR = "tool_error"
 HARNESS_ERROR = "harness_error"
 
+#: The server had too many calls at once until the tool gave up. A result, but only where the job says so
+#: (``refused_counts``): with a hosted model this is a cost of working that way.
+REFUSED = "rate_limit"
+
 #: An answer of the model server with one of these, or from 500 up, is the server's trouble.
-SERVER_TROUBLE = {401, 403, 404, 408, 429}
+SERVER_TROUBLE = {401, 402, 403, 404, 408, 429}
+#: Too many calls at once; 529: the provider has too many of them. The tool waits after both alike.
+TOO_MANY = ("429", "529")
 RELAY_KEY = "relay"  # what the tool has for a key; the relay puts the real one in its place
 
 
@@ -63,9 +69,12 @@ class Watcher:
     room is only taken to be at rest after :meth:`over` has given such a turn time to open.
     """
 
-    def __init__(self, names: list[str], parallel: bool, outage=lambda since: "") -> None:
+    def __init__(self, names: list[str], parallel: bool, outage=lambda since: "", refused=None) -> None:
+        """``outage(since)``: how the connection to the model server failed since then. ``refused()``, if refused calls
+        are results: how the latest call of each person's turn failed, as for :meth:`cut`."""
         self.parallel = parallel
         self.outage = outage
+        self.refused = refused
         #: What the room itself says: only a parallel one counts its turns. None: nothing yet.
         self.is_parallel: bool | None = None
         self.confirms: dict[str, dict] = {}
@@ -212,6 +221,8 @@ class Watcher:
                 self._judge(name, FINISHED, t, "named")
             elif error is not None and error.startswith("Max turns ("):
                 self._judge(name, STEP_LIMIT, t, error)
+            elif error is not None and self._was_refused(name, error):
+                self._judge(name, REFUSED, t, error[:500])
             elif error is not None and (outage := self._outage(error, began)):
                 self._judge(name, HARNESS_ERROR, t, f"model server: {outage}")
             elif error is not None:
@@ -220,6 +231,17 @@ class Watcher:
                 self._judge(name, FINISHED, t, "turn_end")
             else:
                 self._judge(name, TOOL_ERROR, t, "the turn ended without an answer", waiting=True)
+
+    def _latest(self, name: str, latest: dict[str, str]) -> str:
+        return latest.get(name) or latest.get(self._host(name)) or latest.get("") or ""
+
+    def _was_refused(self, name: str, error: str) -> bool:
+        """By the turn's own error, or by the relay if the refusal came within an answer that had begun."""
+        if self.refused is None:
+            return False
+        if answer := re.search(r"\b([45]\d\d) (Client|Server) Error", error):
+            return answer[1] in TOO_MANY
+        return self._latest(name, self.refused()).endswith(TOO_MANY)
 
     def _outage(self, error: str, began: float) -> str:
         """Why a turn failed for reasons outside the tool, going by the turn's own error: the calls
@@ -267,8 +289,9 @@ class Watcher:
                 continue
             if name in self.named:
                 self._judge(name, FINISHED, t, "named")
-            elif failure := latest.get(name) or latest.get(self._host(name)) or latest.get(""):
-                self._judge(name, HARNESS_ERROR, t, f"model server: {failure}, still at the time limit")
+            elif failure := self._latest(name, latest):
+                counts = self.refused is not None and failure.endswith(TOO_MANY)
+                self._judge(name, reason if counts else HARNESS_ERROR, t, f"model server: {failure}, still at the time limit")
             else:
                 self._judge(name, reason, t, detail)
         self._closed = True
@@ -549,7 +572,8 @@ class Person:
 class Session:
     def __init__(self, job: dict, model_port: int) -> None:
         self.job, self.model_port = job, model_port
-        self.watcher = Watcher([p["name"] for p in job["people"]], job["parallel"], self._outage)
+        refused = self._refused if job.get("refused_counts") else None
+        self.watcher = Watcher([p["name"] for p in job["people"]], job["parallel"], self._outage, refused)
         self.lock = threading.RLock()
         self.changed = threading.Condition(self.lock)
         self.room: Any = None  # a Room once open() has started it
@@ -589,6 +613,12 @@ class Session:
         except HarnessError as e:
             return str(e)
 
+    def _refused(self) -> dict[str, str]:
+        try:
+            return self._ask_relay("/latest")
+        except HarnessError:
+            return {}  # then the turn's error is judged without it
+
     def _ask_relay(self, path: str):
         conn = http.client.HTTPConnection("127.0.0.1", self.model_port, timeout=20)
         try:
@@ -616,7 +646,8 @@ class Session:
         return round(sorted(times)[len(times) // 2] * 1000, 2)
 
     def _event(self, person: Person, event: str, raw: str, t: float) -> None:
-        if person is self.people[0]:  # everyone sees the same events; one stream is enough
+        # Everyone sees the same events; one stream is enough. The first one may bring some before its person is listed.
+        if not self.people or person is self.people[0]:
             with self.changed:
                 self.watcher.feed(event, raw, t)
                 if self.record:

@@ -17,9 +17,10 @@ from local import ACCESS, FAKE_ROOM, PROFILE, drive, job_for, model_server
 from test_runner import PREPARED, TASK
 
 from pairbench import (
-    audit, cli, clock, collect, containers, evaluate, mixed, mixed_report, plan, questions, runner, store, upstream,
+    audit, cli, clock, collect, containers, costs, evaluate, mixed, mixed_report, plan, questions, runner, stats, store, studies, upstream,
 )  # fmt: skip
 from pairbench.inroom.driver import Changes, HarnessError, Watcher
+from pairbench.relay import Call
 from pairbench.settings import Settings, UsageError
 
 FAKE_TOOL = Path(__file__).with_name("fake_tool.py")
@@ -58,7 +59,7 @@ def work(tmp_path, monkeypatch):
     sh("git init -q && git add -A && git -c user.name=x -c user.email=x@x commit -qm start", start)
     state = SimpleNamespace(path=tmp_path / "work", rooms=0, jobs=[], env={}, scored=[], tool=[sys.executable, str(FAKE_TOOL)])
 
-    def session(client, image, volume, settings, jobs, access, keep, as_scored):
+    def session(client, image, volume, settings, jobs, access, keep, as_scored, log, say):
         (job,), (folder,) = jobs, keep
         state.jobs.append(json.loads(json.dumps(job)))
         state.rooms += 1
@@ -70,13 +71,14 @@ def work(tmp_path, monkeypatch):
         job["env"] |= {"HOME": str(here / "home"), "AGENT_CLI_SESSIONS_DIR": str(folder / "sessions"), **state.env}
         job["hold_s"] = {"always": 0.3, "jobs": 2, "unanswered": 3}
         kept = {"patch_is_utf8": True, "patch_saved_as_is": True}
-        result = {**drive(here, job, access, go_after=0.7 if state.tool[0] == sys.executable else 8), **kept}
+        result = {**drive(here, job, access, go_after=0.7 if state.tool[0] == sys.executable else 8, log=log), **kept}
         return containers.Outcome([result], [sh("git add -A ':!.agent-cli' && git diff --cached", here / "repo")])
 
     def score(client, images, settings, dataset, task, features, condition, patches, joined):
         state.scored.append(condition)
-        tests = [{"feature": f, "passed": f"feature = '{name}'" in patches[0], "state": "tests ran", "output": ""}
-                 for f, name in zip(features, ("one", "two"), strict=True)]  # fmt: skip
+        names = {1: "one", 2: "two", 3: "three"}
+        tests = [{"feature": f, "passed": f"feature = '{names[f]}'" in patches[0], "state": "tests ran", "output": ""}
+                 for f in features]  # fmt: skip
         return {"tests": tests, "passed": all(t["passed"] for t in tests), "merge": None, "timed_out": False,
                 "seconds": 1, "tries": 1, "installs": []}  # fmt: skip
 
@@ -171,6 +173,7 @@ def test_the_whole_path_in_all_conditions(work, capsys, tool):
 
     # The jobs differ in one thing each.
     late_job, first, second, third, fourth = work.jobs
+    assert not any("refused_counts" in job for job in work.jobs)  # refused calls are no result in this study
     assert late_job.pop("room_cmd") == [*first["room_cmd"], "--early-answers", "off"]
     assert late_job == {k: v for k, v in first.items() if k != "room_cmd"}
     assert fourth.pop("load") == f"{TASK} 1+2" and fourth == first
@@ -211,6 +214,99 @@ def test_the_whole_path_in_all_conditions(work, capsys, tool):
     assert call(work, *QUICK, "--tool-arg=--early-answers=off") == 2
     assert "is what serial-late differs in" in capsys.readouterr().err
     assert call(work, "questions") == 2  # not after runs exist
+
+
+def hosted(work, **server) -> list[str]:
+    """The options for a server that is named in a file, whose place the scripted model takes."""
+    named = {"base_url": "https://router.example.net/api/v1", "model": "maker/public-1214", "key_variable": "ROUTER_API_KEY",
+             "provider": "baidu", **server}  # fmt: skip
+    pin = {"request_fields": {"provider": {"only": ["baidu"], "allow_fallbacks": False}}}
+    (work.path / "server.json").write_text(json.dumps(named))
+    (work.path / "profile.json").write_text(json.dumps({**PROFILE, **pin}))
+    return ["--server", str(work.path / "server.json"), "--model-profile", str(work.path / "profile.json")]
+
+
+TRIAL = ("run", "--b-delay", "1", "--c-delay", "1.6", "--d-delay", "8", "--trial", "first", "--pair", f"{TASK}:1+2")
+
+
+@pytest.mark.parametrize(
+    "tool",
+    ["stand-in", pytest.param("real", marks=pytest.mark.skipif(not REAL_TOOL, reason="set PAIRBENCH_TOOL"))],
+)
+def test_a_trial_with_a_pinned_provider_and_what_it_cost(work, capsys, tool):
+    """With the real tool (opt-in) it needs a build that has ``request_fields``."""
+    if tool == "real":
+        work.tool = [REAL_TOOL]
+    make(work)
+    assert call(work, *TRIAL, *hosted(work), "--condition", "serial", "serial-load") == 0
+    assert "pairbench summary --trial first --runs" in capsys.readouterr().out
+    folder = work.path / "mock/reference/trial-first"
+    assert not (work.path / "mock/reference/mixed/results.jsonl").exists()  # the study has not begun
+    serial, loaded = found = store.read(folder / "results.jsonl")[0]
+    assert [r["condition"] for r in found] == ["serial", "serial-load"] and not any(r["harness_error"] for r in found), found
+    calls = costs.calls(folder / "calls.jsonl")
+    for row in found:
+        mine = [c for c in calls if c["key"] == row["key"] and c["kind"] == "room"]
+        assert row["passed"] and row["tokens"]["calls"] == len(mine) == 8
+        assert row["providers"] == {"Baidu": sum(c["key"] == row["key"] and c["status"] == 200 for c in calls)}
+        assert row["tokens"]["cost"] == pytest.approx(sum(c["cost"] for c in mine), abs=1e-11) and row["tokens"]["cost"] > 0
+        assert row["tokens"]["cached"] == sum(c["cached"] for c in mine)
+        assert {c["owner"] for c in mine} == {""} and {c["attempt"] for c in mine} == {1}  # one turn at a time
+        assert all(c["first_token_s"] is not None for c in mine) or tool != "real"  # the stand-in does not stream
+    extra = [c for c in calls if c["kind"] == "extra"]
+    assert len(extra) == loaded["load"]["calls"] and loaded["load"]["cost"] == pytest.approx(sum(c["cost"] or 0 for c in extra), abs=1e-11)
+
+    summary = ["summary", "--work", str(work.path), "--mock", "reference", "--trial", "first"]
+    assert cli.main([*summary, "--runs", "46"]) == 0
+    text = capsys.readouterr().out
+    each = [sum(c["cost"] or 0 for c in calls if c["key"] == r["key"]) for r in found]
+    assert "|  | serial | serial-load |" in text and "| runs that count | 1 | 1 |" in text
+    assert "| features passed | 2 of 2 | 2 of 2 |" in text and "| calls, per run | 8 | 8 |" in text
+    assert 0 < each[0] < 0.005  # at the real prices a run costs less than a cent
+    assert f"| cost of all calls, $ | {costs.dollars(each[0])} | {costs.dollars(each[1])} |" in text
+    assert f"| cost of 46 runs, $ | {costs.dollars(46 * each[0], 2)} | {costs.dollars(46 * each[1], 2)} |" in text
+    assert "reasoning off" not in text  # the profile says nothing about it
+    assert re.search(r"\| cache share of the input \| (49\.\d|50\.0)% \|", text) and "| HTTP 429 or 529, all calls | 0 | 0 |" in text
+    assert cli.main([*summary[:-1], "second"]) == 2
+
+    # The folder of a trial belongs to its pairs, conditions and server.
+    assert call(work, *TRIAL, *hosted(work), "--condition", "serial") == 2
+    assert call(work, *TRIAL, "--condition", "serial", "serial-load") == 2
+    assert "name it again with --server" in capsys.readouterr().err
+    assert call(work, *TRIAL[:-2], *hosted(work)) == call(work, *TRIAL[:-1], "other:1+2", *hosted(work)) == 2
+    assert capsys.readouterr().err.count(f"each one of: {TASK}:1+2") == 2
+    assert call(work, "run", "--pair", f"{TASK}:1+2", *hosted(work)) == 2  # without --trial it would be the study
+
+
+def test_a_run_answered_by_another_provider_does_not_count(work, monkeypatch, capsys):
+    make(work)
+    serve = runner.mock_model.serve
+    monkeypatch.setattr(runner.mock_model, "serve", lambda script, port: serve({**script, "provider": "Novita"}, port))
+    assert call(work, *TRIAL, *hosted(work), "--condition", "serial") == 2  # gives up, here after one
+    (row,) = store.read(work.path / "mock/reference/trial-first/results.jsonl")[0]
+    assert "an answer came from the provider Novita, not from baidu" in row["harness_error"] and "passed" not in row
+    assert row["tokens"]["calls"] <= 2 and row["providers"].keys() == {"Novita"}  # no further call was made
+    text = capsys.readouterr()
+    assert "HARNESS ERROR (not counted)" in text.out and "harness errors in a row" in text.err
+
+
+def test_a_tool_that_does_not_send_the_pin_makes_no_call_at_all(work):
+    make(work)
+    work.env = {"FAKE_UNPINNED": "1"}
+    assert call(work, *TRIAL, *hosted(work), "--condition", "parallel") == 2
+    (row,) = store.read(work.path / "mock/reference/trial-first/results.jsonl")[0]
+    assert "a request of the room was not pinned to the provider baidu" in row["harness_error"]
+    assert row["strays"] == ["a request of the room was not pinned to the provider baidu"]
+    assert row["tokens"]["calls"] == 0 and not (work.path / "mock/reference/trial-first/calls.jsonl").exists()
+
+
+def test_the_calls_of_all_folders_count_for_the_limit(work, capsys):
+    make(work)
+    assert call(work, *TRIAL, *hosted(work, spending_limit=1), "--condition", "serial") == 0
+    assert "the limit is $1" in capsys.readouterr().out
+    done = len(rows(work))
+    assert call(work, *QUICK, *hosted(work, spending_limit=1e-6)) == 2 and len(rows(work)) == done == 0
+    assert "No new run starts" in capsys.readouterr().err
 
 
 def alone(work, condition="choice", mock="reference", limit=60.0, **env) -> dict:
@@ -302,8 +398,13 @@ def test_a_room_that_falls_over_before_the_second_request_needs_no_load(work):
 
 def test_a_load_that_mostly_fails_is_a_harness_error(work, monkeypatch):
     work.b = 1.0
-    monkeypatch.setattr("pairbench.load.Load._call", lambda self, text, output: {
-        "begun": time.time(), "ended": time.time(), "tokens": {}, "failure": "HTTP 503", "cut": False})  # fmt: skip
+
+    def fails(self, text, output) -> tuple[Call, bool]:
+        call = Call("extra")
+        call.end("HTTP 503")
+        return call, False
+
+    monkeypatch.setattr("pairbench.load.Load._call", fails)
     row = alone(work, "serial-load")
     assert re.fullmatch(r"(\d+) of \1 extra calls failed \(HTTP 503\)", row["harness_error"]) and "passed" not in row
 
@@ -485,10 +586,13 @@ def test_the_watch_tells_drift_from_a_jump(monkeypatch):
 
 def test_the_screen_tells_no_time_and_no_outcome_before_the_end():
     lab = object.__new__(mixed.MixedLab)
-    lab.mock = ""
+    lab.mock, lab.config = "", {}
     row = {**run_row(PAIRS[0], "choice", 1), "wall_s": 432.0}
     assert lab._line(row) == "mixed a_task/task1 1 2 choice 1: counts"
     assert "HARNESS ERROR (not counted): out of memory" in lab._line({**row, "harness_error": "out of memory"})
+    lab.config = {"trial": {}}  # that one is made to be looked at
+    more = {"people": {"A": {"stop_reason": "finished"}}, "tests": [], "merge": None, "resolution": None}
+    assert lab._line({**row, **more}) == "mixed a_task/task1 1 2 choice 1: PASS (; A finished; 432 s)"
 
 
 # --------------------------------------------------------------------------- in the room
@@ -600,20 +704,20 @@ def test_the_share_of_the_call_time_that_overlaps():
     ],
 )
 def test_the_signed_rank_test_is_exact(differences, p):
-    assert mixed_report.signed_rank(differences) == pytest.approx(p)
-    assert mixed_report.signed_rank([-d for d in differences]) == pytest.approx(p)
+    assert stats.signed_rank(differences) == pytest.approx(p)
+    assert stats.signed_rank([-d for d in differences]) == pytest.approx(p)
 
 
 def test_holm():
-    assert mixed_report.holm([0.01, 0.04, 0.03]) == pytest.approx([0.03, 0.06, 0.06])
-    assert mixed_report.holm([0.5, 0.9]) == [1.0, 1.0]
+    assert stats.holm([0.01, 0.04, 0.03]) == pytest.approx([0.03, 0.06, 0.06])
+    assert stats.holm([0.5, 0.9]) == [1.0, 1.0]
 
 
 def test_the_bootstrap_interval_is_the_same_every_time():
     logs = [math.log(x) for x in (0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1)]
-    low, high = mixed_report.interval(logs)
-    assert (low, high) == mixed_report.interval(logs) and low < math.log(0.8) < high
-    assert mixed_report.interval([0.3] * 5) == (0.3, 0.3)
+    low, high = stats.interval(logs)
+    assert (low, high) == stats.interval(logs) and low < math.log(0.8) < high
+    assert stats.interval([0.3] * 5) == (0.3, 0.3)
 
 
 CONFIG = {
@@ -641,7 +745,7 @@ def many(**by_condition) -> list[dict]:
     """Every run of ``CONFIG``; ``by_condition``: ``condition -> (pair number, repetition) -> times``."""
     return [
         run_row((t, a, b), c, n, **by_condition.get(c, lambda index, n: {})(PAIRS.index((t, a, b)), n))
-        for t, a, b, c, n in mixed.schedule(PAIRS, 2, False)
+        for t, a, b, c, n in studies.MIXED.schedule(PAIRS, 2, False)
     ]
 
 
@@ -687,18 +791,18 @@ def test_a_pair_is_compared_in_the_repetitions_that_both_conditions_have():
     rows = many(**{"serial-late": lambda i, n: {"C": 100.0}}, serial=lambda i, n: {"C": 50.0 if n == 1 else 1000.0})
     runs = {((k[1], k[2], k[3]), k[4], k[5]): r for r in rows for k in [r["key"]]}
     found = mixed_report.ratios(runs, CONFIG, mixed_report.C_ANSWER, "serial", "serial-late")
-    assert found == pytest.approx([math.log(0.5)] * len(PAIRS))
+    assert list(found.values()) == pytest.approx([math.log(0.5)] * len(PAIRS))
     found = mixed_report.ratios(runs, CONFIG, mixed_report.C_ANSWER, "choice", "serial")
-    assert found == pytest.approx([math.log(10) - (math.log(50) + math.log(1000)) / 2] * len(PAIRS))
+    assert list(found.values()) == pytest.approx([math.log(10) - (math.log(50) + math.log(1000)) / 2] * len(PAIRS))
 
 
 def test_what_never_came_is_the_longest():
     rows = many(choice=lambda i, n: {"C": None if i == 0 and n == 1 else 10.0, "D": None})
     runs = {((k[1], k[2], k[3]), k[4], k[5]): r for r in rows for k in [r["key"]]}
     logs = mixed_report.ratios(runs, CONFIG, mixed_report.C_ANSWER, "choice", "serial")  # which took 10 s
-    assert logs == pytest.approx([math.log(352) / 2] + [0.0] * 7)
+    assert list(logs.values()) == pytest.approx([math.log(352) / 2] + [0.0] * 7)
     late = mixed_report.ratios(runs, CONFIG, mixed_report.D_ANSWER, "choice", "serial")
-    assert late == pytest.approx([math.log(348)] * len(PAIRS))
+    assert list(late.values()) == pytest.approx([math.log(348)] * len(PAIRS))
 
 
 def test_only_whole_blocks_with_an_even_speed_are_in_the_second_table():
@@ -813,7 +917,7 @@ def test_the_pairs_of_the_probe_are_left_out_of_a_second_table():
     pairs = [*PAIRS[:6], ("go_chi_task/task26", 1, 2), ("pallets_jinja_task/task1621", 1, 6)]
     rows = [
         run_row(p, c, n, C=100.0 if c == "serial" and p in PAIRS else 10.0)
-        for *p, c, n in mixed.schedule(pairs, 2, False) for p in [tuple(p)]
+        for *p, c, n in studies.MIXED.schedule(pairs, 2, False) for p in [tuple(p)]
     ]  # fmt: skip
     text = mixed_report.build(CONFIG, pairs, [], rows, {})
     part = text[text.index("## The same, without the pairs of the probes' tasks") :]
@@ -947,16 +1051,16 @@ def test_an_edited_list_of_questions_is_refused(work):
 
 
 def test_the_order_is_that_of_run():
-    three = plan.schedule(PAIRS, 2, mixed.CONDITIONS)
+    three = plan.schedule(PAIRS, 2, studies.CONDITIONS)
     assert [r[3] for r in three[:6]] == ["serial", "parallel", "choice", "parallel", "choice", "serial"]
     assert [r[3] for r in three[24:27]] == ["parallel", "choice", "serial"]
-    runs = mixed.schedule(PAIRS, 2, True)
+    runs = studies.MIXED.schedule(PAIRS, 2, True)
     assert [r[3] for r in runs[:5]] == ["serial-late", "serial", "parallel", "choice", "serial-load"]
     assert [r[3] for r in runs[5:10]] == ["serial", "parallel", "choice", "serial-load", "serial-late"]
     assert [r[4] for r in runs] == [1] * 5 * len(PAIRS) + [2] * 3 * len(PAIRS)
     assert runs[5 * len(PAIRS) :] == three[3 * len(PAIRS) :]
-    less = mixed.schedule(PAIRS, 2, False)
+    less = studies.MIXED.schedule(PAIRS, 2, False)
     assert len(less) == 7 * len(PAIRS) and "serial-load" not in {r[3] for r in less}
-    assert len(mixed.schedule([("t", 1, n) for n in range(23)], 2, True)) == 184
+    assert len(studies.MIXED.schedule([("t", 1, n) for n in range(23)], 2, True)) == 184
     for condition, parallel in (("serial", False), ("serial-late", False), ("serial-load", False), ("parallel", True), ("choice", True)):
         assert mixed.make_job(Settings(model_profile=PROFILE), "m", [("B", "", 0)], [], condition)["parallel"] is parallel

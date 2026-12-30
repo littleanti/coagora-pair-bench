@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from pairbench import mock_model
@@ -31,13 +32,20 @@ PROFILE = {
 FAKE_ROOM = Path(__file__).with_name("fake_room.py")
 
 
-def model_server(people: dict, access: dict = ACCESS, further: dict | None = None) -> dict:
-    """Start the scripted model in this process; returns the access values that reach it."""
+def ended(calls: list[dict]) -> Callable[[dict], None]:
+    """A log that keeps calls once they are over."""
+    return lambda call: calls.append(call) if call["over"] else None
+
+
+def model_server(people: dict, access: dict = ACCESS, further: dict | None = None, provider: str = "") -> dict:
+    """Start the scripted model in this process; returns the access values that reach it. With ``provider`` it answers
+    like OpenRouter."""
     script = {
         "key_sha256": hashlib.sha256(access["api_key"].encode()).hexdigest(),
         "model": access["model"],
         "people": people,
         "further": further,
+        "provider": provider,
     }
     server = mock_model.serve(script, 0)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -61,12 +69,13 @@ def job_for(tmp: Path, room_cmd: list[str] | None, condition=SERIAL, people=2, d
     return job
 
 
-def drive(tmp: Path, job: dict, access: dict, more: dict | None = None, go_after: float = 0.7) -> dict:
+def drive(tmp: Path, job: dict, access: dict, more: dict | None = None, go_after: float = 0.7, log=None) -> dict:
     """The harness's half, as in ``containers``: relay, tunnel and protocol; returns the result.
     ``more``: one further request; ``go_after``: seconds that the room has to come up before the requests."""
     path = tmp / "job.json"
     path.write_text(json.dumps(job), encoding="utf-8")
-    relay, pipes = Relay(access, job["model_label"]), {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE}
+    relay = Relay(access, job["model_label"], job["model_profile"].get("request_fields"), log)
+    pipes = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE}
     if job.get("load"):
         relay.load = Load(relay, job["load"])
     way_out = subprocess.Popen([sys.executable, tunnel.__file__], **pipes)

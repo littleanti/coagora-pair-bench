@@ -1,28 +1,34 @@
-"""``pairbench prepare | pilot | select | run | report``, and
-``pairbench mixed questions | run | audit | report``."""
+"""``pairbench prepare | pilot | select | run | report``,
+``pairbench mixed questions | run | audit | report``, and ``pairbench summary`` for trials."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import random
 import sys
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
 from statistics import median
 
 from pairbench import (
-    __version__, audit, clock, containers, evaluate, hiding, mixed, mixed_report, plan, report, runner, store, testoutput,
-    toolbundle, upstream,
+    __version__, audit, clock, containers, costs, evaluate, hiding, hosted_report, mixed, mixed_report, plan, report, runner, store,
+    studies, testoutput, toolbundle, upstream,
 )  # fmt: skip
 from pairbench.inroom import scan
+from pairbench.plan import FROM_PREPARE
 from pairbench.settings import (
     CONDITIONS,
     LARGEST_IGNORED_MB,
     Settings,
     UsageError,
     check_label,
+    check_pin,
+    check_server,
     digest,
     make_job,
+    private_values,
     read_access,
 )
 
@@ -182,23 +188,34 @@ def _checked(args, client, tools: dict, image: dict, name: str, task: str, pairs
 # ------------------------------------------------------------------------------ pilot and run
 
 
-#: What the pilot takes over from ``prepare``, besides the settings.
-FROM_PREPARE = ("candidates", "pairs", "features", "left_out", "usable_table")
-
-
 def _lab(args, folder: Path, kind: type[runner.Lab] = runner.Lab, **more) -> runner.Lab:
     prepared = _prepared(args.work)
+    server = check_server(_json(args.server, "it names the model server (see README)")) if args.server else None
+    if not server and any("server" in _json(path, "") for path in _results(args).glob("*/config.json")):
+        raise UsageError("runs in this work folder used a server from a file: name it again with --server. AGENT_CLI_* is not "
+                         "used in its place")  # fmt: skip
+    profile: dict = {}
+    if args.model_profile and (server or not args.mock):
+        profile = _json(args.model_profile, "it describes the model (see README)")
     if args.mock:
-        access, label, profile = runner.MOCK_ACCESS, "mock", MOCK_PROFILE
+        access, label = {**runner.MOCK_ACCESS, **({"server": server} if server else {})}, "mock"
+        # The tool shall send to the mock what it would send to the server.
+        profile = {**MOCK_PROFILE, **{k: v for k, v in profile.items() if k == "request_fields"}}
     else:
-        access, label = read_access(), args.model_label
+        if not server:
+            check_pin({}, profile)  # before anything is read from AGENT_CLI_*
+        access, label = read_access(server=server), args.model_label
         check_label(label, access)
         if args.model_profile is None:
             raise UsageError("--model-profile is needed: a JSON file that describes the model (see README)")
-        profile = _json(args.model_profile, "it describes the model (see README)")
-        text = json.dumps(profile)
-        if any(value and value in text for value in access.values()):
-            raise UsageError("the model profile contains the value of an AGENT_CLI_* variable; it would be saved")
+        text = json.dumps([profile, server])
+        if any(value in text for value in private_values(access)):
+            raise UsageError("the model profile or the server file contains the key or the value of an AGENT_CLI_* variable; "
+                             "it would be saved")  # fmt: skip
+    if server:
+        check_pin(server, profile)
+        # The limit is not part of what the results depend on, so it can be raised.
+        more["server"] = {k: v for k, v in server.items() if k != "spending_limit"}
     settings = Settings(
         time_limit_s=args.time_limit, step_limit=args.step_limit,
         memory=args.memory, cpus=args.cpus, eval_timeout_s=args.eval_timeout,
@@ -214,6 +231,40 @@ def _lab(args, folder: Path, kind: type[runner.Lab] = runner.Lab, **more) -> run
         access, folder, config, args.mock, args.max_attempts,
         lambda text: print(text, flush=True),
     )  # fmt: skip
+
+
+def _trial(args, name: str) -> Path:
+    """Where the results go. Those of a trial have a folder and a configuration of their own: no other command reads
+    them, and none accepts them."""
+    if not args.trial:
+        if args.pair or args.condition:
+            raise UsageError("--pair and --condition say what a trial runs; give it a name with --trial")
+        return _results(args) / name
+    if not all(c.isalnum() or c in "._-" for c in args.trial):
+        raise UsageError("--trial: letters, digits, '.', '_' and '-' only")
+    return _results(args) / f"trial-{args.trial}"
+
+
+def _chosen(args, pairs: list[plan.Pair]) -> list[plan.Pair]:
+    """The pairs that a trial names."""
+    known = {f"{t}:{a}+{b}": (t, a, b) for t, a, b in pairs}
+    if not args.pair or set(args.pair) - set(known):
+        raise UsageError(f"a trial needs --pair, once or more, each one of: {', '.join(known)}")
+    return [known[p] for p in dict.fromkeys(args.pair)]
+
+
+def _of_trial(args, pairs: list[plan.Pair], conditions: tuple[str, ...]) -> dict:
+    """What the configuration of a trial has besides."""
+    named = [f"{t}:{a}+{b}" for t, a, b in pairs]
+    return {"trial": {"name": args.trial, "pairs": named, "conditions": list(conditions)}}
+
+
+def _next(args, usual: str, hosted: bool = False) -> str:
+    if not args.trial:
+        return usual
+    if hosted:
+        return f"pairbench pilot --once, then pairbench summary --trial {args.trial}"
+    return f"pairbench summary --trial {args.trial} --runs <how many of each condition the study will have>"
 
 
 def _left(rows: list[dict], left: int) -> str:
@@ -241,13 +292,14 @@ def pilot(args) -> None:
         lab = _lab(args, _results(args) / "pilot", **{k: prepared[k] for k in FROM_PREPARE})
         rows = lab.open()
         pairs, features = _candidates(lab.config, args.first)
-        limit = args.limit
-        if plan.pilot_next(features, rows):
+        limit, at_most = args.limit, 1 if args.once else plan.PILOT_RUNS
+        if plan.pilot_next(features, rows, at_most):
+            lab.check_server()
             lab.check_clock()
         lab.bind()
-        while following := plan.pilot_next(features, rows):
+        while following := plan.pilot_next(features, rows, at_most):
             task, feature, n = following
-            least, most = plan.pilot_left(features, rows)
+            least, most = plan.pilot_left(features, rows, at_most)
             job = (("pilot", task, feature, n), task, [feature], "alone")
             label = f"{least} to {most} left"
             count, complete = lab.work_through([job], limit, label)
@@ -255,10 +307,14 @@ def pilot(args) -> None:
             if limit is not None:
                 limit -= count
             if not complete:
-                least, most = plan.pilot_left(features, rows)
+                least, most = plan.pilot_left(features, rows, at_most)
                 print(f"pilot not complete: at least {_left(rows, least)};")
                 print(f"  at most {_left(rows, most)}. The same command goes on from here.")
                 return
+        if args.once:
+            print(f"one solo run of each of {len(features)} features is done; next: pairbench summary --trial NAME, which says whether "
+                  "the study can be made, and then pairbench mixed questions --study deepseek")  # fmt: skip
+            return
         _print_tally(plan.tally(pairs, features, rows))
         times = [r["a_finished_s"] for r in plan.usable(rows).values() if r["passed"] and r["a_finished_s"]]
         delay = f" --b-delay {plan.b_delay(times)}" if times else ""
@@ -325,28 +381,36 @@ def select(args) -> None:
 
 
 def run(args) -> None:
-    folder = _results(args)
-    frozen = _json(folder / "pairs.json", "run 'pairbench select' first")
-    pairs = plan.check_frozen(frozen, args.allow_few_pairs)
+    folder, conditions = _trial(args, "run"), tuple(args.condition or CONDITIONS)
+    if args.pairs and not args.trial:
+        raise UsageError("--pairs is for a trial; the comparison has the pairs of 'pairbench select'")
+    frozen = _json(args.pairs or _results(args) / "pairs.json", "run 'pairbench select' first")
+    pairs = plan.check_frozen(frozen, args.allow_few_pairs or bool(args.trial))
     fixed = {"pair_list": frozen["sha256"], "b_delay_s": frozen["b_delay_s"]}
+    repetitions = args.repetitions or (1 if args.trial else report.MIN_REPETITIONS)
+    if args.trial:
+        pairs = _chosen(args, pairs)
+        fixed |= _of_trial(args, pairs, conditions)
     with store.only_one(args.work):
-        lab = _lab(args, folder / "run", **fixed, repetitions=args.repetitions)
-        mine = {k: v for k, v in lab.config.items() if k not in (*fixed, "repetitions")}
-        runner.check_same(frozen["pilot"], mine, "the pilot runs behind this pair list")
+        lab = _lab(args, folder, **fixed, repetitions=repetitions)
+        if not args.trial:
+            mine = {k: v for k, v in lab.config.items() if k not in (*fixed, "repetitions")}
+            runner.check_same(frozen["pilot"], mine, "the pilot runs behind this pair list")
         done = plan.usable(lab.open())
         todo = [
             (("run", *p), p[0], [p[1], p[2]], p[3])
-            for p in plan.schedule(pairs, args.repetitions)
+            for p in plan.schedule(pairs, repetitions, conditions)
             if ("run", *p) not in done
         ]
-        for condition in CONDITIONS:
+        for condition in conditions:
             print(f"{condition}: {' '.join(make_job(lab.settings, lab.label, [], condition)['room_cmd'])}")
         if todo:
+            lab.check_server()
             lab.check_clock()
         lab.bind()
         count, complete = lab.work_through(todo, args.limit)
         if complete:
-            print("all runs done; next: pairbench report")
+            print(f"all runs done; next: {_next(args, 'pairbench report')}")
         else:
             rows = lab.rows()
             left = sum(t[0] not in plan.usable(rows) for t in todo)
@@ -387,17 +451,50 @@ def _put(text: str, output: Path | None) -> None:
 # ------------------------------------------------------------------------------ mixed
 
 
+def _hosted_pairs(args, prepared: dict) -> tuple[dict, dict]:
+    """``(list of pairs, what is frozen beside the questions)`` for a study with a hosted model: all usable pairs, in an
+    order drawn once with the study's seed, with delays from the solo runs; for a trial, pairs of the same features that
+    the study does not have."""
+    seed = studies.STUDIES[args.study].seed
+    usable, features = ([tuple(p) for p in prepared[k]] for k in ("pairs", "features"))
+    if args.pairs:
+        raise UsageError("this study has all usable pairs; --pairs is for --study mixed")
+    if args.trial:
+        pairs = _chosen(args, plan.other_pairs(usable, features))
+        more: dict = {}
+    else:
+        pairs, folder = random.Random(seed).sample(usable, len(usable)), _results(args) / "pilot"
+        config = runner.read_config(folder)
+        rows, _ = store.read(folder / "results.jsonl")
+        report.check_rows(rows, digest(config))
+        more = mixed.solo(config, rows)
+        if not args.earlier:
+            raise UsageError("--earlier names the list of the pairs of the earlier studies (study/pairs.json), for the second table")
+        earlier = plan.check_frozen(_json(args.earlier, "it is a frozen list of pairs"), allow_few=True)
+        if other := set(earlier) - set(pairs):
+            raise UsageError(f"{len(other)} of the earlier pairs are not among the usable ones")
+        more["earlier_pairs"] = [list(p) for p in earlier]
+    rule = "pairs for a trial, none of the study" if args.trial else f"all usable pairs, in an order drawn with the seed {seed}"
+    return plan.freeze({"rule": rule, "pairs": [{"task": t, "features": [a, b]} for t, a, b in pairs]}), more
+
+
 def mixed_questions(args) -> None:
-    folder = _results(args) / "mixed"
+    study = studies.STUDIES[args.study]
+    if not study.hosted and (args.trial or args.earlier):
+        raise UsageError("--trial, --pair and --earlier are for the questions of a study with a hosted model")
+    folder = _trial(args, study.name)
     if runner.bound(folder):
         raise UsageError(f"there are runs in {folder} already; the questions are not made again after that")
-    source = args.pairs or _results(args) / "pairs.json"
-    frozen = _json(source, "run 'pairbench select' first, or name a list with --pairs")
     prepared = _prepared(args.work)
+    if study.hosted:
+        frozen, more = _hosted_pairs(args, prepared)
+    else:
+        source, more = args.pairs or _results(args) / "pairs.json", {}
+        frozen = _json(source, "run 'pairbench select' first, or name a list with --pairs")
     options = Settings(model_profile=MOCK_PROFILE, work_id=work_id(args.work))
     with store.only_one(args.work):
         state = mixed.read_state(containers.connect(), options)
-        made = mixed.make_questions(frozen, prepared, args.work / "cooperbench" / "dataset", state)
+        made = mixed.make_questions(frozen, prepared, args.work / "cooperbench" / "dataset", state, **more)
         store.write(folder / "questions.json", made)
     for pair in made["pairs"]:
         q, (a, b) = pair["question"], pair["features"]
@@ -405,28 +502,65 @@ def mixed_questions(args) -> None:
     for pair in made["without"]:
         print(f"  {pair['task']}: {pair['features'][0]} + {pair['features'][1]}: NO QUESTION, {pair['reason']}")
     print(f"{len(made['pairs'])} pairs with a code question, {len(made['without'])} without")
-    print(f"frozen in {folder / 'questions.json'} (sha256 {made['sha256']}); next: pairbench mixed run")
+    if solo := more.get("solo"):
+        print(f"{solo['passed']} of {solo['runs']} solo runs passed; B, C and D ask after "
+              f"{', '.join(f'{d:g}' for d in more['delays_s'].values())} s")  # fmt: skip
+    here = f" --study {study.name}" if study != studies.MIXED else ""
+    print(f"frozen in {folder / 'questions.json'} (sha256 {made['sha256']}); next: pairbench mixed run{here}"
+          f"{f' --trial {args.trial}' if args.trial else ''}")  # fmt: skip
 
 
-def _delays(args) -> dict[str, float]:
-    delays = {"B": args.b_delay, "C": args.c_delay, "D": args.d_delay}
+def _delays(args, study: studies.Study, frozen: dict) -> dict[str, float]:
+    asked = {"B": args.b_delay, "C": args.c_delay, "D": args.d_delay}
+    given = {role: d for role, d in asked.items() if d is not None}
+    if "delays_s" in frozen and given:
+        raise UsageError("the delays are frozen with the questions, from the solo runs; leave out --b-delay, --c-delay and --d-delay")
+    usual = frozen.get("delays_s") or mixed.DELAYS
+    if study.hosted and "B" in given:
+        usual = {"C": 2 * given["B"], "D": 3 * given["B"]}
+    delays = {**usual, **given}
     if not all(0 <= d < args.time_limit for d in delays.values()):
         raise UsageError("the delays must be shorter than the time limit")
     return delays
 
 
 def mixed_run(args) -> None:
-    folder = _results(args) / "mixed"
-    frozen = _json(folder / "questions.json", "run 'pairbench mixed questions' first")
-    pairs = plan.check_frozen(frozen, args.allow_few_pairs)
+    study = studies.STUDIES[args.study]
+    folder, with_load = _trial(args, study.name), args.serial_load and not study.hosted
+    if study.hosted and not args.server:
+        raise UsageError("this study is about a hosted model: name it with --server")
+    runner.check_ended(folder)
+    here = folder if args.trial and study.hosted else _results(args) / study.name
+    frozen = _json(here / "questions.json", "run 'pairbench mixed questions' first")
+    pairs = plan.check_frozen(frozen, args.allow_few_pairs or bool(args.trial))
+    repetitions = args.repetitions or (1 if args.trial else study.repetitions)
+    if args.trial:
+        if args.pair or not study.hosted:  # else all for which it has questions
+            pairs = _chosen(args, pairs)
+        conditions = tuple(args.condition or (study.conditions if study.hosted else studies.CONDITIONS))
+        if study.hosted and set(conditions) - set(study.conditions):
+            raise UsageError(f"the conditions of this study are {', '.join(study.conditions)}")
+        with_load = studies.LOAD in conditions
+        whole = study.hosted and set(conditions) == set(study.conditions)
+        schedule = study.schedule(pairs, repetitions) if whole else plan.schedule(pairs, repetitions, conditions)
+    else:
+        conditions = study.conditions if study.hosted else studies.conditions(with_load)
+        schedule = study.schedule(pairs, repetitions, with_load)
     with store.only_one(args.work):
-        fixed = mixed.fixed(frozen, _delays(args), args.repetitions, args.serial_load)
+        fixed = mixed.fixed(frozen, _delays(args, study, frozen), repetitions, with_load, study)
+        fixed |= _of_trial(args, pairs, conditions) if args.trial else {}
         lab = _lab(args, folder, mixed.MixedLab, **fixed)
         assert isinstance(lab, mixed.MixedLab)
-        lab.frozen = frozen
+        lab.frozen, lab.study = frozen, study
+        if study.hosted:
+            if missing := [n for n in ("provider", "spending_limit") if n not in lab.access["server"]]:
+                raise UsageError(f"the server file needs {' and '.join(missing)} for this study")
+            if "solo" in frozen:
+                mine = {k: v for k, v in lab.config.items() if k not in fixed}
+                runner.check_same(frozen["solo"]["config"], mine, "the solo runs behind the delays")
         if any(a.partition("=")[0] == mixed.LATE_OPTIONS[0] for a in lab.settings.tool_args):
             raise UsageError(f"{mixed.LATE_OPTIONS[0]} is what serial-late differs in, not an option for all")
-        if args.serial_load and lab.settings.model_profile.get("provider") == "anthropic":
+        if with_load and lab.settings.model_profile.get("provider") == "anthropic":
             raise UsageError("the extra calls of serial-load have the OpenAI form; --no-serial-load leaves it out")
         now = {entry["id"] for entry in lab.prepared["images"].values()}
         if other := sorted(t for t, image in frozen["images"].items() if image not in now):
@@ -437,32 +571,33 @@ def mixed_run(args) -> None:
                 print(f"note: 'prepare' leaves out {task} feature {gone} now; the pair is run all the same")
         done = plan.usable(lab.open())
         todo = [
-            (("mixed", *p), p[0], [p[1], p[2]], p[3])
-            for p in mixed.schedule(pairs, args.repetitions, args.serial_load)
-            if ("mixed", *p) not in done
+            ((study.name, *p), p[0], [p[1], p[2]], p[3])
+            for p in schedule
+            if (study.name, *p) not in done
         ]
-        notes = {
-            mixed.CHOICE: ", B into A's turn", mixed.LATE: ", first repetition only",
-            mixed.LOAD: ", more calls beside it, first repetition only",
-        }  # fmt: skip
-        for condition in mixed.conditions(args.serial_load):
+        once = "" if args.trial or study.hosted else ", first repetition only"
+        notes = {mixed.CHOICE: ", B into A's turn", mixed.LATE: once, studies.LOAD: f", more calls beside it{once}"}
+        for condition in conditions:
             job = mixed.make_job(lab.settings, lab.label, [("B", "", 0)], [], condition)
             print(f"{condition}: {' '.join(job['room_cmd'])}{notes.get(condition, '')}")
         if todo:
+            lab.check_server()
             lab.check_clock()
         lab.bind()
         count, complete = lab.work_through(todo, args.limit)
         if complete:
-            print("all runs done; next: pairbench mixed audit")
+            more = f" --study {study.name}" if study != studies.MIXED else ""
+            print(f"all runs done; next: {_next(args, f'pairbench mixed audit{more}', study.hosted)}")
         else:
             rows = lab.rows()
             left = sum(t[0] not in plan.usable(rows) for t in todo)
-            print(f"{count} runs now; {_left(rows, left)}. The same command goes on from here.")
+            # How long the runs took so far tells the time of one condition, as long as there are few.
+            print(f"{count} runs now; {_left([] if study.hosted else rows, left)}. The same command goes on from here.")
 
 
 def _mixed_results(args) -> tuple[Path, dict, dict, list[dict]]:
     """``(folder, questions, configuration, rows)``."""
-    folder = _results(args) / "mixed"
+    folder = _results(args) / args.study
     frozen = _json(folder / "questions.json", "run 'pairbench mixed questions' first")
     plan.check_frozen(frozen, allow_few=True)
     config = runner.read_config(folder)
@@ -474,12 +609,16 @@ def _mixed_results(args) -> tuple[Path, dict, dict, list[dict]]:
 
 
 def _to_read(folder: Path, frozen: dict, config: dict, rows: list[dict]) -> tuple[list[audit.Answer], dict]:
-    """The answers for the second reading, and the sheet for the reader. Only when all runs are done."""
-    done = plan.usable(rows)
-    pairs = plan.check_frozen(frozen, allow_few=True)
-    todo = mixed.schedule(pairs, config["repetitions"], bool(config["serial_load"]))
-    if left := sum(("mixed", *p) not in done for p in todo):
+    """The answers for the second reading, and the sheet for the reader. Only when all runs are done, or the study was
+    ended: then those of its complete blocks."""
+    ended, study = runner.ended(folder), studies.of(config)
+    done = plan.usable(mixed_report.until_the_end(rows, ended))
+    todo = study.schedule(plan.check_frozen(frozen, allow_few=True), config["repetitions"], bool(config["serial_load"]))
+    left = sum((study.name, *p) not in done for p in todo)
+    if left and not ended:
         raise UsageError(f"{left} runs are missing; the second reading begins when all are done")
+    if left and not (done := mixed_report.whole_blocks(study, done)):
+        raise UsageError("no block is complete, so there is nothing to read")
 
     def answers(key: tuple) -> dict:
         path = runner.raw_folder(folder, key) / f"attempt-{done[key]['attempt']}" / "answers.json"
@@ -495,10 +634,17 @@ def mixed_audit(args) -> None:
     output = args.output or folder / "audit.json"
     store.write(output, sheet)
     print(f"{len(given)} answers to read, written to {output}")
-    print("a reader who gets nothing but this file fills in the verdicts; next: pairbench mixed report --audit FILE")
+    here = f" --study {args.study}" if args.study != studies.MIXED.name else ""
+    print(f"a reader who gets nothing but this file fills in the verdicts; next: pairbench mixed report{here} --audit FILE")
 
 
 def mixed_make_report(args) -> None:
+    if args.ended:
+        with store.only_one(args.work):  # no run is under way, and none begins meanwhile
+            folder, _, config, _ = _mixed_results(args)
+            if not studies.of(config).hosted:
+                raise UsageError("--ended is for --study deepseek, whose plan has a rule for this")
+            store.write(folder / "ended.json", {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "why": args.ended})
     folder, frozen, config, rows = _mixed_results(args)
     read = None
     if args.audit:
@@ -506,7 +652,41 @@ def mixed_make_report(args) -> None:
         read = audit.verdicts(given, sheet, _json(args.audit, "run 'pairbench mixed audit' first"))
     pairs = plan.check_frozen(frozen, allow_few=True)
     begun = Counter(p.parent.name.split("_")[-2] for p in (folder / "raw").glob("*/attempt-*"))
-    _put(mixed_report.build(config, pairs, frozen["without"], rows, begun, read), args.output)
+    text = mixed_report.build(
+        config, pairs, frozen["without"], rows, begun, read, costs.calls(folder / "calls.jsonl"),
+        store.read(folder / "blocks.jsonl")[0], [(t, a, b) for t, a, b in frozen.get("earlier_pairs", [])], runner.ended(folder),
+    )  # fmt: skip
+    _put(text, args.output)
+
+
+# ------------------------------------------------------------------------------ trials
+
+
+def summary(args) -> None:
+    """Of trials only. A comparison tells nothing by condition before all of its runs are done."""
+    root, name = _results(args), f"trial-{args.trial}"
+    config = runner.read_config(root / name)
+    study = studies.of(config)
+    parts = {f.name: _part(f) for f in sorted(root.iterdir()) if f.is_dir() and f.name != study.name}
+    trial = parts[name]
+    report.check_rows(trial.rows, digest(config))
+    whole = len(_json(args.work / "prepared.json", "run 'pairbench prepare' first")["pairs"]) * study.repetitions if study.hosted else 1
+    print(costs.summary(config, trial.rows, trial.calls, args.runs or whole, trial.blocks), end="")
+    if not study.hosted:
+        return
+    solo = None
+    if runner.bound(root / "pilot"):
+        alone = runner.read_config(root / "pilot")
+        report.check_rows(parts["pilot"].rows, digest(alone))
+        same = {k: v for k, v in alone.items() if k not in FROM_PREPARE}
+        runner.check_same(same, {k: config.get(k) for k in same}, "the solo runs and this trial")
+        solo = alone, parts["pilot"]
+    print("\n" + hosted_report.go(study, config, trial, solo, list(parts.values()), whole), end="")
+
+
+def _part(folder: Path) -> hosted_report.Part:
+    rows, blocks = (store.read(folder / name)[0] for name in ("results.jsonl", "blocks.jsonl"))
+    return hosted_report.Part(rows, costs.calls(folder / "calls.jsonl"), blocks)
 
 
 # ------------------------------------------------------------------------------ arguments
@@ -537,6 +717,8 @@ def parser() -> argparse.ArgumentParser:
     def options_of_runs(p) -> None:
         p.add_argument("--model-label", default="", help="public name of the model, written into the results")
         p.add_argument("--model-profile", type=Path, help="JSON file: dialect, context_window, ...")
+        text = "JSON file: base_url, model, key_variable, provider, spending_limit; used instead of AGENT_CLI_*"
+        p.add_argument("--server", type=Path, metavar="FILE", help=text)
         p.add_argument("--time-limit", type=float, default=defaults.time_limit_s, help="seconds per run")
         p.add_argument("--step-limit", type=int, default=defaults.step_limit, help="model calls per turn, 0: none")
         p.add_argument("--memory", default=defaults.memory, help="memory limit per container")
@@ -546,6 +728,11 @@ def parser() -> argparse.ArgumentParser:
         p.add_argument("--max-attempts", type=int, default=3, help="tries per run when the harness fails")
         p.add_argument("--limit", type=int, help="stop after this many runs")
 
+    def options_of_trials(p, conditions: tuple[str, ...]) -> None:
+        p.add_argument("--trial", metavar="NAME", help="only the pairs named with --pair, once, into a folder of their own")
+        p.add_argument("--pair", action="append", default=[], metavar="TASK:A+B", help="a pair for the trial (repeatable)")
+        p.add_argument("--condition", nargs="+", choices=conditions, help="the conditions of the trial")
+
     for name, action, text in (
         ("pilot", pilot, "try each feature alone"),
         ("run", run, "run the frozen pairs in all three conditions"),
@@ -553,10 +740,13 @@ def parser() -> argparse.ArgumentParser:
         p = command(name, action, text)
         options_of_runs(p)
         if name == "run":
-            p.add_argument("--repetitions", type=int, default=report.MIN_REPETITIONS)
+            options_of_trials(p, CONDITIONS)
+            p.add_argument("--pairs", type=Path, help="a frozen pair list for a trial (default: that of the work folder)")
+            p.add_argument("--repetitions", type=int, help=f"default: {report.MIN_REPETITIONS}, in a trial 1")
             p.add_argument("--allow-few-pairs", action="store_true", help=f"run with fewer than {plan.MIN_PAIRS} pairs")
         else:
             p.add_argument("--first", type=int, help="try only the first N candidate pairs of the list")
+            p.add_argument("--once", action="store_true", help="one run of each feature, for the delays of --study deepseek")
 
     p = command("select", select, "choose and freeze the pairs, before any paired run")
     p.add_argument("--b-delay", type=float, required=True, help="seconds from A's to B's request, in every condition")
@@ -565,21 +755,41 @@ def parser() -> argparse.ArgumentParser:
     p = command("report", make_report, "summarise the results")
     p.add_argument("--output", type=Path, help="write to this file instead of the screen")
 
-    text = "two features and two questions in one room: another comparison, with the same pairs"
+    p = command("summary", summary, "what a trial did and cost, by condition")
+    p.add_argument("--trial", metavar="NAME", required=True, help="as given to 'run' or 'mixed run'")
+    p.add_argument("--runs", type=int, help="tell what this many runs of each condition would cost (default: 1, or as many as --study deepseek has)")
+
+    text = "two features and two questions in one room: two studies, with pairs of the first comparison"
     steps = commands.add_parser("mixed", help=text, description=text).add_subparsers(dest="step", required=True)
+
+    def of_study(p) -> None:
+        p.add_argument("--study", choices=list(studies.STUDIES), default=studies.MIXED.name, help="default: %(default)s")
+
     p = command("questions", mixed_questions, "make and freeze the questions, before any run", among=steps)
+    of_study(p)
+    p.add_argument("--trial", metavar="NAME", help="questions for a trial of --study deepseek, for the pairs named with --pair")
+    p.add_argument("--pair", action="append", default=[], metavar="TASK:A+B", help="a pair for the trial (repeatable)")
+    p.add_argument("--earlier", type=Path, metavar="FILE", help="--study deepseek: the pairs of its second table, study/pairs.json")
+    p.set_defaults(condition=None)
     p.add_argument("--pairs", type=Path, help="a frozen pair list, e.g. study/pairs.json (default: that of the work folder)")
     p = command("run", mixed_run, "run the pairs in all conditions", among=steps)
     options_of_runs(p)
-    p.add_argument("--repetitions", type=int, default=mixed.REPETITIONS)
+    of_study(p)
+    options_of_trials(p, studies.conditions(True))
+    p.add_argument("--repetitions", type=int, help="default: as in the plan of the study, in a trial 1")
     p.add_argument("--allow-few-pairs", action="store_true", help=f"run with fewer than {plan.MIN_PAIRS} pairs")
     text = "leave out the diagnostic condition, serial while the model server is kept busy"
     p.add_argument("--no-serial-load", dest="serial_load", action="store_false", help=text)
     for role, delay in mixed.DELAYS.items():
-        p.add_argument(f"--{role.lower()}-delay", type=float, default=delay, help=f"seconds from A's to {role}'s request")
+        text = f"seconds from A's to {role}'s request (default {delay:g}; --study deepseek: frozen with the questions)"
+        p.add_argument(f"--{role.lower()}-delay", type=float, help=text)
     p = command("audit", mixed_audit, "after all runs: write the answers for a blind second reading", among=steps)
+    of_study(p)
     p.add_argument("--output", type=Path, help="the file to write (default: audit.json beside the results)")
     p = command("report", mixed_make_report, "summarise the results", among=steps)
+    of_study(p)
+    text = "--study deepseek: end it for this reason and report on the blocks that are complete; no run is added after that"
+    p.add_argument("--ended", metavar="WHY", help=text)
     p.add_argument("--audit", type=Path, metavar="FILE", help="the file of 'mixed audit' with the reader's verdicts, which decide")
     p.add_argument("--output", type=Path, help="write to this file instead of the screen")
     return top

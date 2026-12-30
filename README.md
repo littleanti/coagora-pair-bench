@@ -62,7 +62,8 @@ check: it refuses to begin, and does not keep the result of a task during whose 
 
 ## Measuring
 
-The model server's address, key and model id are read from the environment and from nowhere else:
+The model server's address, key and model id are read from the environment and from nowhere else (for a public server see
+[A hosted model](#a-hosted-model)):
 
 ```sh
 read -rs AGENT_CLI_API_KEY; export AGENT_CLI_API_KEY     # not in the shell history
@@ -121,6 +122,58 @@ the task are candidates, not only those of the subset. So its checks cover more 
 `--mock reference` (also `stubborn`, `nothing`, `hang`, `crash`) replaces the model by a script and needs no
 model server. It checks the harness; its results go to `work/mock/` and their report carries a banner.
 
+## A hosted model
+
+For a public server such as OpenRouter, `pilot`, `run` and `mixed run` take `--server server.json` in place of the
+`AGENT_CLI_*` variables. Its entries are public and are written to `config.json`; the key is only in the variable that
+`key_variable` names, and nowhere in a file:
+
+```json
+{"base_url": "https://openrouter.ai/api/v1", "model": "deepseek/deepseek-v4.1-flash-1214",
+ "key_variable": "OPENROUTER_API_KEY", "provider": "baidu", "spending_limit": 30}
+```
+
+`provider` is the upstream provider that has to answer every call. The model profile then needs the same one, as fields
+that the tool puts into every request (the tool must know `request_fields`):
+
+```json
+{"request_fields": {"provider": {"only": ["baidu"], "allow_fallbacks": false}, "reasoning": {"enabled": false}}}
+```
+
+- **The pin is checked, not trusted.** Before the first run and before every run a small call (at most 16 tokens) shows
+  whether the key, the model and the provider are right. If the first one fails, the command stops before any run; if a
+  later one does, the attempt does not count and is repeated, and after three such attempts in a row the command stops. A
+  small call that is refused as one too many (HTTP 429, or 529: the provider is overloaded) is made again with the tool's
+  pauses (as long as the server asks for, else 2, 4, 8 ... 64 s; after eight refusals at least 64 s), and the screen says
+  so before each pause. After 30 minutes the command stops, and no attempt is used up. A request of the room without the
+  pin is not passed on. If one is found, or an answer names another provider or none, no further call is made and the
+  attempt does not count. A provider that calls itself otherwise in its answers than in requests (capitals and signs do
+  not matter) is given as `provider_name`. An answer does not say which variant answered (`baidu/fp8`), so that is not
+  checked.
+- **`spending_limit`,** in dollars, is for the whole work folder: pilot, trials and discarded attempts count, results of
+  `--mock` do not. Once it is reached, no new run starts; one that is going ends as usual, so the sum can be higher by one
+  run. It can be raised at any time; every other entry is part of the configuration. The server states no cost for a call
+  that the tool gave up, or that was under way when the harness was killed. Each of these counts as much as the dearest
+  known call ($0.01 as long as none is known). The screen shows both sums, and `calls.jsonl` has the `id` of such calls.
+- **`AGENT_CLI_*` is never a fallback.** If the variable of the key is not set, the command stops. So it does without
+  `--server` if the profile chooses a provider, or if any runs in the work folder used a server from a file.
+
+**A trial** runs one or two pairs in chosen conditions, once, and tells what that cost. It needs `prepare`, for
+`mixed run` also `mixed questions`, and no pilot. `run` takes trials as well; there `--pairs FILE` names a pair list.
+
+```sh
+read -rs OPENROUTER_API_KEY; export OPENROUTER_API_KEY
+M="--model-label deepseek-v4.1-flash-1214 --model-profile profile.json --server server.json"
+pairbench mixed run $M --trial first --pair pallets_jinja_task/task1559:4+8 --condition serial parallel
+pairbench summary --trial first --runs 46     # by condition, with the cost of 46 runs of each
+```
+
+With `--mock reference` in every command (`mixed questions` too) the same runs without the server and without a key: the
+scripted model answers in the form of OpenRouter, with the prices of one model on 2026-12-30. This shows whether the tool
+sends the pin. The results of a trial are in `work/trial-first/`, with a configuration that no other command accepts.
+`summary` also says whether a call had reasoning tokens although the profile turns reasoning off. It is only for trials,
+since a comparison tells nothing by condition before all its runs are done.
+
 ## Two features and two questions: `pairbench mixed`
 
 Another comparison with the same pairs, four scripted people and three conditions: `serial`, `parallel`, and `choice`,
@@ -163,6 +216,55 @@ of `results.jsonl` has these fields besides those below:
 
 `raw/<run>/attempt-<n>/answers.json` has the answers in full with the files they were graded against.
 
+### The study with a hosted model: `--study deepseek`
+
+The same people and questions in three conditions (`serial`, `serial-late`, `parallel`), once, with a model on a public
+service. The plan is [`study-deepseek/PLAN.md`](study-deepseek/PLAN.md); how the two studies differ is described in one
+place, `pairbench/studies.py`. It needs a server file with `provider` and `spending_limit` (see
+[A hosted model](#a-hosted-model)).
+
+```sh
+M="--model-label deepseek-v4.1-flash-1214 --model-profile profile.json --server server.json"
+# A trial, with pairs that the study does not have (a wrong --pair lists them), in all three conditions:
+pairbench mixed questions --study deepseek --trial first --pair pallets_jinja_task/task1465:3+6
+pairbench mixed run --study deepseek --trial first $M
+pairbench pilot --once $M                                  # each usable feature once, alone: they only set the delays
+pairbench summary --trial first                            # what it did and cost, and whether the study can be made
+# The study:
+pairbench mixed questions --study deepseek --earlier study/pairs.json    # freezes pairs, questions and delays
+pairbench mixed run --study deepseek $M
+pairbench mixed audit --study deepseek
+pairbench mixed report --study deepseek --audit work/deepseek/audit.json
+```
+
+All of it belongs into one work folder, or the spending limit cannot add it up; each part has a folder of its own there.
+
+- **`summary`** ends with the list of the plan by which the authors decide: each criterion with its value, its threshold
+  and whether it is met. The forecast covers what was made so far and as many blocks as there are usable pairs. The
+  limits are in `pairbench/hosted_report.py`; the $30 there is that of the plan, not what the server file says.
+- **All usable pairs,** each in the three conditions back to back (a block); the six orders take turns. The order of the
+  pairs is drawn with the study's seed when the questions are made, and is in `config.json` (`pair_order`). `--earlier`
+  names the pairs that get a second table.
+- **Before each block** the harness makes six calls of one size (3138 tokens in, 219 out, the medians of the recorded
+  calls): one alone, two at once, three at once, or the other way round. They belong to no run, are in `blocks.jsonl` and
+  `calls.jsonl` (`kind` is `block`), and cost money like the others. They tell whether this service slows calls that overlap.
+  A refused one is made again after the pause that the tool would make (at least 1 s), and the waiting counts. Each has
+  120 s in all. One without a whole answer by then, or that failed otherwise, counts as 120 s and is not made again; the
+  report gives the number of failed calls and the reasons. `seconds` in `blocks.jsonl` is the time that really went by.
+  The block runs all the same. A call that was never made leaves the block out of this comparison, unless the command is
+  started again before a run of that block counts: then the six are made again. An answer of another provider stops the
+  command, and so does a refusal because of the key or the money (HTTP 401, 402, 403), which says nothing about speed.
+  The six are made again when it is started again; what the first ones cost still counts against the limit. The report
+  says how many blocks were left out, those included in which all six failed: they compare nothing.
+- **A request that ends because of refused calls (HTTP 429 or 529) is a result** here, not a harness error: `stop_reason` is
+  `rate_limit`, or `time_limit` if the time was up first, and it counts as the time limit.
+- **Until all runs are done** the report has only sums over all calls: cost, tokens, refusals. The screen gives the number of
+  runs left and no time per run: after the first run that would be the time of one known condition.
+- **If it has to end early,** `pairbench mixed report --study deepseek --ended "why"` writes the reason to `ended.json` and
+  reports on the blocks that are complete: with at least 24 the comparisons are tested on them, with fewer nothing is.
+  It refuses while another `pairbench` command uses the work folder, so stop that one first. After that
+  no run is added, a run that began later never counts, and every report says when and why the study was ended.
+
 ## What is fixed, and why
 
 **The same in every condition:** tool, model, options, limits per room, the text people send, their
@@ -188,7 +290,8 @@ one limit, while in the other conditions each request has its own. The report sa
 minutes if need be. If it gets an answer in the end, the run counts, with the time it took. If the tool
 gives up, or the time limit comes while the latest call of an unfinished request has failed, the run says
 nothing about the condition: it is a harness error and is run again. This is the same in every condition
-and while conflicts are resolved. The report shows how many runs had such failures.
+and while conflicts are resolved. The report shows how many runs had such failures. Only `--study deepseek` has another
+rule for refused calls (HTTP 429 or 529), see there.
 
 **No answers in the room.** CooperBench's images hold the project's whole git history, later commits
 with the features and their tests included. A room gets a repository with a single commit, the
@@ -364,6 +467,7 @@ runs missing, with fewer than 5 repetitions or with fewer than 6 pairs.
 
 `work/run/results.jsonl` (and `work/pilot/results.jsonl`) has one line per attempt and is only ever
 appended to. `work/*/raw/` keeps each attempt's patch, test output, room log and session files.
+`calls.jsonl` beside it has every call to the model server, see below.
 
 | field | meaning |
 | --- | --- |
@@ -376,7 +480,10 @@ appended to. `work/*/raw/` keeps each attempt's patch, test output, room log and
 | `people.A`, `people.B` | `sent_s`, `ended_s` (seconds after the common start), `named_s` (when an answer named the request), `turn`, `stop_reason`, `detail` |
 | `merge` | `separate` only: `status`, `seconds` that git took, `passed_as_merged` (the pair without resolving) |
 | `resolution` | the further request to B's agent, like an entry of `people` |
-| `tokens` | as counted by the model server, over all calls; `unreported` calls came without a count |
+| `tokens` | as counted by the model server, over all calls of the room; `unreported` calls came without a count. `cost` in dollars, if the server states it. `abandoned`: calls that the tool ended; `http_429`: refused as too many (HTTP 429 or 529), `waited_s`: from such a refusal until the same turn called again. `written` / `writing_s` is the output speed: tokens and seconds from the first token to the end, over calls with at least 20 tokens and 0.2 s |
+| `providers` | with `--server`: how many answers named which upstream provider, the small call and extra calls included |
+| `first_call` | with `--server`: input and cached tokens of the room's first call |
+| `strays` | with `--server`: each way in which a call was not answered by the expected provider or a request did not ask for it; then the attempt does not count |
 | `confirmations`, `questions` | what was asked and what was answered |
 | `concurrency` | refused writes, lock waits (the tool records them only in `parallel`) |
 | `evaluation` | how long scoring took and how many tries it needed; `timed_out`; `installs`: what `pip` or `uv` could not do, `usual` if that is so with the reference solution too, otherwise `why` |
@@ -387,18 +494,27 @@ appended to. `work/*/raw/` keeps each attempt's patch, test output, room log and
 | `patch_is_utf8` | `false`: the change had other bytes, which CooperBench's evaluator cannot take; look at it by hand |
 | `harness_error` | why this attempt says nothing; it is not counted and is run again |
 
+A call has two lines in `calls.jsonl`, one from when it left and one from when it was over (`over`); the last one with its
+number (`call`) holds. It belongs to an attempt (`key`, `attempt`; the small call before the first run has neither). `kind`
+is `room`, `extra` (`serial-load`), `block` (before a block, which its `block` names) or `check` (the small call), `owner`
+whose turn it was, if the room says so. As the server told it: `status`, `provider`, `id`, `input`, `cached`, `output` and `reasoning` tokens, `cost`, `retry_after`; empty if it
+did not. As the harness saw it: `begun` (time of day), `sent`, `first_token_s`, `seconds`; `limited` if the server refused
+it as one too many (HTTP 429 or 529, also within an answer); `failure`; `abandoned` if the tool or the harness ended the call
+before the answer was whole.
+
 | stop reason | when |
 | --- | --- |
 | `finished` | the request was answered (`detail`: `named` if the answer names it, else `turn_end`) |
 | `time_limit` | not finished in time. `detail` names confirmations nobody answered |
 | `step_limit` | the turn used up its model calls |
 | `tool_error` | the tool crashed, gave up, or ended without an answer |
+| `rate_limit` | `--study deepseek` only: the tool gave up because calls were refused as too many (HTTP 429 or 529) |
 | `harness_error` | Docker, memory limit, model server or connection trouble; a wrong mode of the room; B's request more than 0.5 s off its time; a wrong clock (see above); the latest call failed at the server when the time limit came |
 
 ## The address and the key
 
-They never enter a container. The tool gets a loopback address, a dummy key and the public label as
-model name; a relay in the harness puts in the real values. Everything collected from a container is
+They never enter a container; with `--server` only the key is a secret. The tool gets a loopback address, a dummy key and
+the public label as model name; a relay in the harness puts in the real values. Everything collected from a container is
 searched for the values and cleaned as a second line of defence. Everyday words and values shorter
 than 8 characters (`EMPTY`, `default`) are not treated as secret there. The code that is tested is never
 changed; if it holds the real key (12 characters or more), the run is a harness error and nothing of
@@ -443,7 +559,7 @@ the time of a small call that the relay answers itself, before the run starts.
 pip install .[dev]
 ruff check . && mypy                                 # their versions and settings are in pyproject.toml
 pytest                                               # no Docker, two minutes
-PAIRBENCH_TOOL=/path/to/agent-cli pytest             # also a real room with a scripted model, six minutes; needs `join` and `--early-answers`
+PAIRBENCH_TOOL=/path/to/agent-cli pytest             # also a real room with a scripted model, six minutes; needs `join`, `--early-answers` and `request_fields`
 PAIRBENCH_DOCKER_TESTS=1 PAIRBENCH_WHEEL=$(ls ../Coagora/dist/agent_cli-*.whl) pytest tests/test_docker.py
 PAIRBENCH_DOCKER_TESTS=1 pytest tests/test_builds.py # changes that do not build, in three tasks of pillow
 ```
