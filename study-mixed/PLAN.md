@@ -247,3 +247,7 @@ differs from run to run, so the right answer does too. `serial-load` leaves out 
   This entry was written before the look. If the study goes on, conditions, questions, comparisons and rules stay as they
   are, and the final report says that there was a look. Its p-values then do not account for the choice to go on or stop
   after this look.
+- **2026-12-30, the study ends here.** The model is no longer offered on the server, so the remaining 136 runs cannot be
+  made. The runs had been stopped before the look described above. What is reported are the nine pairs that have all five
+  conditions, one run each, with the tests and corrections of this plan. A later study would use another model and would
+  start anew, not go on with these runs.
