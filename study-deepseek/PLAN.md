@@ -283,8 +283,8 @@ judged; the limit of 1.10 is older than these numbers. No times to an answer, an
 
 ## Additions after the freeze
 
-**2026-12-31, 16:00 (Korea), when 5 of the 280 runs were made.** Nobody had seen a time or an outcome by condition. How runs are made and
-the five primary comparisons are as they were; both additions only say more about the results.
+**2026-12-31, 16:00 to 16:30 (Korea), when 5 to 12 of the 280 runs were made.** Nobody had seen a time or an outcome by condition. How runs are made and
+the five primary comparisons are as they were; these additions only say more, or more exactly, what the results are.
 
 - **A second look without the tasks on which early answers were developed.** As the [mixed study](../study-mixed/PLAN.md)
   tells, early answers got their present form after probes, with another model, on three tasks: `go_chi` task26 and `jinja` task1559 and task1621. This study
@@ -292,8 +292,10 @@ the five primary comparisons are as they were; both additions only say more abou
   primary comparisons once more without them, as that of the mixed study does. The second look has no say in the verdict.
 - **Which part of the sheet an author reads,** if one does: the first 40 answers. The order of the sheet is random, with a fixed seed. The author
   gets what the blind reader gets, before seeing the reader's verdicts.
-
 - **A correction to "Seen on the way":** the 1,596 and 348 calls there include the harness's own (57 and 21, for instance the checks before a run).
   In the rooms the model was called 1,539 and 327 times, so 15 % and 12 % of its calls were written as text. The report divides by the calls in the rooms.
+- **What the abstract says if `parallel` finishes both features sooner.** Above it reads that the earlier finding "was a property of
+  that one server". That would claim too much, because the model, its reasoning, the delays and the repetitions changed, too. The abstract
+  then says that own turns were sooner here, and that an earlier study, with another model on one shared server, had shown the opposite.
 
 The report's code changed for this, and to count the tool calls that were written as text; the harness that makes the runs did not.
