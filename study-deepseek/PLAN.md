@@ -1,9 +1,9 @@
 # Plan: two features and two questions in one room, with a hosted model
 
-**State of 2026-12-31: redesigned after a trial and solo runs, before any counted run.** The first version (commit
+**State of 2026-12-31: frozen, before any counted run.** The first version (commit
 `648f12e`) was written before any run with this model; [what changed and why](#changes-since-the-plan-was-published) is at
-the end. The study is made if the list in [The trial](#the-trial) is met. The plan is frozen by the commit that adds the
-pairs, questions and delays, after the second trial and before the first counted run; from then on only dated additions,
+the end. After the second trial and its solo runs the whole list in [The trial](#the-trial) is met. The plan is frozen by
+the commit that adds the pairs, questions and delays (`questions.json`); from now on only dated additions,
 marked as such, are made. The harness that makes exactly this schedule and this report, as runs with the scripted model
 show, is commit `9f6a3377`.
 
@@ -69,7 +69,7 @@ checks without a model passed (`study/README.md`). The 23 pairs are given as a s
 
 **When B, C and D ask** follows this model's speed, by the rule of the first study: before the freeze, every usable feature
 is made once by one agent alone, and `plan.b_delay` turns the times of those that passed into B's delay (it gave 40 s then). C asks at twice
-and D at three times this delay (80 s and 120 s then). These solo runs choose no pairs and are no data. The report counts,
+and D at three times this delay (80 s and 120 s then). **Here it gave 30 s: B, C and D ask 30, 60 and 90 s after A.** These solo runs choose no pairs and are no data. The report counts,
 per condition, how often a question met no running turn.
 
 ## Conditions and runs
@@ -92,7 +92,7 @@ once. The order of the pairs is drawn once with the seed below, before the first
 
 **The second repetition is left out if everything, the new trial and its solo runs included, would take more than 72 hours**
 by the forecast after them. The forecast alone decides this; the number is frozen with the questions and cannot be changed
-afterwards.
+afterwards. **The forecast was 38 hours, so there are two repetitions, 280 runs.**
 
 The service may still have the start of a conversation in its cache from the run before. The report gives the cached
 tokens of A's first call by place in the block.
@@ -221,10 +221,34 @@ study is not made after somebody has seen early answers fail with this model, fo
 
 | | `serial` | `serial-late` | `parallel` | `queue` |
 | --- | --- | --- | --- | --- |
-| features passed | | | | |
-| calls; input, cached, output tokens | | | | |
-| output tokens per second; 429s | | | | |
-| dollars and minutes per run | | | | |
+| features passed | 3 of 4 | 3 of 4 | 3 of 4 | 3 of 4 |
+| calls per run | 40 | 26 | 40 | 58 |
+| input tokens per run | 1,741,412 | 880,369 | 1,465,632 | 2,483,072 |
+| of them cached | 1,611,648 | 794,624 | 1,334,400 | 2,323,456 |
+| output tokens per run | 52,868 | 61,850 | 52,766 | 67,414 |
+| output tokens per second; 429s | 245; 0 | 243; 0 | 234; 0 | 244; 0 |
+| dollars per run | 0.0112 | 0.0105 | 0.0111 | 0.0143 |
+| minutes per run | 7.2 | 6.3 | 4.5 | 10.7 |
+
+(Second trial, 2026-12-31: `outlines` task1655 6+10 and `dspy` task8394 4+5, one run in each condition, none discarded.)
+
+**Result, 2026-12-31: every line of the list holds.** So the study is made as planned.
+
+| criterion | value | threshold |
+| --- | --- | --- |
+| solo runs that pass | 51 of 56 | at least half |
+| requests that ended because of 429s or 529s, trial and solo runs | 0 | none |
+| calls that met one | 0 of 1,944 | under 5 % |
+| the pin | held in all 348 calls of the trial | every call |
+| B's delay | 30 s (median of the solo runs that passed: 117 s, from 16 to 1,034 s) | at least 10 s |
+| forecast for everything, two repetitions | 38.3 hours | at most 72 |
+| | $3.83 | below $29 |
+
+**Seen on the way, and added to what is described:** this model writes about one call of a tool in seven as plain text
+(`<｜DSML｜ calls> ...`) instead of in the form that the service understands: 228 times in the 1,596 calls of the solo
+runs and 39 times in the 348 of the trial. The tool then asks again. It mostly works; one of the 56 solo runs broke off after
+several in a row (counted as not passed). The 30 final answers of the trial held no such text. The tool is the same in all conditions and stays as it is; the
+report on the study gives the number of such calls by condition.
 
 ## Limits
 
