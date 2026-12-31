@@ -64,6 +64,19 @@ def requests(folder: Path, roles: dict[str, str]) -> dict[str, dict]:
     return found
 
 
+#: How a call of a tool begins that DeepSeek's model writes as text.
+AS_TEXT = "<｜DSML｜"
+
+
+def calls_as_text(folder: Path) -> int | None:
+    """How many answers of the model hold a call of a tool as plain text, by the tool's own record of the answers that it
+    could not use; it asked again after each. None if the raw data are missing."""
+    if not any(folder.glob("**/sessions/**/*.jsonl")):
+        return None
+    paths = folder.glob("**/sessions/**/failures.jsonl")  # only if there was one
+    return sum(AS_TEXT in (row.get("text") or "") for path in paths for row in store.read(path)[0])
+
+
 def model_calls(folder: Path) -> list[dict]:
     """The answered model calls of the room, from the tool's own records: time of day, seconds of writing, tokens.
     The tool writes a call's line after it has run the tools that the call asked for: the call ended before them."""

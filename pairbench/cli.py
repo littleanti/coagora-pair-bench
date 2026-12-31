@@ -13,7 +13,7 @@ from pathlib import Path
 from statistics import median
 
 from pairbench import (
-    __version__, audit, clock, containers, costs, evaluate, hiding, hosted_report, mixed, mixed_report, plan, report, runner, store,
+    __version__, audit, clock, collect, containers, costs, evaluate, hiding, hosted_report, mixed, mixed_report, plan, report, runner, store,
     studies, testoutput, toolbundle, upstream,
 )  # fmt: skip
 from pairbench.inroom import scan
@@ -672,9 +672,13 @@ def mixed_make_report(args) -> None:
         read = audit.verdicts(given, sheet, _json(args.audit, "run 'pairbench mixed audit' first"))
     pairs = plan.check_frozen(frozen, allow_few=True)
     begun = Counter(p.parent.name.split("_")[-2] for p in (folder / "raw").glob("*/attempt-*"))
+
+    def as_text(row: dict) -> int | None:
+        return collect.calls_as_text(runner.raw_folder(folder, row["key"]) / f"attempt-{row['attempt']}")
+
     text = mixed_report.build(
         config, pairs, frozen["without"], rows, begun, read, costs.calls(folder / "calls.jsonl"),
-        store.read(folder / "blocks.jsonl")[0], [(t, a, b) for t, a, b in frozen.get("earlier_pairs", [])], runner.ended(folder),
+        store.read(folder / "blocks.jsonl")[0], [(t, a, b) for t, a, b in frozen.get("earlier_pairs", [])], runner.ended(folder), as_text,
     )  # fmt: skip
     _put(text, args.output)
 

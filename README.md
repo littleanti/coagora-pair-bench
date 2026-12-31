@@ -271,6 +271,10 @@ All of it belongs into one work folder, or the spending limit cannot add it up; 
   `rate_limit`, or `time_limit` if the time was up first, and it counts as the time limit.
 - **Until all runs are done** the report has only sums over all calls: cost, tokens, refusals. The screen gives the number of
   runs left and no time per run: after the first run that would be the time of one known condition.
+- **Calls of tools written as text:** DeepSeek's model writes some as plain text (`<｜DSML｜ calls> ...`), and the tool asks
+  again. The report counts them by condition, from `sessions/*/failures.jsonl` in the raw data of each run that counts; it
+  says so if the raw data of a run are missing. (`model_failures` in `results.jsonl` is something else: calls that failed on
+  the way.)
 - **If it has to end early,** `pairbench mixed report --study deepseek --ended "why"` writes the reason to `ended.json` and
   reports on the blocks that are complete: if they are of at least 24 pairs the comparisons are tested on them, with fewer
   nothing is. A pair counts once, with the mean (of the logarithm of the ratio) over the complete blocks that it has, one

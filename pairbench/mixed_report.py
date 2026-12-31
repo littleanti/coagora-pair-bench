@@ -153,6 +153,23 @@ def primary(
     return [*report._table(head, table), "", *([*words, ""] if tested else [])]
 
 
+def without_probes(runs: Runs, config: dict, tested: bool = True) -> list[str]:
+    """A second look without the pairs of the probes' tasks, if there are any."""
+    study = studies.of(config)
+    rest = {k: r for k, r in runs.items() if k[0][0] not in study.probed}
+    left, of = (len({k[0] for k in some}) for some in (rest, runs))
+    if left == of:
+        return []
+    why = f"This comparison was designed after probes on {', '.join(study.probed)}."
+    if study.hosted:
+        why = f"Early answers, which `serial` has and `serial-late` has not, were developed after probes on {', '.join(study.probed)}, with another model."
+    return [
+        "## The same, without the pairs of the probes' tasks", "",
+        f"{left} of {of} pairs. {why} A second look, with no say in the verdict.", "",
+        *([] if tested else ["Described, not tested.", ""]), *primary(rest, config, tested=tested),
+    ]  # fmt: skip
+
+
 def sides(runs: Runs, config: dict) -> list[str]:
     """What is given with its interval and no test, and whether all of the interval lies on the side of the first
     condition: the plan says beforehand what follows from that."""
@@ -399,11 +416,12 @@ def until_the_end(rows: list[dict], ended: dict | None) -> list[dict]:
 def build(
     config: dict, pairs: list[Key], without: list[dict], rows: list[dict], begun: dict[str, int],
     read: dict[Answer, bool] | None = None, calls: list[dict] | None = None, blocks: list[dict] | None = None,
-    earlier: list[Key] | None = None, ended: dict | None = None,
+    earlier: list[Key] | None = None, ended: dict | None = None, as_text: Callable[[dict], int | None] = lambda row: None,
 ) -> str:  # fmt: skip
     """``read``: the verdicts of the second reading (:mod:`pairbench.audit`), if there was one. For a hosted model:
     ``calls`` and ``blocks``, the files of that name; the pairs of the ``earlier`` studies; ``ended``: when and why, if
-    it was ended before all runs were done."""
+    it was ended before all runs were done; ``as_text``: how many calls the model wrote as text in the run of a row, None if
+    nobody knows, asked for only when the report tells outcomes."""
     study = studies.of(config)
     COLUMNS, hosted = study.conditions, study.hosted
     option = f" --study {study.name}" if study != studies.MIXED else ""
@@ -482,7 +500,7 @@ def build(
     if hosted:
         (even, speed), late = even_blocks(runs, COLUMNS, COLUMNS), {}
     if not tested:
-        lines += ["**Described, not tested.**", "", *primary(runs, config, tested=False)]
+        lines += ["**Described, not tested.**", "", *primary(runs, config, tested=False), *without_probes(runs, config, tested=False)]
     elif left:
         lines += [f"**No comparison yet:** {left} runs are missing. Until then this report gives no time and no outcome "
                   "by condition.", ""]  # fmt: skip
@@ -493,13 +511,7 @@ def build(
         lines += ["### What else would count against each idea", "", "The limits were set in advance. For right answers and "
                   "passing runs: the counts, and the mean difference of the shares over pairs in percentage points with its 95 % "
                   "interval; it counts only if all of the interval is below 0.", "", *against(runs, config, read is not None)]  # fmt: skip
-        if probed := [p for p in pairs if p[0] in study.probed]:
-            rest = {k: r for k, r in runs.items() if k[0] not in probed}
-            lines += [
-                "## The same, without the pairs of the probes' tasks", "",
-                f"{len(pairs) - len(probed)} of {len(pairs)} pairs. This comparison was designed after probes on "
-                f"{', '.join(study.probed)}. A second look, with no say in the verdict.", "", *primary(rest, config),
-            ]  # fmt: skip
+        lines += without_probes(runs, config)
         near, of_all = (sum(k[1] == SERIAL for k in r) for r in (even, runs))
         beside, firsts = sum(k[1] == LATE for k in late), sum(k[1] == LATE for k in runs)
         if hosted:
@@ -563,7 +575,7 @@ def build(
     if about := report.service(config, rows):
         lines += ["### The hosted model", "", *about[:-1], *hosted_report.so_far(calls or [])]
         if not left:
-            lines += [*hosted_report.by_condition(runs, study), *hosted_report.by_place(runs, todo)]
+            lines += [*hosted_report.by_condition(runs, study), *hosted_report.by_place(runs, todo), *hosted_report.calls_as_text(runs, as_text, study)]
     lines += ["### Attempts that do not count", ""]
     lines += report._table(["condition", "attempts", "harness errors", *([interrupted] if hosted else []), "reasons"],
                            [[c, begun.get(c, 0), len(lost[c]), *([cut[c]] if hosted else []), report._count(lost[c])] for c in shown])  # fmt: skip

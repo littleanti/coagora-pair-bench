@@ -15,7 +15,7 @@ import pytest
 from test_mixed import hosted, patch_for, run_row, work  # noqa: F401  (a fixture)
 from test_runner import PREPARED, TASK
 
-from pairbench import cli, costs, hosted_report, load, mixed, mixed_report, plan, runner, stats, store, studies
+from pairbench import cli, collect, costs, hosted_report, load, mixed, mixed_report, plan, runner, stats, store, studies
 from pairbench.relay import Call
 from pairbench.settings import UsageError, digest
 
@@ -130,6 +130,7 @@ def row(pair, condition, n, **more) -> dict:
         "A": {"sent_s": 0.0, "ended_s": 100.0, "named_s": more.get("A", 90.0)}, "B": {"sent_s": 10.0, "ended_s": both or 1000.0},
         "C": {"sent_s": 20.0, "ended_s": 25.0}, "D": {"sent_s": 30.0, "ended_s": 35.0},
     }  # fmt: skip
+    made["people"] = {q: {**p, "turn": f"turn-{q}", "stop_reason": "finished"} for q, p in made["people"].items()}
     return made | {"started_at": "2027-01-04T10:00:00+00:00", "wall_s": 210.0, "first_call": {"input": 6500, "cached": more.get("first", 0)}, "providers": {"Baidu": 9}, "passed": more.get("passed", True)}
 
 
@@ -151,7 +152,7 @@ def blocks(at_once: float, spread: float = 0.0, refused: int = 0) -> list[dict]:
 
 def build(rows, pairs=PAIRS, repetitions: int = 1, **more) -> str:
     begun = dict(Counter(r["condition"] for r in rows))
-    given = {"begun": begun, "calls": [], "blocks": blocks(1.0), "earlier": PAIRS[:6], "ended": None, **more}
+    given = {"begun": begun, "calls": [], "blocks": blocks(1.0), "earlier": PAIRS[:6], "ended": None, "as_text": lambda row: 0, **more}
     return mixed_report.build({**CONFIG, "repetitions": repetitions}, pairs, [], rows, **given)
 
 
@@ -320,6 +321,79 @@ def test_long_waits_and_what_sharing_costs_the_first_one_are_described_in_all_co
     first = "| A's answer (feature 1), s | 60.0 | 120.0 | 90.0 | 30.0 | 2.00 [2.00, 2.00] | 1.50 [1.50, 1.50] | 0.50 [0.50, 0.50] |"
     assert first in part and "What sharing costs the one who was first is in the line" in part
     assert "| A and B both finished, s | 200.0 | 200.0 | 200.0 | 150.0 | 1.00 [1.00, 1.00] | 1.00 [1.00, 1.00] | 0.75 [0.75, 0.75] |" in part
+
+
+PROBED = [*PAIRS[:3], ("go_chi_task/task26", 1, 2), ("pallets_jinja_task/task1559", 1, 2), PAIRS[3], ("pallets_jinja_task/task1621", 1, 6), PAIRS[4]]
+
+
+def test_a_second_look_leaves_out_the_tasks_after_which_early_answers_were_developed():
+    rows = [row((t, a, b), c, n, C=5.0 if c == SERIAL and (t, a, b) in PAIRS else 10.0) for t, a, b, c, n in STUDY.schedule(PROBED, 1)]
+    head, all_ = "## The same, without the pairs of the probes' tasks", "## The comparisons named in advance, all blocks"
+    why = "were developed after probes on go_chi_task/task26, pallets_jinja_task/task1559, pallets_jinja_task/task1621, with another model."
+    text = build(rows, PROBED)
+    assert "5 of 8 pairs. Early answers, which `serial` has" in section(text, head) and why in section(text, head) and "was designed after" not in text
+    # Tested by task, too: five pairs of two tasks.
+    assert "| 0.50 [0.50, 0.50] | 0.50 | 5 / 0 / 5 | 0.5000 | 1.0000 |" in section(text, head) and "| 5 / 0 / 8 |" in section(text, all_)
+    # Ended after seven of the eight blocks, so there are too few pairs for a test.
+    text = section(build(rows[:-1], PROBED, ended={"at": "2027-01-05", "why": "x"}), head)
+    assert "4 of 7 pairs. Early answers" in text and "Described, not tested." in text and "| 0.50 [0.50, 0.50] | 0.50 | 4 / 0 / 4 |\n" in text and "Holm |" not in text
+    assert "probes" not in build(rows[:-1], PROBED)  # nor anything else before the end
+
+
+def as_text(*lines: str | None) -> str:
+    return "".join(json.dumps({"failure_signal": "NO_JSON", "text": text, "thinking": "<｜DSML｜ calls>"}) + "\n" for text in lines)
+
+
+def test_calls_written_as_text_are_counted_in_the_record_of_the_tool(tmp_path):
+    session = tmp_path / "attempt-1/room-1/sessions/1798681960"
+    session.mkdir(parents=True)
+    assert collect.calls_as_text(tmp_path / "attempt-1") is None is collect.calls_as_text(tmp_path / "attempt-2")
+    (session / "turns.jsonl").write_text("{}\n")
+    assert collect.calls_as_text(tmp_path / "attempt-1") == 0  # the tool writes no file if it could use every answer
+    lines = as_text("<｜DSML｜ calls>\n<｜DSML｜ invoke name=", "Now the tests.\n<｜DSML｜ calls>", None, '[{"action": "shell"')
+    (session / "failures.jsonl").write_text(lines, encoding="utf-8")
+    assert collect.calls_as_text(tmp_path / "attempt-1") == 2
+
+
+def test_calls_written_as_text_and_turns_that_broke_off_are_told_by_condition():
+    rows = study_rows()
+    of = {SERIAL: [0, 0, 0, 0, 1, 2, 3, 12], LATE: [0] * 8, PARALLEL: [1, 1, 1, 1, 2, 2, None, None], QUEUE: [None] * 8}
+    counts = {tuple(r["key"]): of[r["condition"]][PAIRS.index(tuple(r["key"][1:4]))] for r in rows}
+    for r in rows:
+        if r["key"][1:4] == list(PAIRS[7]) and r["condition"] in (SERIAL, PARALLEL):  # A's and B's work broke off
+            for q in "AB":
+                r["people"][q] |= {"stop_reason": "tool_error", **({"turn": "turn-1"} if r["condition"] == SERIAL else {})}
+    text = section(build(rows, as_text=lambda r: counts[tuple(r["key"])]), "### Calls of tools that the model wrote as text")
+    assert [line for line in text.splitlines() if line.startswith("| ")][2:] == [
+        "| serial | 8 | 18 | 25.0% | 0.5 | 4 of 8 | 1 |",  # of nine calls a run; one turn for both
+        "| serial-late | 8 | 0 | 0.0% | 0 | 0 of 8 | 0 |",
+        "| parallel | 8 | 8 | 14.8% | 1 | 6 of 6 | 2 |",
+        "| queue | 8 | - | - | - | - | 0 |",
+    ]
+    assert "**The raw data of some runs are missing** (parallel 2, queue 8)" in text and "`<｜DSML｜ calls> ...`" in text
+    assert "are missing" not in section(build(rows), "### Calls of tools that the model wrote as text")
+
+    def nobody_asks(row: dict) -> int:
+        raise AssertionError
+
+    assert "wrote as text" not in build(rows[:-1], as_text=nobody_asks)
+
+
+def test_the_report_reads_the_attempt_that_counts(tmp_path, capsys):
+    folder, pair = tmp_path / "mock/reference/deepseek", PAIRS[0]
+    frozen = plan.freeze({"pairs": [{"task": pair[0], "features": list(pair[1:])}], "without": []})
+    config = {**CONFIG, "mock": "reference", "questions": frozen["sha256"]}
+    store.write(folder / "questions.json", frozen)
+    store.write(folder / "config.json", config)
+    for *_, c, n in STUDY.schedule([pair], 1):
+        store.append(folder / "results.jsonl", row(pair, c, n) | {"attempt": 2, "config": digest(config)})
+        for attempt, such in ((1, 5), (2, 1 if c == SERIAL else 0)):
+            session = runner.raw_folder(folder, ("deepseek", *pair, c, n)) / f"attempt-{attempt}/room-1/sessions/17"
+            session.mkdir(parents=True)
+            (session / "failures.jsonl").write_text(as_text(*["<｜DSML｜ calls>"] * such, None), encoding="utf-8")
+    assert cli.main(["mixed", "report", "--study", "deepseek", "--work", str(tmp_path), "--mock", "reference"]) == 0
+    text = capsys.readouterr().out
+    assert "| serial | 1 | 1 | 11.1% | 1 | 1 of 1 | 0 |" in text and "| queue | 1 | 0 | 0.0% | 0 | 0 of 1 | 0 |" in text
 
 
 def test_blocks_of_even_speed_are_even_in_all_conditions():

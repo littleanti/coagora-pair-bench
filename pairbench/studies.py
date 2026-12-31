@@ -21,6 +21,9 @@ RIGHT, SEEN, LONGER, PASSED, EDITS = "right answers", "seen as early", "features
 
 SOONER, LATER = "sooner", "later"
 
+#: The tasks of the probes after which early answers were developed (``study-mixed/PLAN.md``).
+PROBED = ("go_chi_task/task26", "pallets_jinja_task/task1559", "pallets_jinja_task/task1621")
+
 #: ``(name, measure, first condition, against, what the first is expected to be)``; ``""``: no direction is predicted.
 Comparison = tuple[str, str, str, str, str]
 
@@ -56,7 +59,7 @@ class Study:
     least_pairs: int = 0
     #: Seconds: the share of the questions that waited longer than each of these is told.
     long_waits: tuple[int, ...] = (60, 120)
-    #: The tasks of the probes that the study was designed after.
+    #: The tasks of the probes: their pairs are left out of a second look.
     probed: tuple[str, ...] = ()
 
     def schedule(self, pairs: list[plan.Pair], repetitions: int, with_load: bool = False) -> list[tuple]:
@@ -97,7 +100,7 @@ MIXED = Study(
         ("related work in one turn", CHOICE, PARALLEL, (PASSED,)),
     ),
     seed=20261229,
-    probed=("go_chi_task/task26", "pallets_jinja_task/task1559", "pallets_jinja_task/task1621"),
+    probed=PROBED,
 )
 
 #: ``study-deepseek/PLAN.md``
@@ -129,6 +132,7 @@ DEEPSEEK = Study(
     hosted=True,
     least_pairs=24,
     long_waits=(30, 60, 120),
+    probed=PROBED,
 )
 
 STUDIES = {s.name: s for s in (MIXED, DEEPSEEK)}

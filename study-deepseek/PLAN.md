@@ -280,3 +280,20 @@ What we had seen by then: the trial's table with features passed, tokens, dollar
 its two pairs (3 of 4 features in every condition; 329, 161 and 356 s for `serial`, `serial-late`, `parallel`), and the calls of
 one size before its two blocks (1.17, 1.20 and 1.19 s for one, two and three at once), on which the condition of H4 will be
 judged; the limit of 1.10 is older than these numbers. No times to an answer, and no comparison. None of these runs is data. The start criteria and their thresholds are the same as before.
+
+## Additions after the freeze
+
+**2026-12-31, 16:00 (Korea), when 5 of the 280 runs were made.** Nobody had seen a time or an outcome by condition. How runs are made and
+the five primary comparisons are as they were; both additions only say more about the results.
+
+- **A second look without the tasks on which early answers were developed.** As the [mixed study](../study-mixed/PLAN.md)
+  tells, early answers got their present form after probes, with another model, on three tasks: `go_chi` task26 and `jinja` task1559 and task1621. This study
+  uses all usable pairs, so 11 of its 35 are from these tasks. This plan should have said so. The report gives the five
+  primary comparisons once more without them, as that of the mixed study does. The second look has no say in the verdict.
+- **Which part of the sheet an author reads,** if one does: the first 40 answers. The order of the sheet is random, with a fixed seed. The author
+  gets what the blind reader gets, before seeing the reader's verdicts.
+
+- **A correction to "Seen on the way":** the 1,596 and 348 calls there include the harness's own (57 and 21, for instance the checks before a run).
+  In the rooms the model was called 1,539 and 327 times, so 15 % and 12 % of its calls were written as text. The report divides by the calls in the rooms.
+
+The report's code changed for this, and to count the tool calls that were written as text; the harness that makes the runs did not.

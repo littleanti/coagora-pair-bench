@@ -5,12 +5,13 @@ from __future__ import annotations
 
 import math
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import replace
 from statistics import fmean, median
 from typing import NamedTuple
 
-from pairbench import costs, load, mixed, plan
-from pairbench.inroom.driver import REFUSED, TOO_MANY
+from pairbench import collect, costs, load, mixed, plan
+from pairbench.inroom.driver import REFUSED, TOO_MANY, TOOL_ERROR
 from pairbench.relay import is_expected
 from pairbench.report import _count, _table
 from pairbench.stats import Key, interval
@@ -121,6 +122,30 @@ def by_condition(runs: Runs, study: Study) -> list[str]:
         *_table(head, table), "",
         "Runs that count. The waiting is from a refusal until the same turn calls again. A call that the tool gave up has no "
         "tokens and no cost here.", "",
+    ]  # fmt: skip
+
+
+def calls_as_text(runs: Runs, count: Callable[[dict], int | None], study: Study) -> list[str]:
+    """How often the model wrote a call of a tool as text. ``count``: for a row (:func:`pairbench.collect.calls_as_text`)."""
+    table, missing = [], []
+    for condition in study.conditions:
+        mine = [(r, count(r)) for (_, c, _), r in runs.items() if c == condition]
+        if not mine:
+            continue
+        found = [(n, r["tokens"]["calls"]) for r, n in mine if n is not None]
+        if len(found) < len(mine):
+            missing.append(f"{condition} {len(mine) - len(found)}")
+        such, every, some = sum(n for n, _ in found), sum(calls for _, calls in found), sum(n > 0 for n, _ in found)
+        ended = sum(len({p["turn"] for p in r["people"].values() if p["stop_reason"] == TOOL_ERROR}) for r, _ in mine)
+        known = [such, f"{such / every:.1%}" if every else "-", f"{median(n for n, _ in found):g}", f"{some} of {len(found)}"] if found else ["-"] * 4
+        table.append([condition, len(mine), *known, ended])
+    head = ["condition", "runs", "calls written as text", "of all calls", "in a run, median", "runs with at least one", "turns that ended by `tool_error`"]
+    return [
+        "### Calls of tools that the model wrote as text", "", *_table(head, table), "",
+        f"Runs that count. The model wrote these calls as plain text (`{collect.AS_TEXT} calls> ...`) instead of in the form that the service "
+        "understands, and the tool asked again, in every condition in the same way. They are counted in the tool's own records "
+        "(`failures.jsonl` in the raw data of a run). A turn can end by `tool_error` for another reason, too."
+        + (f" **The raw data of some runs are missing** ({', '.join(missing)}): these runs count only in the last column." if missing else ""), "",
     ]  # fmt: skip
 
 
