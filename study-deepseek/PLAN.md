@@ -1,25 +1,26 @@
 # Plan: two features and two questions in one room, with a hosted model
 
-**State of 2026-12-30: written before any run with this model.** The second author decided that day that the study is made
-if the list in [The trial](#the-trial) is met. It is frozen by the commit that adds the pairs, questions and delays, after
-the trial and before the first counted run; from then on only dated additions, marked as such, are made. The harness that
-makes exactly this schedule and this report, as runs with the scripted model show, is commit `e000d05a`.
+**State of 2026-12-31: redesigned after a trial and solo runs, before any counted run.** The first version (commit
+`648f12e`) was written before any run with this model; [what changed and why](#changes-since-the-plan-was-published) is at
+the end. The study is made if the list in [The trial](#the-trial) is met. The plan is frozen by the commit that adds the
+pairs, questions and delays, after the second trial and before the first counted run; from then on only dated additions,
+marked as such, are made. The harness that makes exactly this schedule and this report, as runs with the scripted model
+show, is commit `9f6a3377`.
 
 ## Why a new study
 
 The [mixed study](../study-mixed/PLAN.md) ended after 48 of 184 runs, because its model was no longer offered. This study
-asks two of its questions with another model and starts anew. **No run of the earlier studies is used here, and the two are
+asks one of its questions (H1) with another model, adds two (H4, H5), and starts anew. **No run of the earlier studies is used here, and the two are
 never pooled.** A report may put them side by side, each with its own numbers.
 
 **We have seen the results of the nine complete pairs of that study.** Median ratios over pairs: time to C's and D's
 answer, `serial` / `serial-late` 0.36 and 0.35, `choice` / `serial` 1.38 and 1.15; both features finished, `choice` /
 `parallel` 0.56, `parallel` / `serial` 1.92.
 
-**This study is small on purpose.** A first draft had four conditions and two repetitions (280 runs, six comparisons).
-On 2026-12-30, before any run with this model, we cut it to the three comparisons on which the paper's abstract rests:
-the first two of the mixed study's plan, unchanged, and one new one (H4). Left out are `choice` against `serial` for the
-questions, where no difference had been shown and none was likely to be with 280 runs, and `choice` against `parallel`
-for the features, which had come out in the tool's favour.
+Of the six comparisons of a first draft (280 runs) this study has the first two of the mixed study's plan, unchanged, and
+one new one (H4). Left out on 2026-12-30, before any run with this model, are `choice` against `serial` for the questions,
+where no difference had been shown and none was likely to be, and `choice` against `parallel` for the features, which had
+come out in the tool's favour. Two comparisons with a queue (H5) were added on 2026-12-31.
 
 All earlier runs used one server that got slower when two turns called it at once. Whether a hosted service does is
 measured here. If it does not, and own turns lose nevertheless, it is not only for want of a second machine.
@@ -33,7 +34,12 @@ The conditions have the names of the mixed study.
 - **H4.** Two features that belong together are both finished sooner in `serial` than in `parallel` also where overlapping
   calls do not slow each other down.
 
-(H2 and H3 of the mixed study are not tested here.)
+- **H5.** Quick questions are answered sooner in a joined turn (`serial`) than if a message waits until the work before it is
+  over (`queue`), as several shared-session tools document.
+
+H5 is nearly true by construction: a message that waits for the end of a turn is answered after it. It is here for its
+size, and for its price: whether joining delays the features, or the one who asked first, compared with a queue. (H2 and H3
+of the mixed study are not tested here.)
 
 ## Model and service
 
@@ -41,9 +47,9 @@ The conditions have the names of the mixed study.
 | --- | --- |
 | model | DeepSeek V4.1 Flash 1214 (`deepseek/deepseek-v4.1-flash-1214`), open weights |
 | service | OpenRouter, pinned to the provider Baidu: `provider: {"only": ["baidu"], "allow_fallbacks": false}`; no `sort`, no `:floor` |
-| reasoning | off (`reasoning: {"enabled": false}`), as thinking was in the earlier studies |
+| reasoning | on, `reasoning: {"effort": "high"}`: what the service does by default with this model. (Off in the first trial, as thinking was in the earlier studies.) |
 | quantization | not published by the provider (`unknown` on 2026-12-30) |
-| price | per million input / output / cached tokens: $0.015 / $0.06 / $0.0003 on the day of 2026-12-30 (discount 90 %), $0.045 / $0.18 / $0.0009 that evening (discount 70 %). The cost that the service states with each call is what counts |
+| price | per million input / output / cached tokens: $0.015 / $0.06 / $0.0003 on the day of 2026-12-30 (discount 90 %), $0.045 / $0.18 / $0.0009 that evening (discount 70 %), $0.03 / $0.12 / $0.0006 on the morning of 2026-12-31 (80 %). The cost that the service states with each call is what counts |
 | sampling | the service's default, the same in all conditions; the provider takes no seed |
 | tool | agent-cli `10.189.0+pt.39` (commit `215be1f7`, wheel SHA-256 `54bcffe0a50c9c42c974921e0bea05f5219e48910cd7f29a7e3246906aa57dcd`), one build for all conditions. The texts that it gives the model equal those of `de93551e`, the build of the mixed study |
 | dialect | `json_fc`, whatever the trial shows |
@@ -68,29 +74,38 @@ per condition, how often a question met no running turn.
 
 ## Conditions and runs
 
-| condition | room | B's request |
+| condition | room | B's, C's and D's messages |
 | --- | --- | --- |
-| `serial` (*Join*) | every message joins the running turn | an ordinary message |
-| `serial-late` (*Late*) | as `serial`, `--early-answers off` | an ordinary message |
-| `parallel` (*Own*) | everybody has a turn of their own | an ordinary message |
+| `serial` (*Join*) | every message joins the running turn | sent when they ask |
+| `serial-late` (*Late*) | as `serial`, `--early-answers off` | sent when they ask |
+| `parallel` (*Own*) | everybody has a turn of their own | sent when they ask |
+| `queue` (*Queue*) | as `serial` | held back, first in, first out, until every message before is over (answered, failed or ended without an answer) and the room is idle |
 
-35 pairs x 3 conditions x 1 repetition = **105 runs.** A block is one pair in all three conditions, back to back, because
-the service changes over the day. One run at a time. The six possible orders are used in turn over the blocks, so every
-condition stands in every place and follows every other one nearly equally often (35 blocks do not divide by six). The
-order of the pairs is drawn once with the seed below, before the first run, and written into the configuration.
+The tool has no such queue; the harness holds the messages back. Each then opens a turn in the same conversation. It stands
+for what several shared-session tools document, not for any one of them. **Times count from the moment at which a person
+asks,** in `queue`, too. What is right for D's question there is what had been changed when the message was handed over.
+
+35 pairs x 4 conditions x 2 repetitions = **280 runs** (140 if the second repetition is left out, see below). A block is one pair in all four conditions, back to back, because
+the service changes over the day. One run at a time. First every pair has its first block, then every pair its second. Four
+orders are used in turn over the blocks; in them every condition stands once in every place and follows every other one
+once. The order of the pairs is drawn once with the seed below, before the first run, and written into the configuration.
+
+**The second repetition is left out if everything, the new trial and its solo runs included, would take more than 72 hours**
+by the forecast after them. The forecast alone decides this; the number is frozen with the questions and cannot be changed
+afterwards.
 
 The service may still have the start of a conversation in its cache from the run before. The report gives the cached
 tokens of A's first call by place in the block.
 
-There is no second repetition, whatever the results.
-
 ## Measures and grading
 
-Those of the mixed study: time to an answer, both finished, right answers with a blind second reading, passing runs. What
+Those of the mixed study, a pair's two repetitions put together as there: time to an answer, both finished, right answers with a blind second reading, passing runs. What
 never came counts as the longest. The blind reader is a fresh Claude agent (Claude Opus 5.6)
 that gets nothing but the answer sheet and the rules for reading it. Claude also wrote the harness and its first grading,
 so this reader is blind but not from elsewhere. If an author reads a random part of the sheet in the same way, the
-agreement is reported, whatever it is. New: tokens and dollars per run, by condition.
+agreement is reported, whatever it is. New: tokens and dollars per run, by condition; the share of C's and D's questions, taken together, that
+waited longer than 30, 60 and 120 s; and the time from A's request to the answer that names it ("A's own feature"), as
+joining may cost the one who asked first. The time to the first token is here the first token of the reasoning.
 
 ## Analysis
 
@@ -105,22 +120,25 @@ Pairs without any difference are left out of the test. A difference is shown if 
 which direction (sooner, later) only if the median ratio and the Hodges-Lehmann estimate lie on the same side of 1;
 otherwise the paper says that the times differ and that the direction is not clear.
 
-Three primary comparisons, corrected together by Holm's method at a level of 0.05:
+Five primary comparisons, corrected together by Holm's method at a level of 0.05:
 
 1. time to C's answer, `serial` against `serial-late` (H1);
 2. time to D's answer, `serial` against `serial-late` (H1);
-3. time until both features are finished, `parallel` against `serial` (H4).
+3. time until both features are finished, `parallel` against `serial` (H4);
+4. time to C's answer, `serial` against `queue` (H5);
+5. time to D's answer, `serial` against `queue` (H5).
 
-If the effects are as large as before, a simulation from the first study's data gives a power of about 75 % for
-comparisons 1 and 2 (90 % if questions of one task are not alike) and 96 % for comparison 3; if they are half as large on
-the log scale, 17 to 28 % and 37 %. **So a difference that is not shown is no evidence that there is none.** For the questions the spread
-is inferred from nine pairs and rough.
+If the effects are as large as before, a simulation from the first study's data gives a power of about 83 % for
+comparisons 1 and 2 and nearly 100 % for comparison 3; if they are half as large on the log scale, 22 % and 60 %. (With one
+repetition 73 to 75 % and 96 %, and 16 % and 37 %.) This takes for granted that the difference from the queue is large, a
+ratio of about 0.2. If it were only 0.5, the correction would cost comparisons 1 and 2 about ten points. **So a difference
+that is not shown is no evidence that there is none.** For the questions the spread is inferred from nine pairs and rough.
 
-Everything else is described without a test: long waits as in the mixed study, whether early answers cost A and B time,
-tokens, dollars, and the 23 pairs. One of these is fixed in its wording beforehand: time to C's and D's answer, `parallel`
+Everything else is described without a test: long waits, whether early answers cost A and B time, both features in `serial`
+against `queue`, A's own feature in every condition against `serial`, tokens, dollars, and the 23 pairs. One of these is fixed in its wording beforehand: time to C's and D's answer, `parallel`
 against `serial`, is given with its interval, for C and D apart. If a whole interval lies on the side of `parallel`, the abstract says for
 that question (or for both) that own turns answered it sooner. Of the mixed study's second looks, the one at blocks of even speed stays, over
-all three conditions.
+all four conditions.
 
 **The condition of H4.** Before each block the harness makes calls of one fixed size (3138 tokens in, at most 219 out, the
 medians of the recorded calls): one alone, two at once and three at once, in alternating order. They go through the same
@@ -136,7 +154,7 @@ apart. Only if it holds does H4 say something about more machines.
 
 ## Exclusions
 
-Those of the mixed study, and:
+Those of the mixed study (in `queue` a message must be put into the queue, not handed over, within 0.5 s of its time), and:
 
 - another provider answered, or a request of the room did not carry the pin;
 - the service refused for want of money or by a budget (402, 403).
@@ -150,15 +168,16 @@ second look without a verdict. If the account has a limit on requests, it is nam
 not for the policy. "Blocks that had any" looks at the runs that count.
 
 An excluded attempt is repeated at once and stays in the raw data. After three in a row the harness stops until the reason
-is found; so it does at the spending limit of **$30** for everything, trial and solo runs included (`spending_limit` in the server file; set on
-2026-12-30, before any run). If the limit is reached, the authors raise it or end the study as below; no
+is found; so it does at the spending limit of **$30** for everything, trials and solo runs included (set on 2026-12-30, before any run;
+`spending_limit` in the server file is $29, as $0.44 went into the folders of the first trial). If the limit is reached, the authors raise it or end the study as below; no
 outcome has been shown until then. Neither stop is a look at outcomes.
 
 ## If it ends early
 
 If the service ends or changes the model, or the authors stop for a reason that has nothing to do with outcomes, no run is
-added afterwards. With at least 24 complete blocks the three comparisons are tested on them; with fewer, nothing is tested
-and the complete blocks are described: ratios with intervals, without p-values.
+added afterwards. With complete blocks of at least 24 pairs the five comparisons are tested on them, a pair with one
+complete block by that one and a pair with two by both; with fewer pairs, nothing is tested and the complete blocks are
+described: ratios with intervals, without p-values.
 
 ## What would count against each idea
 
@@ -167,6 +186,8 @@ study.
 
 - **Answering early** (`serial` against `serial-late`): C or D does not get an answer sooner, fewer answers are right, fewer
   runs pass, or both features take clearly longer (ratio above 1.10, interval above 1).
+- **Joining instead of waiting** (`serial` against `queue`): C or D does not get an answer sooner, fewer answers are right,
+  fewer runs pass, or both features take clearly longer.
 - **If `parallel` finishes both features sooner than `serial`,** the earlier finding was a property of that one server. The
   paper then says so in its abstract, not only under limits.
 
@@ -179,9 +200,11 @@ the number of runs, exclusions and 429s may be seen at any time.
 
 ## The trial
 
-Before the authors decide on the study: one or two pairs of usable features that are **not** among the 35, in all three
-conditions, in a folder of their own inside the work folder, so that the spending limit covers them. B, C and D ask after
-40, 80 and 120 s. Then the solo runs. Neither is data.
+Before the study: two pairs of usable features that are **not** among the 35, in all four conditions, in a folder of their
+own inside the work folder, so that the spending limit covers them. B, C and D ask after 40, 80 and 120 s. Then the solo
+runs. Neither is data. (The first trial, of the first version of this plan, is [described below](#changes-since-the-plan-was-published).
+Its cost, that of its solo runs and of the look at reasoning, $0.44 together, is taken off the spending limit of the new
+folder, which is $29.)
 
 **The study is made only if all of these hold.** They look at whether it can be made, not at which condition is faster (the
 table below has minutes per run by condition, for the forecast only):
@@ -191,23 +214,45 @@ table below has minutes per run by condition, for the forecast only):
   fewer than 5 % of the calls met one;
 - in the trial, the pin held in every call;
 - with the delays from the solo runs, B's delay is at least 10 s (else the work is too short for anybody to ask during it);
-- the forecast for everything is at most 72 hours and below the spending limit.
+- the forecast for everything, with the number of repetitions that is frozen, is at most 72 hours and below the new folder's limit of $29.
 
 If one does not hold, the study is not made as it is; the authors decide anew and write down here what and why. If the
 study is not made after somebody has seen early answers fail with this model, for instance while filming, the paper says so.
 
-| | `serial` | `serial-late` | `parallel` |
-| --- | --- | --- | --- |
-| features passed | | | |
-| calls; input, cached, output tokens | | | |
-| output tokens per second; 429s | | | |
-| dollars and minutes per run | | | |
+| | `serial` | `serial-late` | `parallel` | `queue` |
+| --- | --- | --- | --- | --- |
+| features passed | | | | |
+| calls; input, cached, output tokens | | | | |
+| output tokens per second; 429s | | | | |
+| dollars and minutes per run | | | | |
 
 ## Limits
 
 One model on one service, one benchmark, scripted people. The service's machines and the model's quantization are unknown
-and may change during the study. Prices are of one day and discounted.
+and may change during the study. Prices are of one day and discounted. The calls that test the
+condition of H4 have the size of the first study's calls and are short for a model that reasons (in the look at reasoning, more than half of the calls wrote
+more than their 219 tokens, one in ten about 2,700 or more); how fast the runs' own calls write is given by condition.
 
 ## Changes since the plan was published
 
-None yet.
+**2026-12-31, before any counted run.** The plan of commit `648f12e` had three conditions (no `queue`), one repetition,
+three primary comparisons, and the model's reasoning off. Its trial (six runs of two pairs, 9 of 12 features passed) and
+its 56 solo runs (45 passed) were made in the night. Six of the seven criteria were met: no call of 1,740 was refused, the
+pin held in all, and the forecast was 10 hours and $1.27. **One was not:** the median of the solo runs that passed was
+29.5 s (163 s in the first study), which gives B a delay of 5 s. So this study was not made, as the plan says, and the
+second author asked for a new design that fits the model and the paper's question.
+
+- **Reasoning is on,** the service's default for this model. It had been off only to be like the earlier studies. Before we
+  looked, we fixed when to turn it on: at least half of the features pass, no run breaks off because of it, and the same
+  features take longer, with a median of at least 40 s. The look was started for the first 21 usable features, once each and
+  alone, and stopped after eight, when the answer was clear: all eight had passed (six without reasoning), none had broken
+  off, median 161 s (53 s without). The tool no longer sends its own switch for thinking (`supports_thinking`: false), which
+  said "off" beside the service's "high" and was ignored.
+- **`queue` is new,** with two primary comparisons. Until now the tool was compared only with itself.
+- **Two repetitions** if they fit into 72 hours (a rough forecast from the first trial was 55): they raise the power for the comparisons that are least certain (see
+  "Analysis"), and one run of a language model says little about its pair.
+
+What we had seen by then: the trial's table with features passed, tokens, dollars and wall time per run by condition, for
+its two pairs (3 of 4 features in every condition; 329, 161 and 356 s for `serial`, `serial-late`, `parallel`), and the calls of
+one size before its two blocks (1.17, 1.20 and 1.19 s for one, two and three at once), on which the condition of H4 will be
+judged; the limit of 1.10 is older than these numbers. No times to an answer, and no comparison. None of these runs is data. The start criteria and their thresholds are the same as before.
