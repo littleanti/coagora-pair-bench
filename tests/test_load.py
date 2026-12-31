@@ -10,7 +10,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
-from local import ended
+from local import ACCESS as ROOM_ACCESS
+from local import ended, model_server
 from test_hosted import PAIRS, TestLab
 from test_path import Clock
 
@@ -178,6 +179,18 @@ def test_calls_of_one_size_leave_together_and_their_waiting_counts(server):
     failed, before = load.together(relay, 1)[0], len(seen)
     assert failed["failure"] == "HTTP 503" and failed["seconds"] < 1 and load.counts_as(failed) == 120
     assert load.counts_as(alone) == alone["seconds"] and len(seen) == before == 6  # not made again
+
+
+def test_small_calls_that_are_all_reasoning_are_whole():
+    """A model that thinks first has no token left for words: neither in the call before a run nor in those before a block."""
+    calls: list[dict] = []
+    access = {**model_server({}, provider="Baidu"), "server": {"provider": "baidu", "spending_limit": 30}}
+    relay = Relay(access, "label", {"provider": {"only": ["baidu"]}, "reasoning": {"effort": "high"}}, ended(calls))
+    relay.preflight()
+    made = load.together(relay, 2)
+    assert access["api_key"] == ROOM_ACCESS["api_key"] and relay.strays == []
+    assert [(c["kind"], c["output"], c["reasoning"], c["failure"]) for c in calls] == [("check", 16, 16, ""), *[("block", 219, 219, "")] * 2]
+    assert [(c["failure"], c["output"], load.counts_as(c) == c["seconds"]) for c in made] == [("", 219, True)] * 2
 
 
 @pytest.mark.parametrize("silence", [{"silent_s": 6}, {"wait_s": 30}, {"drips_s": 6}])  # not a word, empty ones, or one without an end

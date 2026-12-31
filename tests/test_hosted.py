@@ -6,6 +6,7 @@ import itertools
 import json
 import math
 import random
+import re
 import statistics
 from collections import Counter
 from types import SimpleNamespace
@@ -15,10 +16,11 @@ from test_mixed import hosted, patch_for, run_row, work  # noqa: F401  (a fixtur
 from test_runner import PREPARED, TASK
 
 from pairbench import cli, costs, hosted_report, load, mixed, mixed_report, plan, runner, stats, store, studies
+from pairbench.relay import Call
 from pairbench.settings import UsageError, digest
 
 STUDY = studies.DEEPSEEK
-LATE, SERIAL, PARALLEL = "serial-late", "serial", "parallel"
+LATE, SERIAL, PARALLEL, QUEUE = "serial-late", "serial", "parallel", "queue"
 #: Eight pairs of three tasks; the last two are not among those of the earlier studies.
 PAIRS = [("a/t1", 1, n) for n in (2, 3, 4)] + [("a/t2", 1, n) for n in (2, 3)] + [("b/t1", 1, n) for n in (2, 3, 4)]
 CONFIG = {
@@ -32,21 +34,22 @@ CONFIG = {
 
 
 def test_the_study_runs_as_its_plan_says():
-    """35 pairs x 3 conditions x 1 repetition, blocks back to back, the six orders in turn."""
+    """35 pairs x 4 conditions x 2 repetitions, blocks back to back, first every pair once, the four orders in turn."""
     pairs = [("t", 1, n) for n in range(2, 37)]
     runs = STUDY.schedule(pairs, STUDY.repetitions)
-    assert len(runs) == len(set(runs)) == 105 and {r[4] for r in runs} == {1}
-    blocks = [runs[i : i + 3] for i in range(0, 105, 3)]
-    assert [{r[:3] for r in b} for b in blocks] == [{pair} for pair in pairs]
+    assert len(runs) == len(set(runs)) == 280 and [r[4] for r in runs] == [1] * 140 + [2] * 140
+    blocks = [runs[i : i + 4] for i in range(0, 280, 4)]
+    assert [{r[:3] for r in b} for b in blocks] == [{pair} for pair in pairs] * 2
     orders = [tuple(r[3] for r in b) for b in blocks]
-    assert set(orders[:6]) == set(itertools.permutations((SERIAL, LATE, PARALLEL))) and len(orders[:6]) == 6
-    assert all(order == orders[i % 6] for i, order in enumerate(orders))
-    for place in range(3):  # 35 does not divide by six
-        assert set(Counter(o[place] for o in orders).values()) <= {11, 12}
-    assert set(Counter(pair for o in orders for pair in itertools.pairwise(o)).values()) <= {11, 12}
+    assert all(order == orders[i % 4] for i, order in enumerate(orders))
+    # A balanced Latin square: every condition once in every place, and once right after every other one.
+    assert all({o[place] for o in orders[:4]} == set(STUDY.conditions) == {SERIAL, LATE, PARALLEL, QUEUE} for place in range(4))
+    assert sorted(pair for o in orders[:4] for pair in itertools.pairwise(o)) == sorted(itertools.permutations(STUDY.conditions, 2))
+    assert all(one != two for one, two in zip(orders[:35], orders[35:], strict=True))  # a pair has another order the second time
+    assert STUDY.schedule(pairs, 1) == runs[:140]
 
 
-def test_the_order_of_the_pairs_is_drawn_once_with_the_seed(tmp_path):
+def test_the_order_of_the_pairs_is_drawn_once_with_the_seed(tmp_path, monkeypatch):
     """Every pair that is usable, whatever the solo runs say; the earlier ones are only remembered."""
     prepared = {"pairs": [list(p) for p in PAIRS], "features": [list(f) for f in plan.features_of(PAIRS)]}
     config = {**prepared, "candidates": 9, "left_out": [], "usable_table": [], "model": "m"}
@@ -56,18 +59,21 @@ def test_the_order_of_the_pairs_is_drawn_once_with_the_seed(tmp_path):
             "key": ["pilot", t, f, 1], "config": digest(config), "task": t, "harness_error": "", "passed": n > 0, "a_finished_s": 100.0})  # fmt: skip
     store.write(tmp_path / "earlier.json", plan.freeze({"pairs": [{"task": t, "features": [a, b]} for t, a, b in PAIRS[:6]]}))
     args = SimpleNamespace(study="deepseek", pairs=None, trial=None, earlier=tmp_path / "earlier.json", work=tmp_path, mock="")
+    monkeypatch.setattr(cli, "_repetitions", lambda args: 2)
     frozen, more = cli._hosted_pairs(args, prepared)
     drawn = plan.check_frozen(frozen)
     assert drawn == random.Random(20261230).sample(PAIRS, 8) and drawn != PAIRS
     assert cli._hosted_pairs(args, prepared)[0] == frozen and "seed 20261230" in frozen["rule"]
-    assert more["earlier_pairs"] == [list(p) for p in PAIRS[:6]]
+    assert more["earlier_pairs"] == [list(p) for p in PAIRS[:6]] and more["repetitions"] == 2
     fixed = mixed.fixed(frozen | {"pair_list": "x"}, {}, 1, False, STUDY)
     assert fixed["pair_order"] == [list(p) for p in drawn] and "pair_order" not in mixed.fixed(frozen | {"pair_list": "x"}, {}, 1, False)
 
 
-def test_the_comparisons_are_two_of_the_mixed_study_and_one_more():
-    assert STUDY.primary[:2] == studies.MIXED.primary[:2] and len(STUDY.primary) == 3
-    assert STUDY.primary[2][1:] == (studies.BOTH, PARALLEL, SERIAL, studies.LATER)
+def test_the_comparisons_are_two_of_the_mixed_study_and_three_more():
+    assert STUDY.primary[:2] == studies.MIXED.primary[:2]
+    assert [c[1:] for c in STUDY.primary[2:]] == [
+        (studies.BOTH, PARALLEL, SERIAL, studies.LATER), (studies.C_ANSWER, SERIAL, QUEUE, studies.SOONER), (studies.D_ANSWER, SERIAL, QUEUE, studies.SOONER),
+    ]  # fmt: skip
     assert (STUDY.seed, studies.MIXED.seed, stats.RESAMPLES) == (20261230, 20261229, 10_000)
 
 
@@ -113,23 +119,24 @@ def test_the_hodges_lehmann_estimate():
 
 
 def row(pair, condition, n, **more) -> dict:
-    """A run that counts. ``more``: B's end, C's and D's waits, refused calls, cost."""
-    made = run_row(pair, condition, n, **{k: v for k, v in more.items() if k in ("C", "D", "both", "speed")})
+    """A run that counts. ``more``: B's end, C's and D's waits, A's answer, refused calls, cost."""
+    made = run_row(pair, condition, n, **{k: v for k, v in more.items() if k in ("C", "D", "both", "speed", "read")})
     both = more.get("both", 200.0)
     made["key"][0] = "deepseek"
     made["tokens"] |= {"cached": 800, "cost": more.get("cost", 0.002), "http_429": more.get("refused", 0), "waited_s": 7.0 * more.get("refused", 0),
-                       "calls": 9, "reasoning": 0, "abandoned": 0, "unreported": 0}  # fmt: skip
+                       "calls": 9, "reasoning": 60, "abandoned": 0, "unreported": 0, "written": 90, "writing_s": more.get("writing", 0.6)}  # fmt: skip
+    made["asked"]["C"]["named_late_s"], made["asked"]["D"]["named_late_s"] = more.get("late"), None
     made["people"] = {
-        "A": {"sent_s": 0.0, "ended_s": 100.0, "named_s": 90.0}, "B": {"sent_s": 10.0, "ended_s": both or 1000.0},
+        "A": {"sent_s": 0.0, "ended_s": 100.0, "named_s": more.get("A", 90.0)}, "B": {"sent_s": 10.0, "ended_s": both or 1000.0},
         "C": {"sent_s": 20.0, "ended_s": 25.0}, "D": {"sent_s": 30.0, "ended_s": 35.0},
     }  # fmt: skip
     return made | {"started_at": "2027-01-04T10:00:00+00:00", "wall_s": 210.0, "first_call": {"input": 6500, "cached": more.get("first", 0)}, "providers": {"Baidu": 9}, "passed": more.get("passed", True)}
 
 
-def study_rows(**by_condition) -> list[dict]:
+def study_rows(repetitions: int = 1, **by_condition) -> list[dict]:
     return [
         row((t, a, b), c, n, **by_condition.get(c.replace("-", "_"), lambda i, n: {})(PAIRS.index((t, a, b)), n))
-        for t, a, b, c, n in STUDY.schedule(PAIRS, 1)
+        for t, a, b, c, n in STUDY.schedule(PAIRS, repetitions)
     ]
 
 
@@ -142,10 +149,10 @@ def blocks(at_once: float, spread: float = 0.0, refused: int = 0) -> list[dict]:
     return [{"block": [*p, 1], "order": [1, 2, 3], "whole": True, "groups": {str(k): made(i, k) for k in (1, 2, 3)}} for i, p in enumerate(PAIRS)]
 
 
-def build(rows, pairs=PAIRS, **more) -> str:
+def build(rows, pairs=PAIRS, repetitions: int = 1, **more) -> str:
     begun = dict(Counter(r["condition"] for r in rows))
     given = {"begun": begun, "calls": [], "blocks": blocks(1.0), "earlier": PAIRS[:6], "ended": None, **more}
-    return mixed_report.build(CONFIG, pairs, [], rows, **given)
+    return mixed_report.build({**CONFIG, "repetitions": repetitions}, pairs, [], rows, **given)
 
 
 def section(text: str, head: str) -> str:
@@ -153,24 +160,30 @@ def section(text: str, head: str) -> str:
     return text.partition(head)[2].partition("\n#")[0]
 
 
-def test_the_report_corrects_three_comparisons_together_and_tests_by_task():
+def test_the_report_corrects_five_comparisons_together_and_tests_by_task(monkeypatch):
     rows = study_rows(serial=lambda i, n: {"C": 5.0, "both": 100.0}, parallel=lambda i, n: {"both": 200.0})
     text = build(rows)
     main = section(text, "## The comparisons named in advance, all blocks")
-    assert main.count("\n| ") == 2 + 3 and "| Hodges-Lehmann |" in main
-    # Three tasks that agree: 2 of 8 ways; three comparisons together.
-    assert "| 3. one turn or two, both features | A and B both finished, s | parallel / serial | 2.00 [2.00, 2.00] | 2.00 | 0 / 8 / 8 | 0.2500 | 0.7500 |" in main
+    assert main.count("\n| ") == 2 + 5 and "| Hodges-Lehmann |" in main
+    # Three tasks that agree: 2 of 8 ways; five comparisons together.
+    assert "| 3. one turn or two, both features | A and B both finished, s | parallel / serial | 2.00 [2.00, 2.00] | 2.00 | 0 / 8 / 8 | 0.2500 | 1.0000 |" in main
+    assert "| 4. joining or queueing, code question | C's answer (code), s | serial / queue | 0.50 [0.50, 0.50] | 0.50 | 8 / 0 / 8 | 0.2500 | 1.0000 |" in main
+    monkeypatch.setattr(mixed_report, "p_of", lambda logs, study: 0.004 if any(logs.values()) else 1.0)
+    main = section(build(rows), "## The comparisons named in advance, all blocks")
+    assert main.count("| 0.0040 | 0.0200 |") == 3 and "`serial` took 0.50 times as long as `queue` (median over pairs): sooner, as expected." in main
     assert "seed 20261230" in text and "turning the signs of whole tasks" in text and "The order of the pairs was drawn" in text
     assert "`serial-late`: the same without being asked to." in text.replace("**", "`") and "first repetition only" not in text
-    assert "8 pairs, 1 repetition; 24 of 24 runs done." in text and "over its repetitions" not in text
+    assert "8 pairs, 1 repetition; 32 of 32 runs done." in text and "over its repetitions" not in text
+    assert "Its times count from the moment it was put into the queue." in text and "a pair in all 4 conditions" in text
     assert "choice" not in text and "A's open turn" not in text and "into A's turn" not in text  # not a condition of this study
     assert "without the pairs of the probes" not in text
 
 
-def test_what_counts_against_answering_early():
-    rows = study_rows(serial=lambda i, n: {"both": 200.0, "passed": False}, serial_late=lambda i, n: {"both": 150.0})
+@pytest.mark.parametrize("idea, other", [("answering early", "serial_late"), ("joining instead of waiting", "queue")])
+def test_what_counts_against_answering_early_and_against_joining(idea, other):
+    rows = study_rows(serial=lambda i, n: {"both": 200.0, "passed": False}, **{other: lambda i, n: {"both": 150.0}})
     text = section(build(rows, read={}), "### What else would count against each idea")
-    found = [line.split(" | ")[1:] for line in text.splitlines() if line.startswith("| answering early")]
+    found = [line.split(" | ")[1:] for line in text.splitlines() if line.startswith(f"| {idea}")]
     assert [(what.partition(" in `")[0], so) for what, _, so in found] == [
         ("fewer right answers to the code question than", "no |"), ("fewer right answers to the progress question than", "no |"),
         ("fewer runs pass than", "yes |"), ("both features take over 1.10 times as long as", "yes |"),
@@ -258,16 +271,19 @@ def test_the_earlier_pairs_are_a_second_table_without_a_test():
 
 
 def test_refused_calls_are_told_by_condition_and_their_blocks_left_out_of_a_second_look():
-    rows = study_rows(parallel=lambda i, n: {"refused": 2 if i == 0 else 0, "cost": 0.004}, serial=lambda i, n: {"first": 4489})
+    rows = study_rows(parallel=lambda i, n: {"refused": 2 if i == 0 else 0, "cost": 0.004, "writing": 3.0 if i == 0 else 0.6},
+                      serial=lambda i, n: {"first": 4489, "writing": 0})  # fmt: skip
     text = build(rows)
     second = section(text, "## The same, without the blocks in which a call was refused (HTTP 429 or 529)")
     assert "7 of 8 blocks." in second and "| 0 / 0 / 7 |" in second and "| 0 / 0 / 8 |" not in second
     hosted_ = section(text, "### The hosted model")
-    assert "| parallel | 8 | 2 | 1 | 14 | 14 | 9 | 1,000 | 100 | 80.0% | 0.00400 | 0.00400 |" in hosted_
-    assert "| serial | 8 | 0 | 0 | 0 | 0 |" in hosted_
+    assert "| output tokens, median | of them reasoning, median |" in hosted_
+    assert "| of them reasoning, median | output tokens/s while writing | cached share of the input |" in hosted_
+    assert "| parallel | 8 | 2 | 1 | 14 | 14 | 9 | 1,000 | 100 | 60 | 100.0 | 80.0% | 0.00400 | 0.00400 |" in hosted_  # 720 in 7.2 s
+    assert "| serial | 8 | 0 | 0 | 0 | 0 | 9 | 1,000 | 100 | 60 | - | 80.0% |" in hosted_
     assert "Not so if that call was refused as one too many (HTTP 429 or 529): then the run counts" in text
-    # In turn over the 8 blocks, `serial` is first in four of them.
-    assert [line for line in hosted_.splitlines() if line.startswith("| 1 | 8 |")] == ["| 1 | 8 | 2,244 | 4,489 | 6,500 |"]
+    # In turn over the 8 blocks, `serial` is in every place twice.
+    assert [line for line in hosted_.splitlines() if line.startswith("| 1 | 8 |")] == ["| 1 | 8 | 0 | 4,489 | 6,500 |"]
 
 
 def test_questions_that_met_no_running_turn_are_counted():
@@ -276,26 +292,51 @@ def test_questions_that_met_no_running_turn_are_counted():
         if r["condition"] == PARALLEL:  # all is done before D asks; C's own turn is still running when it does
             r["people"]["A"]["ended_s"] = r["people"]["B"]["ended_s"] = 19.0
             r["people"]["C"]["ended_s"] = 31.0
+        if r["condition"] == QUEUE:  # handed over when the others were done, but they had asked before; one never was
+            r["people"]["C"] |= {"asked_s": 20.0, "sent_s": 200.0, "ended_s": 205.0}
+            r["people"]["D"] |= {"asked_s": 30.0, "sent_s": None if r["key"][1:4] == ["b/t1", 1, 4] else 205.0, "ended_s": 1000.0}
     text = build(rows)
-    assert "| code question met no running turn | 0 of 8 | 0 of 8 | 8 of 8 |" in text
-    assert "| progress question met no running turn | 0 of 8 | 0 of 8 | 0 of 8 |" in text
+    assert "| code question met no running turn | 0 of 8 | 0 of 8 | 8 of 8 | 0 of 8 |" in text
+    assert "| progress question met no running turn | 0 of 8 | 0 of 8 | 0 of 8 | 0 of 8 |" in text
+    assert "| a message never left the queue | 0 of 8 | 0 of 8 | 0 of 8 | 1 of 8 |" in text
 
 
-def test_blocks_of_even_speed_are_even_in_all_three_conditions():
+def test_answers_that_named_nobody_at_first_are_counted():
+    text = build(study_rows(serial_late=lambda i, n: {"late": 2.8 if i < 3 else None}))
+    assert "| code answer had come before, word for word, but named nobody: timed at the repeat | 0 of 8 | 3 of 8 | 0 of 8 | 0 of 8 |" in text
+    assert "| progress answer had come before, word for word, but named nobody: timed at the repeat | 0 of 8 | 0 of 8 | 0 of 8 | 0 of 8 |" in text
+
+
+def test_long_waits_and_what_sharing_costs_the_first_one_are_described_in_all_conditions():
+    rows = study_rows(serial=lambda i, n: {"A": 60.0, "C": 31.0, "D": 5.0}, serial_late=lambda i, n: {"A": 120.0},
+                      queue=lambda i, n: {"A": 30.0, "both": 150.0, "C": 121.0 if i else None, "D": 61.0, "read": 50.0})  # fmt: skip
+    text = build(rows)
+    part = section(text, "### Long waits for an answer")
+    assert "| over 30 s | over 60 s | over 120 s |" in part and "and one in a queue for the end of all work before it. No verdict" in part
+    assert "| serial | 16 | 31.0 | 31.0 | 50% | 0% | 0% |" in part and "| queue | 16 | 121.0 | 980.0 | 100% | 100% | 50% |" in part
+    assert "| `queue` | questions | median, s | 90th percentile, s | longest, s |" in part and "| asked until the model read it | 16 | 50.0 | 50.0 | 50.0 |" in part
+    part = section(text, "## Described, not tested")
+    assert "| median over runs | serial | serial-late | parallel | queue | serial-late / serial, over pairs [95 %] | parallel / serial" in part
+    first = "| A's answer (feature 1), s | 60.0 | 120.0 | 90.0 | 30.0 | 2.00 [2.00, 2.00] | 1.50 [1.50, 1.50] | 0.50 [0.50, 0.50] |"
+    assert first in part and "What sharing costs the one who was first is in the line" in part
+    assert "| A and B both finished, s | 200.0 | 200.0 | 200.0 | 150.0 | 1.00 [1.00, 1.00] | 1.00 [1.00, 1.00] | 0.75 [0.75, 0.75] |" in part
+
+
+def test_blocks_of_even_speed_are_even_in_all_conditions():
     rows = study_rows(serial_late=lambda i, n: {"speed": 90.0 if i == 0 else 50.0})
     text = section(build(rows), "## The same, only blocks with an even speed")
-    assert "median of all 3 conditions, 50.0 tokens/s, in each of them: 7 of 8 blocks, from 7 pairs" in text
+    assert "median of all 4 conditions, 50.0 tokens/s, in each of them: 7 of 8 blocks, from 7 pairs" in text
 
 
 def test_attempts_that_were_interrupted_are_told():
     """They have a folder and no row, as the harness was killed."""
     rows = [{"key": ["deepseek", *PAIRS[0], SERIAL, 1], "condition": SERIAL, "harness": "h", "harness_error": "docker: x"}, *study_rows()]
     assert "Attempts that do not count: 1." in build(rows)
-    text = build(rows, begun={SERIAL: 12, LATE: 8, PARALLEL: 9})
-    assert "24 of 24 runs done. Attempts that do not count: 5, 4 of them interrupted." in text
+    text = build(rows, begun={SERIAL: 12, LATE: 8, PARALLEL: 9, QUEUE: 8})
+    assert "32 of 32 runs done. Attempts that do not count: 5, 4 of them interrupted." in text
     lost = section(text, "### Attempts that do not count")
     assert "| condition | attempts | harness errors | interrupted | reasons |" in lost
-    assert "Attempts that do not count: 2, 1 of them interrupted or under way." in build(rows[:-1], begun={SERIAL: 9, LATE: 8, PARALLEL: 8})
+    assert "Attempts that do not count: 2, 1 of them interrupted or under way." in build(rows[:-1], begun={SERIAL: 9, LATE: 8, PARALLEL: 8, QUEUE: 8})
     assert "| serial | 12 | 1 | 3 | docker: x 1 |" in lost and "| serial-late | 8 | 0 | 0 | none |" in lost and "| parallel | 9 | 0 | 1 | none |" in lost
 
 
@@ -303,42 +344,63 @@ def test_attempts_that_were_interrupted_are_told():
 
 
 def test_before_the_end_a_report_does_not_depend_on_any_outcome():
-    calls = [{"call": "1", "kind": "room", "sent": True, "status": 200, "cost": 0.5, "input": 10, "cached": 5, "output": 2, "limited": True}]
+    calls = [{"call": "1", "kind": "room", "sent": True, "status": 200, "cost": 0.5, "input": 10, "cached": 5, "output": 2, "reasoning": 1, "limited": True}]
     one, other = study_rows()[:-1], study_rows()[:-1]
     for n, r in enumerate(other):
         for q in "CD":
             r["asked"][q].update(answered_s=1.0 + n, right=False)
         r.update(both_finished_s=17.0 + n, a_finished_s=3.0, passed=False, speed=9.0, early_speed=5.0)
-        r["tokens"].update(input=77, output=n, cost=9.0)
+        r["tokens"].update(input=77, output=n, reasoning=n, cost=9.0)
     text = build(one, calls=calls)
     assert text == build(other, calls=calls, blocks=blocks(3.0))
     assert "**No comparison yet:** 1 runs are missing." in text
     assert "cost of all 1 calls, those of discarded attempts and before the blocks included: $0.5000" in text
-    assert "10 input, 5 of them cached, 2 output" in text and "refused as too many (HTTP 429 or 529): 1" in text
+    assert "10 input, 5 of them cached, 2 output, 1 of them reasoning" in text and "refused as too many (HTTP 429 or 529): 1" in text
 
 
 def ends_after(whole: int) -> str:
     """26 pairs were planned. The second block lacks a run, and ``whole`` others are complete; of these the last run is
     much slower than all others."""
-    pairs = [(f"a/t{n % 7}", 1, n) for n in range(26)]
-    todo = STUDY.schedule(pairs, 1)[: 3 * (whole + 1) + 2]
+    pairs = [(f"a/t{n % 8}", 1, n) for n in range(26)]
+    todo = STUDY.schedule(pairs, 1)[: 4 * (whole + 1) + 3]
     rows = [row((t, a, b), c, n, both=100.0 if c == SERIAL else 200.0) for t, a, b, c, n in todo]
-    del rows[4]
+    del rows[5]
     return build(rows, pairs, ended={"at": "2027-01-05T10:00:00+00:00", "why": "the model is gone"})
 
 
-def test_a_study_that_ends_early_is_tested_on_24_complete_blocks():
+def test_a_study_that_ends_early_is_tested_on_the_complete_blocks_of_24_pairs():
     text = ends_after(24)
     assert "**Ended early,** on 2027-01-05T10:00:00+00:00: the model is gone. 24 of 26 blocks are complete." in text
-    assert "the comparisons are tested on them; 4 runs of other blocks are left out" in text and "76 of 78 runs done" in text
+    assert "They are of 24 pairs, and each pair counts once, with the mean over its complete blocks." in text
+    assert "the comparisons are tested on them; 6 runs of other blocks are left out" in text and "102 of 104 runs done" in text
     main = section(text, "## The comparisons named in advance, all blocks")
-    assert "| parallel / serial | 2.00 [2.00, 2.00] | 2.00 | 0 / 24 / 24 | 0.0156 | 0.0469 |" in main and "later, as expected" in main
+    assert "| parallel / serial | 2.00 [2.00, 2.00] | 2.00 | 0 / 24 / 24 | 0.0078 | 0.0391 |" in main and "later, as expected" in main
     assert "## The same, without the blocks in which a call was refused" in text
 
 
-def test_with_fewer_complete_blocks_nothing_is_tested():
+@pytest.mark.parametrize("seconds, estimate", [(0, "2.00 [2.00, 2.00] | 2.00"), (12, "2.00 [2.00, 4.00] | 2.83"), (14, "4.00 [2.00, 4.00] | 2.83")])
+def test_a_pair_with_two_complete_blocks_counts_as_one_with_their_mean(seconds, estimate):
+    """All 26 pairs have their first block, with a ratio of 2, and so many a second one, with a ratio of 8."""
+    pairs = [(f"a/t{n % 8}", 1, n) for n in range(26)]
+    todo = STUDY.schedule(pairs, 2)[: 4 * (26 + seconds) + 1]
+    rows = [row((t, a, b), c, n, both=(200.0 if n == 1 else 800.0) if c == PARALLEL else 100.0) for t, a, b, c, n in todo]
+    text = build(rows, pairs, 2, ended={"at": "2027-01-05", "why": "x"})
+    assert f"{26 + seconds} of 52 blocks are complete. They are of 26 pairs," in text and "1 runs of other blocks are left out" in text
+    assert f"| parallel / serial | {estimate} | 0 / 26 / 26 | 0.0078 | 0.0391 |" in section(text, "## The comparisons named in advance, all blocks")
+
+
+def test_two_blocks_of_a_pair_are_not_two_pairs():
+    """All blocks of 13 pairs are complete, and no block of the other 13."""
+    pairs = [(f"a/t{n % 8}", 1, n) for n in range(26)]
+    rows = [row((t, a, b), c, n) for t, a, b, c, n in STUDY.schedule(pairs, 2) if b < 13]
+    text = build(rows, pairs, 2, ended={"at": "2027-01-05", "why": "x"})
+    assert "26 of 52 blocks are complete. They are of 13 pairs," in text and "as a test takes at least 24 pairs; 0 runs" in text and "Holm |" not in text
+
+
+def test_with_fewer_pairs_nothing_is_tested():
     text = ends_after(23)
-    assert "23 of 26 blocks are complete. By the rule of the plan they are only described, as a test takes at least 24; 4 runs" in text
+    assert "23 of 26 blocks are complete. They are of 23 pairs, and" in text
+    assert "By the rule of the plan they are only described, as a test takes at least 24 pairs; 6 runs" in text
     main = section(text, "## The comparisons named in advance, all blocks")
     assert "**Described, not tested.**" in main and "| parallel / serial | 2.00 [2.00, 2.00] | 2.00 | 0 / 23 / 23 |\n" in main
     assert "Holm |" not in text and "expected" not in text and "is it so?" not in text and "A second look" not in text
@@ -348,17 +410,17 @@ def test_with_fewer_complete_blocks_nothing_is_tested():
 def test_a_report_always_says_that_the_study_was_ended():
     text = build(study_rows(), ended={"at": "2027-01-05T10:00:00+00:00", "why": "the model is gone"})
     assert "**Ended,** on 2027-01-05T10:00:00+00:00: the model is gone. 8 of 8 blocks are complete." in text
-    assert "24 of 24 runs done" in text and "as a test takes" not in text and "| p, Holm |" in text
+    assert "32 of 32 runs done" in text and "as a test takes" not in text and "| p, Holm |" in text
 
 
 def test_what_began_after_the_end_never_counts():
     rows = study_rows()
-    for r in rows[-4:]:
+    for r in rows[-5:]:
         r["started_at"] = "2027-01-05T10:00:00+00:00"  # the end waits for the run under way, so this one began later
         r["both_finished_s"] = 1.0
     text = build(rows, ended={"at": "2027-01-05T10:00:00+00:00", "why": "x"})
-    assert "6 of 8 blocks are complete" in text and "2 runs of other blocks are left out" in text and "20 of 24 runs done" in text
-    assert "4 attempts that began after the end do not count" in text and "| 0 / 0 / 6 |" in text
+    assert "6 of 8 blocks are complete" in text and "3 runs of other blocks are left out" in text and "27 of 32 runs done" in text
+    assert "5 attempts that began after the end do not count" in text and "| 0 / 0 / 6 |" in text
 
 
 def test_an_ended_study_without_a_complete_block_has_nothing_to_describe():
@@ -489,35 +551,46 @@ def call(work, *command: str) -> int:  # noqa: F811
 
 
 def server(work) -> list[str]:  # noqa: F811
-    return hosted(work, spending_limit=20)
+    """The model thinks before it answers, so nothing is left for words in the small calls."""
+    options, path = hosted(work, spending_limit=20), work.path / "profile.json"
+    profile = json.loads(path.read_text())
+    profile["request_fields"]["reasoning"] = {"effort": "high"}
+    path.write_text(json.dumps(profile))
+    return options
 
 
-def test_a_tiny_study_from_the_trial_to_the_report(tiny, capsys, tmp_path):
+def test_a_tiny_study_from_the_trial_to_the_report(tiny, capsys, tmp_path, monkeypatch):
     folder = tiny.path / "mock/reference/deepseek"
-    summary = ["summary", "--trial", "first"]
+    summary = ["summary", "--trial", "first", "--server", str(tiny.path / "server.json")]
+    logged = Call.as_dict
+    slow = {"first_token_s": 1.0, "seconds": 3.0}
+    monkeypatch.setattr(Call, "as_dict", lambda c: logged(c) | (slow if c.kind == "room" and c.seconds is not None else {}))
     # A trial, with a pair that the study does not have.
     questions = ["mixed", "questions", "--study", "deepseek", "--trial", "first"]
     assert call(tiny, *questions, "--pair", f"{TASK}:1+2") == 2  # is the study's
     assert f"each one of: {TASK}:1+3, {TASK}:2+3" in capsys.readouterr().err
+    for more in (["--repetitions", "1"], ["--after-trial", "first"]):
+        assert call(tiny, *questions, "--pair", f"{TASK}:1+3", *more) == 2
+        assert "are for the questions of --study deepseek itself" in capsys.readouterr().err
     assert call(tiny, *questions, "--pair", f"{TASK}:1+3") == 0  # before any solo run
     assert "next: pairbench mixed run --study deepseek --trial first" in capsys.readouterr().out
     trial = ["mixed", "run", "--study", "deepseek", "--trial", "first", *server(tiny), "--b-delay", "1"]
     for other in ("serial-load", "choice"):
         assert call(tiny, *trial, "--condition", other) == 2
     assert call(tiny, *trial, "--limit", "2") == 0
-    capsys.readouterr()
+    assert call(tiny, *summary[:3]) == 2 and "depends on its spending_limit" in capsys.readouterr().err
     assert call(tiny, *summary) == 0
     found = go_list(capsys.readouterr().out)
     assert [met for *_, met in found.values()] == ["not known yet"] * 7
     assert call(tiny, *trial) == 0
-    assert "next: pairbench pilot --once, then pairbench summary --trial first" in capsys.readouterr().out
+    assert "next: pairbench pilot --once, then pairbench summary --trial first --server FILE" in capsys.readouterr().out
     first = store.read(tiny.path / "mock/reference/trial-first/results.jsonl")[0]
     config = runner.read_config(tiny.path / "mock/reference/trial-first")
-    assert [r["condition"] for r in first] == list(STUDY.orders[0]) and config["delays_s"] == {"A": 0.0, "B": 1.0, "C": 2.0, "D": 3.0}
+    assert [r["condition"] for r in first] == list(STUDY.orders[0]) and config["repetitions"] == 1 and config["delays_s"] == {"A": 0.0, "B": 1.0, "C": 2.0, "D": 3.0}
     assert config["trial"]["pairs"] == [f"{TASK}:1+3"] and not folder.exists() and {tuple(r["strays"]) for r in first} == {()}
 
     # The solo runs, and what the authors decide by.
-    questions = ["mixed", "questions", "--study", "deepseek", "--earlier", str(tiny.path / "pairs.json")]
+    questions = ["mixed", "questions", "--study", "deepseek", "--earlier", str(tiny.path / "pairs.json"), "--after-trial", "first", "--repetitions", "1"]
     run = ["mixed", "run", "--study", "deepseek", "--allow-few-pairs", *server(tiny)]
     assert call(tiny, *questions) == 2  # no solo run yet
     assert call(tiny, "pilot", "--once", *server(tiny)) == 0
@@ -526,41 +599,59 @@ def test_a_tiny_study_from_the_trial_to_the_report(tiny, capsys, tmp_path):
     capsys.readouterr()
     assert call(tiny, *summary) == 0
     text = capsys.readouterr().out
-    assert "|  | serial | serial-late | parallel |" in text and "| cost of 1 runs, $ |" in text  # one usable pair, one repetition
+    assert "|  | serial | serial-late | parallel | queue |" in text and "| cost of 2 runs, $ |" in text  # one usable pair, two repetitions
+    assert re.search(r"\| of them reasoning, per run( \| [1-9],\d\d\d){4} \|", text) and "reasoning off" not in text
     assert "Calls of one size before 1 blocks:" in text and "- 3 at once: " in text and "would cost about $" in text
+    assert text.count("0 refusals, 0 failed") == 3 and "--study deepseek --after-trial first --repetitions 2\n" in text
     found = go_list(text)
     assert found["solo runs that pass"] == ("3 of 3", "at least 50%", "yes") and found["the pin in the trial"][2] == "yes"
-    assert found["B's delay by the solo runs"] == ("1 s", "at least 10 s", "**no**")
+    assert found["B's delay by the solo runs"] == ("1 s", "at least 10 s", "**no**") and found["forecast for everything, $"][1:] == ("below 20", "yes")
     assert "**1 of 7 do not hold, so the study is not made as it is:** B's delay by the solo runs." in text
 
     # The study.
-    assert call(tiny, *questions[:4]) == 2 and "--earlier names the list" in capsys.readouterr().err
-    assert call(tiny, *questions) == 0 and "B, C and D ask after 1, 2, 3 s" in capsys.readouterr().out
+    assert call(tiny, *questions[:4], *questions[-4:-1], "2") == 2 and "--earlier names the list" in capsys.readouterr().err
+    for missing in (questions[:-2], [*questions[:-4], *questions[-2:]]):
+        assert call(tiny, *missing) == 2 and "--repetitions is needed, and --after-trial" in capsys.readouterr().err
+    assert call(tiny, *questions) == 2 and "by the plan it is --repetitions 2: with 2 everything would take 0." in capsys.readouterr().err
+    assert not (folder / "questions.json").exists()
+    with monkeypatch.context() as m:
+        m.setattr(hosted_report, "MOST_HOURS", 0)
+        assert call(tiny, *questions[:-1], "2") == 2 and "by the plan it is --repetitions 1" in capsys.readouterr().err
+        assert call(tiny, *questions) == 0
+    assert "B, C and D ask after 1, 2, 3 s; repetitions: 1" in capsys.readouterr().out
     assert call(tiny, *run, "--b-delay", "9") == 2 and "frozen with the questions" in capsys.readouterr().err
+    assert call(tiny, *questions[:-1], "2") == 2 and "never overwritten" in capsys.readouterr().err  # nor is the number of repetitions
     assert call(tiny, *run[:5]) == 2 and "name it with --server" in capsys.readouterr().err
     assert call(tiny, *run[:5], *hosted(tiny)) == 2 and "needs spending_limit" in capsys.readouterr().err
     server(tiny)
     assert call(tiny, *run, "--time-limit", "77") == 2  # the solo runs had other settings
     assert call(tiny, *run, "--limit", "2") == 0
     said = capsys.readouterr().out
-    assert "2 runs now; 1 runs left. The same command goes on" in said  # no time per run: it would be that of known conditions
+    assert "2 runs now; 2 runs left. The same command goes on" in said  # no time per run: it would be that of known conditions
     assert said.count(": PASS") == 2  # said of a mock only: see test_before_the_end_the_screen_says_nothing_of_a_run
     config = runner.read_config(folder)
     assert (config["study"], config["delays_s"]) == ("deepseek", {"A": 0.0, "B": 1.0, "C": 2.0, "D": 3.0})
-    assert config["block_calls"] == {"input": 3138, "output": 219, "at_once": [1, 2, 3]} and len(config["orders"]) == 6
+    assert config["block_calls"] == {"input": 3138, "output": 219, "at_once": [1, 2, 3]} and config["orders"] == [list(o) for o in STUDY.orders]
     assert config["pair_order"] == [[TASK, 1, 2]] and config["repetitions"] == 1
     report = ["mixed", "report", "--study", "deepseek"]
-    assert call(tiny, *report) == 0 and "**No comparison yet:** 1 runs are missing" in capsys.readouterr().out
+    assert call(tiny, *report) == 0 and "**No comparison yet:** 2 runs are missing" in capsys.readouterr().out
     assert call(tiny, "mixed", "audit", "--study", "deepseek") == 2
     assert call(tiny, *run) == 0 and "next: pairbench mixed audit --study deepseek" in capsys.readouterr().out
-    assert call(tiny, *run, "--repetitions", "2") == 2 and "(repetitions)" in capsys.readouterr().err  # there is no second one
+    assert call(tiny, *run, "--repetitions", "2") == 2 and "the repetitions are frozen" in capsys.readouterr().err
     rows = store.read(folder / "results.jsonl")[0]
     assert not [r["harness_error"] for r in rows if r["harness_error"]]
     assert [r["key"][4:] for r in rows] == [[c, 1] for c in STUDY.orders[0]]
-    assert all(j.get("refused_counts") for j in tiny.jobs[-3:]) and len(tiny.jobs) == 3 + 3 + 3
+    assert all(j.get("refused_counts") for j in tiny.jobs[-4:]) and len(tiny.jobs) == 4 + 3 + 4
+    assert [bool(j.get("queue")) for j in tiny.jobs[-4:]] == [c == QUEUE for c in STUDY.orders[0]]
+    assert all(r["passed"] and r["asked"]["C"]["right"] and r["tokens"]["reasoning"] > 1000 for r in rows)
+    assert all(150 < r["speed"] < 400 for r in rows)  # over 300 tokens in 2 s by the relay; the tool's records say 100 tokens/s
+    (queued,) = (r for r in rows if r["condition"] == QUEUE)
+    ends = [queued["people"][q]["ended_s"] for q in "ABC"]
+    assert queued["asked"]["D"]["right"] and all(e <= queued["people"][q]["sent_s"] for e, q in zip(ends, "BCD", strict=True))
     made, calls = store.read(folder / "blocks.jsonl")[0], costs.calls(folder / "calls.jsonl")
     assert [(b["block"], b["order"], b["whole"]) for b in made] == [([TASK, 1, 2, 1], [1, 2, 3], True)]
     before = [c for c in calls if c["kind"] == "block"]
+    assert [c["output"] for c in before] == [c["reasoning"] for c in before] == [219] * 6 and not any(c["failure"] for c in before)
     assert len(before) == 6 and all("key" not in c and c["provider"] == "Baidu" and c["cost"] > 0 for c in before)
     paid = sum(r["tokens"]["cost"] for r in rows) + sum(c["cost"] for c in before)
     assert costs.add_up(calls).known == pytest.approx(paid)
@@ -578,8 +669,9 @@ def test_a_tiny_study_from_the_trial_to_the_report(tiny, capsys, tmp_path):
     for head in ("## The comparisons named in advance, all blocks", "## The condition of H4", "## An own turn for a quick question",
                  "only the 1 pairs of the earlier studies", "without the blocks in which a call was refused",
                  "only blocks with an even speed", "### The hosted model", "| place in the block |", "met no running turn",
-                 "| 3. one turn or two, both features |", "cost, $0.000001"):  # fmt: skip
+                 "| 3. one turn or two, both features |", "| 5. joining or queueing, progress question |", "cost, $0.000001"):  # fmt: skip
         assert head in text, head
+    assert "reasoning off" not in text and "of them reasoning" in text
     assert "1 of 1 blocks are compared. The" in text and "answers by upstream provider, all attempts: Baidu" in text
 
 
@@ -603,14 +695,15 @@ def test_a_command_that_is_running_makes_no_run_after_the_end(tmp_path):
     assert len(made) == 1  # nor is the failed one repeated
 
 
-def test_a_study_that_was_ended_gets_no_further_run(tiny, capsys, tmp_path):
+def test_a_study_that_was_ended_gets_no_further_run(tiny, capsys, tmp_path, monkeypatch):
     folder = tiny.path / "mock/reference/deepseek"
     prepared = json.loads((tiny.path / "prepared.json").read_text())
     (tiny.path / "prepared.json").write_text(json.dumps({**prepared, "pairs": [[TASK, 1, 2], [TASK, 1, 3]]}))
     assert call(tiny, "pilot", "--once", *server(tiny)) == 0
+    monkeypatch.setattr(cli, "_repetitions", lambda args: 2)  # there is no trial
     assert call(tiny, "mixed", "questions", "--study", "deepseek", "--earlier", str(tiny.path / "pairs.json")) == 0
     run = ["mixed", "run", "--study", "deepseek", "--allow-few-pairs", *server(tiny)]
-    assert call(tiny, *run, "--limit", "4") == 0
+    assert call(tiny, *run, "--limit", "5") == 0 and runner.read_config(folder)["repetitions"] == 2
     audit = ["mixed", "audit", "--study", "deepseek", "--output", str(tmp_path / "read.json")]
     assert call(tiny, *audit) == 2  # it goes on
     capsys.readouterr()
@@ -619,21 +712,22 @@ def test_a_study_that_was_ended_gets_no_further_run(tiny, capsys, tmp_path):
     assert "another pairbench process is using" in capsys.readouterr().err and not (folder / "ended.json").exists()
     assert call(tiny, "mixed", "report", "--study", "deepseek", "--ended", "the model is gone") == 0
     text = capsys.readouterr().out
-    assert "the model is gone. 1 of 2 blocks are complete." in text and "a test takes at least 24; 1 runs of other blocks are left out" in text
+    assert "the model is gone. 1 of 4 blocks are complete. They are of 1 pairs," in text
+    assert "a test takes at least 24 pairs; 1 runs of other blocks are left out" in text
     assert call(tiny, *run) == 2
     said = capsys.readouterr()
     assert "the study was ended on" in said.err and "looking at this machine's clock" not in said.out  # before anything is done or paid
     assert call(tiny, "mixed", "report", "--study", "deepseek", "--ended", "another reason") == 2  # said once
-    assert call(tiny, "mixed", "report", "--study", "deepseek") == 0 and len(store.read(folder / "results.jsonl")[0]) == 4
-    # Whatever is added all the same: the two missing runs, begun later.
+    assert call(tiny, "mixed", "report", "--study", "deepseek") == 0 and len(store.read(folder / "results.jsonl")[0]) == 5
+    # Whatever is added all the same: the three missing runs of the second block, begun later.
     first = store.read(folder / "results.jsonl")[0]
-    for (*_, c, n), old in zip(STUDY.schedule([tuple(p) for p in runner.read_config(folder)["pair_order"]], 1)[4:], first[1:3], strict=True):
-        store.append(folder / "results.jsonl", {**old, "key": [*first[3]["key"][:4], c, n], "condition": c, "started_at": "2099-01-01T00:00:00+00:00"})
+    for (*_, c, n), old in zip(STUDY.schedule([tuple(p) for p in runner.read_config(folder)["pair_order"]], 1)[5:], first[1:4], strict=True):
+        store.append(folder / "results.jsonl", {**old, "key": [*first[4]["key"][:4], c, n], "condition": c, "started_at": "2099-01-01T00:00:00+00:00"})
     capsys.readouterr()
     assert call(tiny, "mixed", "report", "--study", "deepseek") == 0
     text = capsys.readouterr().out
-    assert "the model is gone. 1 of 2 blocks are complete." in text and "2 attempts that began after the end do not count" in text
-    assert call(tiny, *audit) == 0 and len(json.loads((tmp_path / "read.json").read_text())["answers"]) == 6  # of the complete block
+    assert "the model is gone. 1 of 4 blocks are complete." in text and "3 attempts that began after the end do not count" in text
+    assert call(tiny, *audit) == 0 and len(json.loads((tmp_path / "read.json").read_text())["answers"]) == 8  # of the complete block
 
 
 # ------------------------------------------------------------------------ can the study be made?
@@ -663,10 +757,13 @@ def made_before(solo=SOLO, trial=None) -> tuple[hosted_report.Part, hosted_repor
     return hosted_report.Part(rows, [*map(one, rows), *before], blocks(1.0)[:1]), hosted_report.Part(alone, list(map(one, alone)), [])
 
 
-def decide(trial, solo, conditions=STUDY.conditions) -> str:
-    config = {**CONFIG, "trial": {"name": "first", "pairs": ["a/t1:1+2"], "conditions": list(conditions)}}
-    alone = {"features": [["a/t1", f] for f in (1, 2, 3, 4)]}
-    return hosted_report.go(STUDY, config, trial, (alone, solo) if solo else None, [trial, solo] if solo else [trial], 35)
+def before(trial, solo) -> hosted_report.Before:
+    config = {**CONFIG, "trial": {"name": "first", "pairs": ["a/t1:1+2"], "conditions": list(STUDY.conditions)}}
+    return hosted_report.Before(config, trial, ({"features": [["a/t1", f] for f in (1, 2, 3, 4)]}, solo), [trial, solo], 35)
+
+
+def decide(trial, solo, limit: float = 30) -> str:
+    return hosted_report.go(STUDY, before(trial, solo), limit)
 
 
 def test_the_list_of_the_plan_with_all_that_the_forecast_has_to_hold():
@@ -674,27 +771,52 @@ def test_the_list_of_the_plan_with_all_that_the_forecast_has_to_hold():
     assert go_list(text) == {
         "solo runs that pass": ("4 of 4", "at least 50%", "yes"),
         "requests of the trial and the solo runs that ended because calls were refused (HTTP 429 or 529)": ("0", "none", "yes"),
-        "calls of both that were refused (HTTP 429 or 529)": ("0 of 13, 0.0%", "under 5%", "yes"),
-        "the pin in the trial": ("0 of 9 answers from elsewhere, 0 attempts with an unpinned request", "held in every call", "yes"),
+        "calls of both that were refused (HTTP 429 or 529)": ("0 of 14, 0.0%", "under 5%", "yes"),
+        "the pin in the trial": ("0 of 10 answers from elsewhere, 0 attempts with an unpinned request", "held in every call", "yes"),
         "B's delay by the solo runs": ("25 s", "at least 10 s", "yes"),
-        # Three runs of 210 s and 6 s of calls before them, 36 times; four solo runs of 100 s.
-        "forecast for everything, hours": (f"{(36 * 636 + 400) / 3600:.1f}", "at most 72", "yes"),
-        "forecast for everything, $": (f"{36 * 0.036 + 0.04:.2f}", "below 30", "yes"),
+        # Four runs of 210 s and 6 s of calls before them, for the trial and twice for each of 35 pairs; four solo runs of 100 s.
+        "forecast for everything, hours": (f"{(71 * 846 + 400) / 3600:.1f}", "at most 72", "yes"),
+        "forecast for everything, $": (f"{71 * 0.046 + 0.04:.2f}", "below 30", "yes"),
     }
+    assert "and 70 blocks that take what" in text and "with 2 16.8 hours and $3.31 and with 1 8.6 hours and $1.70." in text
     assert text.endswith("All hold.\n") and "do not hold" not in text
+
+
+@pytest.mark.parametrize("limit, met", [(3.31, "yes"), (3.30, "**no**")])
+def test_the_dollars_have_to_stay_below_the_limit_of_the_server_file(limit, met):
+    assert go_list(decide(*made_before(), limit))["forecast for everything, $"] == ("3.31", f"below {limit:g}", met)
+
+
+@pytest.mark.parametrize("solo_hours, hours, blocks", [(55.2, "72.0", 70), (55.3, "63.8", 35)])
+def test_a_second_repetition_has_to_fit_into_72_hours(solo_hours, hours, blocks, monkeypatch):
+    trial, solo = made_before()
+    solo.rows[0].update(wall_s=solo_hours * 3600)
+    text = decide(trial, solo)
+    assert go_list(text)["forecast for everything, hours"] == (hours, "at most 72", "yes") and f"and {blocks} blocks that take" in text
+    by_rule = blocks // 35
+    assert f"so here it has {by_rule}: pairbench mixed questions --study deepseek --after-trial first --repetitions {by_rule}\n" in text
+    # The questions are frozen with this number and no other.
+    monkeypatch.setattr(cli, "_before", lambda args, name: before(trial, solo))
+    args = SimpleNamespace(study="deepseek", after_trial="first", repetitions=by_rule)
+    assert cli._repetitions(args) == by_rule
+    with pytest.raises(UsageError, match=f"it is --repetitions {by_rule}: with 2 everything would take 72.. hours, and the limit is 72"):
+        cli._repetitions(SimpleNamespace(**{**vars(args), "repetitions": 3 - by_rule}))
+    trial.rows.pop()
+    with pytest.raises(UsageError, match="the trial first is not a complete one of this study"):
+        cli._repetitions(args)
 
 
 def test_the_list_tells_no_time_by_condition():
     trial, solo = made_before()
     one = decide(trial, solo)
-    for r, wall in zip(trial.rows, (10.0, 20.0, 600.0), strict=True):
+    for r, wall in zip(trial.rows, (10.0, 20.0, 600.0, 210.0), strict=True):
         r.update(wall_s=wall, both_finished_s=wall)
     assert decide(trial, solo) == one
 
 
 def _refused_calls(trial, solo, count: int) -> None:
     """``count`` of 100 calls."""
-    solo.calls.extend({**solo.calls[0], "call": f"x{n}", "limited": n < count, "key": None} for n in range(87))
+    solo.calls.extend({**solo.calls[0], "call": f"x{n}", "limited": n < count, "key": None} for n in range(86))
 
 
 @pytest.mark.parametrize(
@@ -719,12 +841,12 @@ def _refused_calls(trial, solo, count: int) -> None:
         ("the pin", lambda t, s: t.rows[0].update(strays=["a request of the room was not pinned to the provider baidu"]), False),
         ("B's delay", lambda t, s: [r.update(a_finished_s=30.0) for r in s.rows], True),
         ("B's delay", lambda t, s: [r.update(a_finished_s=29.0) for r in s.rows], False),
-        ("forecast for everything, hours", lambda t, s: s.rows[0].update(wall_s=65.5 * 3600), True),
-        ("forecast for everything, hours", lambda t, s: s.rows[0].update(wall_s=66 * 3600), False),
-        ("forecast for everything, hours", lambda t, s: t.blocks[0]["groups"]["3"][1].update(seconds=6500.0), True),
-        ("forecast for everything, hours", lambda t, s: t.blocks[0]["groups"]["3"][1].update(seconds=6500.0) or t.rows[0].update(wall_s=400.0), False),
-        ("forecast for everything, $", lambda t, s: s.calls[0].update(cost=28.6), True),
-        ("forecast for everything, $", lambda t, s: s.calls[0].update(cost=28.7), False),
+        ("forecast for everything, hours", lambda t, s: s.rows[0].update(wall_s=63.4 * 3600), True),
+        ("forecast for everything, hours", lambda t, s: s.rows[0].update(wall_s=63.5 * 3600), False),
+        ("forecast for everything, hours", lambda t, s: t.blocks[0]["groups"]["3"][1].update(seconds=6300.0), True),
+        ("forecast for everything, hours", lambda t, s: t.blocks[0]["groups"]["3"][1].update(seconds=6300.0) or t.rows[0].update(wall_s=400.0), False),
+        ("forecast for everything, $", lambda t, s: s.calls[0].update(cost=26.7), True),
+        ("forecast for everything, $", lambda t, s: s.calls[0].update(cost=26.8), False),
         ("forecast for everything, $", lambda t, s: t.calls[0].update(cost=0.9), False),
         # Not known: counts as the dearest call that is known.
         ("forecast for everything, $", lambda t, s: t.calls[0].update(cost=None) or s.calls[0].update(cost=0.8), False),
@@ -749,7 +871,7 @@ def test_what_is_not_complete_is_not_known_yet_but_can_have_failed():
     trial.rows.pop()
     trial.rows[0]["people"]["C"]["stop_reason"] = "rate_limit"
     text = decide(trial, solo)
-    assert "The trial is not complete: 2 runs count" in text and "**1 of 7 do not hold" in text
+    assert "The trial is not complete: 3 runs count" in text and "**1 of 7 do not hold" in text
     assert [met for *_, met in go_list(text).values()] == ["yes", "**no**", *["not known yet"] * 2, "yes", *["not known yet"] * 2]
 
 

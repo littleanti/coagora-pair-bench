@@ -3,5 +3,5 @@
  "model": "deepseek/deepseek-v4.1-flash-1214",
  "key_variable": "OPENROUTER_API_KEY",
  "provider": "baidu",
- "spending_limit": 30
+ "spending_limit": 29
 }

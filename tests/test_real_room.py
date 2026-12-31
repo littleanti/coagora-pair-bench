@@ -192,6 +192,27 @@ def test_late_request_opens_its_own_turn(tmp_path):
     assert people["A"]["ended_s"] < people["B"]["sent_s"] and people["B"]["turn"] != people["A"]["turn"]
 
 
+def test_in_a_queue_the_room_gets_the_next_request_when_the_one_before_is_over(tmp_path):
+    access = model_server({"alder": steps("alder"), "birch": steps("birch")})
+    job = {**job_for(tmp_path, None, SERIAL, tool=TOOL), "queue": True}
+    people = drive(tmp_path, job, access)["people"]
+    a, b = people["A"], people["B"]
+    assert a["stop_reason"] == b["stop_reason"] == "finished" and a["turn"] != b["turn"], people
+    assert b["asked_s"] + 0.3 < a["ended_s"] <= b["sent_s"] < a["ended_s"] + 0.5
+    for name in ("alder", "birch"):
+        assert (tmp_path / "repo" / f"{name}.txt").read_text().split() == [f"{name}-{i}" for i in range(3)]
+
+
+def test_a_queue_does_not_go_on_while_the_one_before_waits_for_background_work(tmp_path):
+    """The agent says nothing in these seconds, but its turn is not over."""
+    begin = {"op": {"action": "shell", "command": "sleep 4; echo x > job.txt", "background": True}}
+    people = {"alder": [begin, {"op": {"action": "wait", "reason": "the job"}}, shell("cat job.txt > after.txt")], "birch": steps("birch", 1)}
+    result = drive(tmp_path, {**job_for(tmp_path, None, SERIAL, tool=TOOL), "queue": True}, model_server(people))
+    a, b = result["people"]["A"], result["people"]["B"]
+    assert a["stop_reason"] == b["stop_reason"] == "finished", result
+    assert a["sent_s"] + 4 < a["ended_s"] <= b["sent_s"] and (tmp_path / "repo" / "after.txt").read_text() == "x\n"
+
+
 def test_further_request(tmp_path):
     further = {"head": "Please resolve", "steps": [shell("echo done > resolved.txt")]}
     access = model_server({"alder": steps("alder", 1)}, further=further)

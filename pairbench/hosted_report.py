@@ -19,18 +19,19 @@ from pairbench.studies import Study
 #: H4 speaks about more machines only if calls at once take less than this many times as long as one alone.
 SLOWED = 1.10
 #: The study is made only if at least this share of the solo runs passes, less than this share of the calls is refused,
-#: B's delay is at least so long, and everything takes at most so many hours and less than so many dollars.
-PASSING, REFUSALS, SHORTEST_DELAY_S, MOST_HOURS, MOST_DOLLARS = 0.5, 0.05, 10, 72, 30
+#: B's delay is at least so long, and everything takes at most so many hours; if it would take more with two repetitions,
+#: there is one. It has to cost less than the ``spending_limit`` of the server file.
+PASSING, REFUSALS, SHORTEST_DELAY_S, MOST_HOURS = 0.5, 0.05, 10, 72
 
 Runs = dict[tuple[Key, str, int], dict]  # pair, condition, repetition -> row
 
 
 def so_far(calls: list[dict]) -> list[str]:
     """What may be seen before the end: sums over all calls, whatever they were for, and nothing by condition."""
-    tokens = {k: sum(c[k] or 0 for c in calls) for k in ("input", "cached", "output")}
+    tokens = {k: sum(c[k] or 0 for c in calls) for k in ("input", "cached", "output", "reasoning")}
     return [
         f"- cost of all {len(calls)} calls, those of discarded attempts and before the blocks included: {costs.add_up(calls)}",
-        f"- their tokens: {tokens['input']:,} input, {tokens['cached']:,} of them cached, {tokens['output']:,} output",
+        f"- their tokens: {tokens['input']:,} input, {tokens['cached']:,} of them cached, {tokens['output']:,} output, {tokens['reasoning']:,} of them reasoning",
         f"- calls refused as too many (HTTP 429 or 529): {sum(c['limited'] for c in calls)}", "",
     ]  # fmt: skip
 
@@ -92,9 +93,9 @@ def without_refusals(runs: Runs) -> tuple[Runs, int, int]:
 
 def met_no_turn(row: dict, role: str) -> bool:
     """The question came when nobody's request was being worked on."""
-    sent = row["people"][role]["sent_s"]
+    asked = mixed.asked_at(row["people"][role])
     others = [p for r, p in row["people"].items() if r != role and p["sent_s"] is not None]
-    return sent is not None and not any(p["sent_s"] <= sent < p["ended_s"] for p in others)
+    return asked is not None and not any(p["sent_s"] <= asked < p["ended_s"] for p in others)
 
 
 def by_condition(runs: Runs, study: Study) -> list[str]:
@@ -108,13 +109,14 @@ def by_condition(runs: Runs, study: Study) -> list[str]:
         table.append([
             condition, len(tokens), sum(t["http_429"] for t in tokens), sum(t["http_429"] > 0 for t in tokens),
             f"{sum(t['waited_s'] for t in tokens):,.0f}", f"{max(t['waited_s'] for t in tokens):,.0f}",
-            *(f"{median(t[k] for t in tokens):,.0f}" for k in ("calls", "input", "output")),
+            *(f"{median(t[k] for t in tokens):,.0f}" for k in ("calls", "input", "output", "reasoning")),
+            f"{sum(t['written'] for t in tokens) / writing:.1f}" if (writing := sum(t["writing_s"] for t in tokens)) else "-",
             f"{sum(t['cached'] for t in tokens) / given:.1%}" if given else "-",
             costs.dollars(median(t["cost"] for t in tokens)), costs.dollars(fmean(t["cost"] for t in tokens)),
         ])  # fmt: skip
     head = ["condition", "runs", "calls refused (HTTP 429 or 529)", "runs with one", "waited after them in all, s", "longest in a run, s",
-            "calls, median", "input tokens, median", "output tokens, median", "cached share of the input", "$ per run, median",
-            "$ per run, mean"]  # fmt: skip
+            "calls, median", "input tokens, median", "output tokens, median", "of them reasoning, median",
+            "output tokens/s while writing", "cached share of the input", "$ per run, median", "$ per run, mean"]  # fmt: skip
     return [
         *_table(head, table), "",
         "Runs that count. The waiting is from a refusal until the same turn calls again. A call that the tool gave up has no "
@@ -153,6 +155,16 @@ class Part(NamedTuple):
     blocks: list[dict]
 
 
+class Before(NamedTuple):
+    """What was made before the study."""
+
+    config: dict  #: of the trial
+    trial: Part
+    solo: tuple[dict, Part] | None  #: the solo runs with their configuration
+    everything: list[Part]  #: these included
+    pairs: int  #: how many the study will have
+
+
 def _ended_by_refusals(part: Part) -> int:
     """How many requests ended because calls were refused (HTTP 429 or 529), those of discarded attempts included: as the room
     said, or for a solo run, of which it does not always say so, if the last call of the attempt was refused."""
@@ -176,13 +188,30 @@ def _hours(part: Part) -> float:
     return (sum(r["wall_s"] for r in part.rows) + calls) / 3600
 
 
-def go(study: Study, config: dict, trial: Part, solo: tuple[dict, Part] | None, everything: list[Part], blocks: int) -> str:
+def complete(study: Study, before: Before) -> bool:
+    """Whether the trial has all of its runs, in every condition of the study."""
+    config = before.config
+    return len(plan.usable(before.trial.rows)) == len(config["trial"]["pairs"]) * len(study.conditions) * config["repetitions"]
+
+
+def forecast(before: Before, repetitions: int) -> tuple[float, float]:
+    """Hours and dollars for what was made so far and the study, each block of which takes what one of the trial took."""
+    config, spent = before.config, costs.add_up([c for part in before.everything for c in part.calls])
+    of_this = replace(costs.add_up(before.trial.calls), highest=spent.highest)
+    share = before.pairs * repetitions / (len(config["trial"]["pairs"]) * config["repetitions"])
+    return sum(map(_hours, before.everything)) + share * _hours(before.trial), spent.at_most + share * of_this.at_most
+
+
+def repetitions_by_rule(study: Study, before: Before) -> int:
+    """The forecast alone decides."""
+    return study.repetitions if forecast(before, study.repetitions)[0] <= MOST_HOURS else 1
+
+
+def go(study: Study, before: Before, limit: float) -> str:
     """The list of the plan by which the authors decide: each criterion with its value, and nothing by condition.
-    ``config`` is the trial's; ``solo``: the configuration of the solo runs and their files; ``everything``: what was made
-    before the study, these included; ``blocks``: how many the study will have."""
-    of_trial, of_solo = config["trial"], solo[1] if solo else Part([], [], [])
-    done = plan.usable(trial.rows)
-    whole = len(done) == len(of_trial["pairs"]) * len(study.conditions) * config["repetitions"]
+    ``limit``: the ``spending_limit`` of the server file."""
+    config, trial, solo, _, pairs = before
+    of_solo, whole = solo[1] if solo else Part([], [], []), complete(study, before)
     runs, to_do = mixed.solo_runs(solo[0], of_solo.rows) if solo else ([], 1)
     times, ready = mixed.solo_times(runs), whole and not to_do
     table: list[tuple[str, str, str, bool | None]] = []
@@ -204,25 +233,26 @@ def go(study: Study, config: dict, trial: Part, solo: tuple[dict, Part] | None, 
         "held in every call", not strays and not unpinned, whole or strays + unpinned > 0)  # fmt: skip
     delay = plan.b_delay(times) if times else 0
     add("B's delay by the solo runs", f"{delay} s" if times else "none, as no run passed", f"at least {SHORTEST_DELAY_S} s", delay >= SHORTEST_DELAY_S, not to_do)
-    spent = costs.add_up([c for part in everything for c in part.calls])
-    of_this = replace(costs.add_up(trial.calls), highest=spent.highest)
-    share = blocks / (len(of_trial["pairs"]) * config["repetitions"])  # every block takes what one of the trial took
-    hours, cost = sum(map(_hours, everything)) + share * _hours(trial), spent.at_most + share * of_this.at_most
+    repetitions = repetitions_by_rule(study, before)
+    hours, cost = forecast(before, repetitions)
     add("forecast for everything, hours", f"{hours:.1f}" if ready else "-", f"at most {MOST_HOURS}", hours <= MOST_HOURS, ready)
-    add("forecast for everything, $", costs.dollars(cost, 2) if ready else "-", f"below {MOST_DOLLARS}", cost < MOST_DOLLARS, ready)
+    add("forecast for everything, $", costs.dollars(cost, 2) if ready else "-", f"below {limit:g}", cost < limit, ready)
 
     said = {True: "yes", False: "**no**", None: "not known yet"}
     lines = ["Can the study be made? The list of its plan, which looks at no time by condition:", ""]
     lines += [*_table(["criterion", "value", "threshold", "met"], [[*row[:3], said[row[3]]] for row in table]), ""]
     if ready:
-        lines += [f"The forecast: what was made so far, and {blocks} blocks that take what a block of the trial took, with its discarded attempts "
-                  "and the calls before it. A call whose cost is not known counts as the dearest one.", ""]  # fmt: skip
+        both = " and ".join(f"with {n} {h:.1f} hours and ${costs.dollars(d, 2)}" for n in (study.repetitions, 1) for h, d in [forecast(before, n)])
+        lines += [f"The forecast: what was made so far, and {pairs * repetitions} blocks that take what a block of the trial took, with its discarded attempts "
+                  f"and the calls before it. A call whose cost is not known counts as the dearest one. Repetitions: {both}. The plan has "
+                  f"{study.repetitions} if that takes at most {MOST_HOURS} hours, else one, so here it has {repetitions}: pairbench mixed questions "
+                  f"--study {study.name} --after-trial {config['trial']['name']} --repetitions {repetitions}", ""]  # fmt: skip
     if failed := [row[0] for row in table if row[3] is False]:
         lines.append(f"**{len(failed)} of {len(table)} do not hold, so the study is not made as it is:** {'; '.join(failed)}.")
     elif ready:
         lines.append("All hold.")
     if not whole:
-        lines.append(f"The trial is not complete: {len(done)} runs count, and it needs all {len(study.conditions)} conditions for each of its pairs.")
+        lines.append(f"The trial is not complete: {len(plan.usable(trial.rows))} runs count, and it needs all {len(study.conditions)} conditions for each of its pairs.")
     if to_do:
         lines.append("Solo runs are missing: run 'pairbench pilot --once' for them.")
     return "\n".join(lines) + "\n"

@@ -6,14 +6,13 @@ A condition is a name here; what it means for a room is in :func:`pairbench.mixe
 from __future__ import annotations
 
 from dataclasses import dataclass
-from itertools import permutations
 
 from pairbench import plan
 from pairbench.settings import PARALLEL, SERIAL, UsageError
 
 CHOICE = "choice"
 CONDITIONS = (SERIAL, PARALLEL, CHOICE)
-LATE, LOAD = "serial-late", "serial-load"
+LATE, LOAD, QUEUE = "serial-late", "serial-load", "queue"
 
 C_ANSWER, D_ANSWER, BOTH = "C's answer (code), s", "D's answer (progress), s", "A and B both finished, s"
 
@@ -53,8 +52,10 @@ class Study:
     #: ends because of too many calls (HTTP 429 or 529) is a result, and all usable pairs run, in an order drawn with the
     #: seed and with delays from solo runs.
     hosted: bool = False
-    #: If it ends early, this many complete blocks are needed for a test.
-    least_blocks: int = 0
+    #: If it ends early, this many pairs with a complete block are needed for a test.
+    least_pairs: int = 0
+    #: Seconds: the share of the questions that waited longer than each of these is told.
+    long_waits: tuple[int, ...] = (60, 120)
     #: The tasks of the probes that the study was designed after.
     probed: tuple[str, ...] = ()
 
@@ -103,17 +104,31 @@ MIXED = Study(
 DEEPSEEK = Study(
     name="deepseek",
     title="Two features and two questions in one room, with a hosted model",
-    conditions=(SERIAL, LATE, PARALLEL),
-    primary=(*MIXED.primary[:2], ("3. one turn or two, both features", BOTH, PARALLEL, SERIAL, LATER)),
-    described=((SERIAL, LATE), (PARALLEL, SERIAL)),
+    conditions=(SERIAL, LATE, PARALLEL, QUEUE),
+    primary=(
+        *MIXED.primary[:2],
+        ("3. one turn or two, both features", BOTH, PARALLEL, SERIAL, LATER),
+        ("4. joining or queueing, code question", C_ANSWER, SERIAL, QUEUE, SOONER),
+        ("5. joining or queueing, progress question", D_ANSWER, SERIAL, QUEUE, SOONER),
+    ),
+    described=((LATE, SERIAL), (PARALLEL, SERIAL), (QUEUE, SERIAL)),
     worded=(("the code question", C_ANSWER, PARALLEL, SERIAL, ""), ("the progress question", D_ANSWER, PARALLEL, SERIAL, "")),
-    against=(("answering early", SERIAL, LATE, (RIGHT, PASSED, LONGER)),),
+    against=(
+        ("answering early", SERIAL, LATE, (RIGHT, PASSED, LONGER)),
+        ("joining instead of waiting", SERIAL, QUEUE, (RIGHT, PASSED, LONGER)),
+    ),
     seed=20261230,
-    repetitions=1,
-    orders=tuple(permutations((SERIAL, LATE, PARALLEL))),
+    # A balanced Latin square: each one is once in every place and once right after every other one.
+    orders=(
+        (SERIAL, LATE, QUEUE, PARALLEL),
+        (LATE, PARALLEL, SERIAL, QUEUE),
+        (PARALLEL, QUEUE, LATE, SERIAL),
+        (QUEUE, SERIAL, PARALLEL, LATE),
+    ),
     by_task=True,
     hosted=True,
-    least_blocks=24,
+    least_pairs=24,
+    long_waits=(30, 60, 120),
 )
 
 STUDIES = {s.name: s for s in (MIXED, DEEPSEEK)}

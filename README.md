@@ -82,7 +82,9 @@ The harness itself talks to the model server, so the address is the one that wor
 
 `supports_grammar` says that the server can hold the model's output to a grammar (`guided_grammar`). Without this key
 the tool never uses one, even if the server could; write `false` if it cannot. `supports_thinking` says only that the
-model can think: the tool leaves it off unless `pilot` and `run` get `--tool-arg=--thinking=on`.
+model can think: the tool leaves it off unless `pilot` and `run` get `--tool-arg=--thinking=on`. It says so in every
+request (`chat_template_kwargs: {"enable_thinking": false}`), so a profile that turns reasoning on with `request_fields`
+should have `"supports_thinking": false`: then this field is not sent and does not say the opposite.
 
 ```sh
 M="--model-label my-model --model-profile profile.json"
@@ -171,8 +173,9 @@ pairbench summary --trial first --runs 46     # by condition, with the cost of 4
 With `--mock reference` in every command (`mixed questions` too) the same runs without the server and without a key: the
 scripted model answers in the form of OpenRouter, with the prices of one model on 2026-12-30. This shows whether the tool
 sends the pin. The results of a trial are in `work/trial-first/`, with a configuration that no other command accepts.
-`summary` also says whether a call had reasoning tokens although the profile turns reasoning off. It is only for trials,
-since a comparison tells nothing by condition before all its runs are done.
+`summary` also says whether a call had reasoning tokens although the profile turns reasoning off. With a profile that
+turns it on (`"reasoning": {"effort": "high"}`) the small calls may be all reasoning, without a word; they are whole all
+the same. It is only for trials, since a comparison tells nothing by condition before all its runs are done.
 
 ## Two features and two questions: `pairbench mixed`
 
@@ -205,10 +208,10 @@ of `results.jsonl` has these fields besides those below:
 
 | field | meaning |
 | --- | --- |
-| `asked.C`, `asked.D` | `answered_s`, `read_s`, `first_token_s` (from the question; empty if it never came); `right`: it names what it must, whatever else it names, as the code graded it; `strict`: and nothing wrong beside it, which decides nothing; `shared_answer`: it answers somebody else too; `own_turn`, `edits`, `shell_commands` of that turn; `seen_s`, `seen_with_calls_s` (C): when any text of the agent first named the file, from the question on |
+| `asked.C`, `asked.D` | `answered_s`, `read_s`, `first_token_s` (from the question; empty if it never came); `right`: it names what it must, whatever else it names, as the code graded it; `strict`: and nothing wrong beside it, which decides nothing; `shared_answer`: it answers somebody else too; `named_late_s`: so long before, the agent had given the same answer without naming anybody, which does not count as an answer (empty if not); `own_turn`, `edits`, `shell_commands` of that turn; `seen_s`, `seen_with_calls_s` (C): when any text of the agent first named the file, from the question on |
 | `join` | `choice` only: whether the room accepted it (`status`, `detail`), and whether that turn read it |
 | `off_s` | how much later (or earlier) than planned B, C and D came |
-| `early_speed`, `speed` | output tokens per second before B's request; of a call, the median |
+| `early_speed`, `speed` | output tokens per second before B's request; of a call, the median. By the tool's records; in the study with a hosted model by the harness's own (`calls.jsonl`), as the tool's time of writing leaves the reasoning out |
 | `call_overlap` | the share of the room's call time during which another call was open, one of the room or an extra one |
 | `load` | `serial-load` only: the extra calls and their tokens (not in `tokens`), how many failed, and the size `asked` of those that ended by themselves. Each call is in `raw/<run>/attempt-<n>/load.json` |
 | `early_answers` | whether the room asks for early answers, as it says itself; if that does not fit the condition, or it says nothing, the attempt does not count |
@@ -218,20 +221,23 @@ of `results.jsonl` has these fields besides those below:
 
 ### The study with a hosted model: `--study deepseek`
 
-The same people and questions in three conditions (`serial`, `serial-late`, `parallel`), once, with a model on a public
-service. The plan is [`study-deepseek/PLAN.md`](study-deepseek/PLAN.md); how the two studies differ is described in one
-place, `pairbench/studies.py`. It needs a server file with `provider` and `spending_limit` (see
+The same people and questions in four conditions (`serial`, `serial-late`, `parallel`, `queue`), twice, with a model on
+a public service. In `queue`, which is `serial` otherwise, nobody sends into a running turn: the driver holds a message
+back, first in, first out, until every earlier one is over, however it ended, and the room is idle. Times count from the
+moment somebody asks; the files that D's answer has to name, from the moment the room has the question. The plan is
+[`study-deepseek/PLAN.md`](study-deepseek/PLAN.md); how the two studies differ is described in one place,
+`pairbench/studies.py`. It needs a server file with `provider` and `spending_limit` (see
 [A hosted model](#a-hosted-model)).
 
 ```sh
 M="--model-label deepseek-v4.1-flash-1214 --model-profile profile.json --server server.json"
-# A trial, with pairs that the study does not have (a wrong --pair lists them), in all three conditions:
+# A trial, with pairs that the study does not have (a wrong --pair lists them), in all four conditions:
 pairbench mixed questions --study deepseek --trial first --pair pallets_jinja_task/task1465:3+6
 pairbench mixed run --study deepseek --trial first $M
 pairbench pilot --once $M                                  # each usable feature once, alone: they only set the delays
-pairbench summary --trial first                            # what it did and cost, and whether the study can be made
-# The study:
-pairbench mixed questions --study deepseek --earlier study/pairs.json    # freezes pairs, questions and delays
+pairbench summary --trial first --server server.json       # what it did and cost, and whether the study can be made
+# The study. This freezes pairs, questions, delays and the number of repetitions, which 'summary' tells:
+pairbench mixed questions --study deepseek --earlier study/pairs.json --after-trial first --repetitions 2
 pairbench mixed run --study deepseek $M
 pairbench mixed audit --study deepseek
 pairbench mixed report --study deepseek --audit work/deepseek/audit.json
@@ -240,9 +246,14 @@ pairbench mixed report --study deepseek --audit work/deepseek/audit.json
 All of it belongs into one work folder, or the spending limit cannot add it up; each part has a folder of its own there.
 
 - **`summary`** ends with the list of the plan by which the authors decide: each criterion with its value, its threshold
-  and whether it is met. The forecast covers what was made so far and as many blocks as there are usable pairs. The
-  limits are in `pairbench/hosted_report.py`; the $30 there is that of the plan, not what the server file says.
-- **All usable pairs,** each in the three conditions back to back (a block); the six orders take turns. The order of the
+  and whether it is met. The forecast covers what was made so far and two blocks for every usable pair, or one if two
+  would take more than 72 hours in all. It gives both. The dollars must stay below the `spending_limit` of the server file;
+  the other limits are in `pairbench/hosted_report.py`.
+- **The number of repetitions,** 2 or 1, is what that forecast gives. `mixed questions` wants it named, with the trial, and
+  refuses the other one. It is frozen there and cannot be changed after that: the file with the questions is never
+  overwritten, and `mixed run` takes no other number.
+- **All usable pairs,** each in the four conditions back to back (a block), first every pair once, then all again; four
+  orders take turns, in which each condition is once in every place and once right after every other one. The order of the
   pairs is drawn with the study's seed when the questions are made, and is in `config.json` (`pair_order`). `--earlier`
   names the pairs that get a second table.
 - **Before each block** the harness makes six calls of one size (3138 tokens in, 219 out, the medians of the recorded
@@ -261,8 +272,9 @@ All of it belongs into one work folder, or the spending limit cannot add it up; 
 - **Until all runs are done** the report has only sums over all calls: cost, tokens, refusals. The screen gives the number of
   runs left and no time per run: after the first run that would be the time of one known condition.
 - **If it has to end early,** `pairbench mixed report --study deepseek --ended "why"` writes the reason to `ended.json` and
-  reports on the blocks that are complete: with at least 24 the comparisons are tested on them, with fewer nothing is.
-  It refuses while another `pairbench` command uses the work folder, so stop that one first. After that
+  reports on the blocks that are complete: if they are of at least 24 pairs the comparisons are tested on them, with fewer
+  nothing is. A pair counts once, with the mean (of the logarithm of the ratio) over the complete blocks that it has, one
+  or two. It refuses while another `pairbench` command uses the work folder, so stop that one first. After that
   no run is added, a run that began later never counts, and every report says when and why the study was ended.
 
 ## What is fixed, and why
@@ -477,7 +489,7 @@ appended to. `work/*/raw/` keeps each attempt's patch, test output, room log and
 | `model_failures`, `model_failure_count` | calls that failed at the model server: the last 20, and how many |
 | `a_finished_s`, `both_finished_s` | seconds from A's request; empty if something did not finish |
 | `overlap`, `b_joined_a_turn` | B sent before A was finished; B's message was taken up by A's turn |
-| `people.A`, `people.B` | `sent_s`, `ended_s` (seconds after the common start), `named_s` (when an answer named the request), `turn`, `stop_reason`, `detail` |
+| `people.A`, `people.B` | `sent_s`, `ended_s` (seconds after the common start), `named_s` (when an answer named the request), `turn`, `stop_reason`, `detail`; in `queue` also `asked_s`, when the request was put into the queue (`sent_s`: when the room got it, empty if it never left) |
 | `merge` | `separate` only: `status`, `seconds` that git took, `passed_as_merged` (the pair without resolving) |
 | `resolution` | the further request to B's agent, like an entry of `people` |
 | `tokens` | as counted by the model server, over all calls of the room; `unreported` calls came without a count. `cost` in dollars, if the server states it. `abandoned`: calls that the tool ended; `http_429`: refused as too many (HTTP 429 or 529), `waited_s`: from such a refusal until the same turn called again. `written` / `writing_s` is the output speed: tokens and seconds from the first token to the end, over calls with at least 20 tokens and 0.2 s |

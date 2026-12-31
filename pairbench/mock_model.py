@@ -13,7 +13,8 @@ A step is ``{"op": {...}}`` (one tool call), ``{"answer": "..."}`` (this answer,
 answer). After its last step a request is answered with ``complete``.
 
 With ``"provider": "..."`` in the script the answers look like those of OpenRouter: they name this upstream provider,
-and their usage has a cost, by the prices of 2026-12-30 of the model of ``study-deepseek/PLAN.md``.
+and their usage has a cost, by the prices of 2026-12-30 of the model of ``study-deepseek/PLAN.md``. If such a request asks
+for ``reasoning``, the model thinks first (:data:`THOUGHTS` tokens), and with a small ``max_tokens`` it writes nothing else.
 
 **Telling turns apart.** All turns of a room share one conversation, so neither "the last request"
 nor "the number of tool results so far" says whose turn a model call belongs to. Two facts do:
@@ -44,6 +45,8 @@ OPEN_ITEMS = re.compile(r"^## Open Items.*?(?=^## |\Z)", re.M | re.S)
 EARLY = "close each one when it is ready"
 _REQUEST = re.compile(r"\[(u-\d+)\] \(([^)\n]+)\)[ \"]*([^\n]*)")
 MARK = "pairbench-step {name}/{index}."
+#: More than the small call before a run (16 tokens) and those before a block (219) may have in all.
+THOUGHTS = 300
 
 
 def text_of(message: dict) -> str:
@@ -88,6 +91,12 @@ def next_step(script: dict, messages: list[dict]) -> tuple[str, dict]:
 
 def is_summary(messages: list[dict]) -> bool:
     return any(k in text_of(messages[-1]) for k in ("Transcript to summarise", "Running summary of earlier"))
+
+
+def thinks(body: dict) -> bool:
+    """Whether the request turns reasoning on, in the form of OpenRouter."""
+    asked = body.get("reasoning")
+    return isinstance(asked, dict) and asked.get("enabled") is not False and asked.get("effort") != "none"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -135,9 +144,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             op = step.get("op") or {"action": "shell", "command": "true"}
             text = f"{thought}\n{json.dumps([op], ensure_ascii=False)}"
+        thoughts = min(THOUGHTS, body.get("max_tokens") or THOUGHTS) if self.script.get("provider") and thinks(body) else 0
+        end = "length" if thoughts and thoughts == body.get("max_tokens") else "stop"
+        text = "" if end == "length" else text
         usage: dict = {
             "prompt_tokens": sum(len(text_of(m)) for m in messages) // 4,
-            "completion_tokens": max(1, len(text) // 4),
+            "completion_tokens": max(1, thoughts + len(text) // 4),
         }
         who = {"model": self.script["model"]}
         if self.script.get("provider"):
@@ -149,28 +161,31 @@ class Handler(BaseHTTPRequestHandler):
                 "total_tokens": given + written, "cost": cost, "is_byok": False,
                 "prompt_tokens_details": {"cached_tokens": cached, "cache_write_tokens": 0},
                 "cost_details": {"upstream_inference_cost": cost},
-                "completion_tokens_details": {"reasoning_tokens": 0},
+                "completion_tokens_details": {"reasoning_tokens": thoughts},
             }  # fmt: skip
         try:
             if body.get("stream"):
-                self._stream(text, usage, who)
+                self._stream(text, usage, who, "Hm." if thoughts else "", end)
             else:
-                message = {"role": "assistant", "content": text}
-                choice = {"index": 0, "message": message, "finish_reason": "stop"}
+                message = {"role": "assistant", "content": text, **({"reasoning": "Hm."} if thoughts else {})}
+                choice = {"index": 0, "message": message, "finish_reason": end}
                 self._json({**who, "choices": [choice], "usage": usage})
         except (BrokenPipeError, ConnectionResetError):
             pass
 
-    def _stream(self, text: str, usage: dict, who: dict) -> None:
+    def _stream(self, text: str, usage: dict, who: dict, thought: str = "", end: str = "stop") -> None:
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
         half = len(text) // 2
-        for delta, reason, extra in (
+        deltas: list[tuple[dict, str | None, dict]] = [
             ({"role": "assistant", "content": text[:half]}, None, {}),
             ({"content": text[half:]}, None, {}),
-            ({}, "stop", {"usage": usage}),
-        ):
+            ({}, end, {"usage": usage}),
+        ]
+        if thought:
+            deltas.insert(0, ({"role": "assistant", "content": "", "reasoning": thought}, None, {}))
+        for delta, reason, extra in deltas:
             choice = {"index": 0, "delta": delta, "finish_reason": reason}
             chunk = {"id": "mock", "object": "chat.completion.chunk", **who}
             line = json.dumps({**chunk, "choices": [choice], **extra})

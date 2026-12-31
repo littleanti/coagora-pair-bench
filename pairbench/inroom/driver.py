@@ -272,13 +272,16 @@ class Watcher:
             wait = hold["unanswered"]
         return now - self.quiet_since >= wait
 
-    def cut(self, reason: str, t: float, detail: str, latest: dict[str, str] | None = None) -> None:
+    def cut(
+        self, reason: str, t: float, detail: str, latest: dict[str, str] | None = None, queued: list[str] | None = None
+    ) -> None:
         """The room is ended from outside: whatever is not over ends now, for this reason. What
         the room still reports while it stops changes nothing any more.
 
         ``latest``: how the latest model call of each person's turn failed at the server (see Relay; ``""``
         stands for turns that name nobody). A request that ends like this says nothing: the tool repeats
-        such a call for minutes, without a word in its events."""
+        such a call for minutes, without a word in its events. ``queued``: whose requests the room has never got, so
+        that no call was theirs."""
         latest = latest or {}
         running = {n for people in self._people.values() for n in people}
         if self.busy and not running:
@@ -289,6 +292,8 @@ class Watcher:
                 continue
             if name in self.named:
                 self._judge(name, FINISHED, t, "named")
+            elif name in (queued or ()):
+                self._judge(name, reason, t, "still in the queue")
             elif failure := self._latest(name, latest):
                 counts = self.refused is not None and failure.endswith(TOO_MANY)
                 self._judge(name, reason if counts else HARNESS_ERROR, t, f"model server: {failure}, still at the time limit")
@@ -488,7 +493,8 @@ class Person:
         self.room, self.grace, self.on_event = room, grace, on_event
         self.conn_id = ""
         self.conns: list[str] = []  # every one so far: the tool's records name a person by it
-        self.sent: float | None = None
+        self.asked: float | None = None  # with a queue: when the request was put into it
+        self.sent: float | None = None  # when the room had it
         self.drops = 0
         self.lost = ""
         self.joined = threading.Event()
@@ -671,7 +677,8 @@ class Session:
         deadline = self.start + limit_s
         while True:
             now = time.monotonic()
-            for item in [w for w in waiting if now >= w[0]]:
+            due = [w for w in waiting if now >= w[0]]
+            for item in self._next(due, now) if self.job.get("queue") else due:
                 waiting.remove(item)
                 self._send(item[1], item[2])
             self._look()
@@ -684,6 +691,15 @@ class Session:
                 return
             with self.changed:
                 self.changed.wait(0.1)
+
+    def _next(self, due: list[tuple[float, Person, str]], now: float) -> list[tuple[float, Person, str]]:
+        """What leaves a queue in front of the room, first in, first out: one request, when the room is idle and every one
+        that it was given is over, however it ended. The room knows nothing of the others."""
+        for _, person, _ in due:
+            person.asked = person.asked or now
+        with self.lock:
+            free = not self.watcher.busy and all(p.name in self.watcher.verdicts for p in self.people if p.sent is not None)
+        return sorted(due, key=lambda w: w[0])[:1] if free else []
 
     def _send(self, person: Person, text: str) -> None:
         """A request that is to go into somebody's open turn becomes an ordinary one if that turn is over."""
@@ -744,7 +760,8 @@ class Session:
             if lost:
                 raise HarnessError(f"lost connection to the room: {lost}")
             if now >= deadline:
-                self.watcher.cut(TIME_LIMIT, deadline, self._open_trays(), self._ask_relay("/latest"))
+                queued = [p.name for p in self.people if p.asked is not None and p.sent is None]
+                self.watcher.cut(TIME_LIMIT, deadline, self._open_trays(), self._ask_relay("/latest"), queued)
                 self.room.stop_all()  # at once: nobody gets more time than the others
                 rest = time.monotonic() + self.job["rest_s"]
                 while self.watcher.busy and self.room.alive() and time.monotonic() < rest:
@@ -804,6 +821,7 @@ class Session:
                 people[person.role] = {
                     "stop_reason": verdict["stop_reason"],
                     "detail": verdict["detail"],
+                    **({"asked_s": _since(self.start, person.asked)} if self.job.get("queue") else {}),
                     "sent_s": _since(self.start, person.sent),
                     "ended_s": _since(self.start, verdict["at"]),
                     "named_s": _since(self.start, named),

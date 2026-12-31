@@ -273,6 +273,8 @@ def test_a_trial_with_a_pinned_provider_and_what_it_cost(work, capsys, tool):
     assert call(work, *TRIAL, *hosted(work), "--condition", "serial") == 2
     assert call(work, *TRIAL, "--condition", "serial", "serial-load") == 2
     assert "name it again with --server" in capsys.readouterr().err
+    assert call(work, *TRIAL, *hosted(work), "--condition", "queue") == 2  # that of another study
+    assert "the conditions of this study are serial-late, serial, parallel, choice, serial-load" in capsys.readouterr().err
     assert call(work, *TRIAL[:-2], *hosted(work)) == call(work, *TRIAL[:-1], "other:1+2", *hosted(work)) == 2
     assert capsys.readouterr().err.count(f"each one of: {TASK}:1+2") == 2
     assert call(work, "run", "--pair", f"{TASK}:1+2", *hosted(work)) == 2  # without --trial it would be the study
@@ -375,8 +377,50 @@ def test_work_that_never_ends_and_a_room_that_falls_over_are_results(work, mock,
         assert row["asked"]["C"] == {
             "answered_s": None, "right": False, "strict": False, "shared_answer": False, "read_s": None,
             "first_token_s": None, "during_work": False, "own_turn": False, "edits": None, "shell_commands": None,
-            "seen_s": None, "seen_with_calls_s": None,
+            "seen_s": None, "seen_with_calls_s": None, "named_late_s": None,
         }  # fmt: skip
+
+
+def test_in_a_queue_every_message_waits_until_the_one_before_is_over(work):
+    work.b = 1.0  # A works until 3 s and B for 3 s more; C asks at 1.5 s and D at 2 s
+    row = alone(work, "queue")
+    assert row["harness_error"] == "" and row["passed"] and row["early_answers"] and work.scored == ["serial"], row
+    people = row["people"]
+    assert {p["stop_reason"] for p in people.values()} == {"finished"} and len({p["turn"] for p in people.values()}) == 4
+    for before, after in ("AB", "BC", "CD"):
+        assert 0 <= people[after]["sent_s"] - people[before]["ended_s"] < 0.5
+    assert [people[r]["asked_s"] - people["A"]["sent_s"] for r in "BCD"] == pytest.approx([1.0, 1.5, 2.0], abs=0.3)
+    assert set(row["off_s"]) == {*"BCD"} and max(map(abs, row["off_s"].values())) < 0.3
+    for role in "CD":
+        asked, waited = row["asked"][role], people[role]["sent_s"] - people[role]["asked_s"]
+        assert asked["answered_s"] == pytest.approx(people[role]["named_s"] - people[role]["asked_s"], abs=0.05)
+        assert 4 < waited < asked["read_s"] + 0.01 and asked["read_s"] <= asked["first_token_s"] <= asked["answered_s"] + 0.1 and asked["own_turn"] and asked["right"]
+    assert row["asked"]["C"]["during_work"] and row["asked"]["D"]["during_work"] and row["overlap"] and not row["b_joined_a_turn"]
+    assert row["both_finished_s"] == pytest.approx(people["B"]["ended_s"] - people["A"]["sent_s"], abs=0.01)
+    (path,) = (work.path / "alone").glob("raw/*/attempt-1/answers.json")
+    assert json.loads(path.read_text())["D"]["changed_when_sent"] == ["src/one.py", "src/two.py"]  # and nothing when D asked
+    # It differs from `serial` in one thing.
+    options = Settings(model_profile=PROFILE)
+    queue, serial = (mixed.make_job(options, "m", [("A", "x", 0)], [("C", "y", 1)], c) for c in ("queue", "serial"))
+    assert queue.pop("queue") is True and queue == serial
+
+
+@pytest.mark.parametrize("mock, reason, detail", [("hang", "time_limit", "still in the queue"), ("crash", "tool_error", "the room process ended")])
+def test_a_message_that_never_leaves_the_queue_is_a_result(work, mock, reason, detail):
+    work.b = 0.0
+    row = alone(work, "queue", mock=mock, limit=5.0)
+    assert row["harness_error"] == "" and not row["passed"], row
+    assert {p["stop_reason"] for p in row["people"].values()} == {reason}
+    b = row["people"]["B"]
+    assert b["asked_s"] is not None and b["sent_s"] is None and b["turn"] is None and b["detail"].startswith(detail) and row["overlap"]
+    if mock == "hang":
+        assert row["asked"]["C"] == {
+            "answered_s": None, "right": False, "strict": False, "shared_answer": False, "read_s": None, "first_token_s": None,
+            "during_work": True, "own_turn": False, "edits": None, "shell_commands": None, "seen_s": None, "seen_with_calls_s": None,
+            "named_late_s": None,
+        }  # fmt: skip
+        config = {**CONFIG, "options": {"time_limit_s": 5.0}, "delays_s": {"A": 0.0, "B": 0.0, "C": 0.5, "D": 1.0}}
+        assert [mixed_report.MEASURES[m](row, config) for m in (mixed_report.C_ANSWER, mixed_report.D_ANSWER, mixed_report.BOTH)] == [4.5, 4.0, 5.0]
 
 
 def test_the_load_lasts_from_the_second_request_until_both_features_are_finished(work):
@@ -492,6 +536,21 @@ def test_a_request_that_the_model_server_cut_off_is_no_result(reason, detail, cu
     assert mixed.was_cut_off({"stop_reason": reason, "detail": detail}) == cut
 
 
+def test_the_times_of_a_message_from_the_queue_count_from_the_moment_somebody_asked():
+    """C asks at 80.1 s, and the room has the question at 85.1 s."""
+    late = {"C": {"asked_s": 80.1, "sent_s": 85.1}}
+    row: dict = {}
+    assert mixed.describe_times(row, people(**late), TIMES) == [] and row["off_s"]["C"] == 0.0
+    (trouble,) = mixed.describe_times({}, people(C={"asked_s": 80.8, "sent_s": 85.1}), TIMES)
+    assert trouble == "C's request came 80.7 s after A's, not 80 s"
+    asked = judged(**late)["C"]
+    assert (asked["answered_s"], asked["read_s"], asked["first_token_s"]) == (9.9, 5.9, 7.0)
+    assert (asked["seen_s"], asked["seen_with_calls_s"]) == (5.9, 2.9)  # everybody sees what is said while the question waits
+    # A and B were done between the two.
+    done = {r: {"ended_s": 82.0} for r in "AB"}
+    assert judged(**late, **done)["C"]["during_work"] and not judged(C={"sent_s": 85.1}, **done)["C"]["during_work"]
+
+
 def step(at: float, turn: str = "t-2", **what) -> dict:
     return {"at_s": at, "turn": turn, **what}
 
@@ -523,7 +582,7 @@ def test_what_became_of_a_question():
     asked = judged()
     assert asked["C"] == {
         "answered_s": 9.9, "right": True, "strict": True, "shared_answer": False, "read_s": 0.9, "first_token_s": 2.0,
-        "during_work": True, "own_turn": True, "edits": 0, "shell_commands": 1, "seen_s": 5.9, "seen_with_calls_s": 2.9,
+        "during_work": True, "own_turn": True, "edits": 0, "shell_commands": 1, "seen_s": 5.9, "seen_with_calls_s": 2.9, "named_late_s": None,
     }  # fmt: skip
     # An answer that does not name the request is none; the turn of the question changed a file.
     assert asked["D"]["answered_s"] is None and not asked["D"]["right"] and asked["D"]["edits"] == 1
@@ -545,6 +604,18 @@ def test_one_answer_for_several_people():
     for role in "CD":
         assert (asked[role]["right"], asked[role]["strict"], asked[role]["shared_answer"]) == (True, False, True)
         assert not asked[role]["own_turn"] and asked[role]["edits"] is None
+
+
+def test_an_answer_that_named_nobody_at_first_is_timed_at_its_repeat_and_told():
+    text = "`src/other.py`"
+    named = step(90, "t-5", words="", final=text, answers=["cedar"])
+    first = step(87.2, "t-5", words="", final=text, answers=[])
+    asked = judged([first, step(88, "t-5", words="", final=text, answers=[]), named])["C"]
+    assert (asked["answered_s"], asked["named_late_s"]) == (9.9, 2.8)
+    for other in ({"turn": "t-2"}, {"final": "Done."}, {"answers": ["alder"]}):
+        assert judged([{**first, **other}, named])["C"]["named_late_s"] is None
+    assert judged([named, {**first, "at_s": 91}])["C"]["named_late_s"] is None
+    assert judged([first])["C"]["named_late_s"] is judged([first])["C"]["answered_s"] is None  # never an answer
 
 
 def test_the_first_answer_counts():
@@ -677,6 +748,20 @@ def test_the_phases_of_a_request_and_the_early_speed(tmp_path):
     assert collect.speed(found) == 50.0  # of 50, 30 and 450
     assert collect.model_calls(tmp_path / "nothing") == []
     assert collect.early_speed([], 38) is collect.speed([]) is collect.overlap([], []) is None
+
+
+def test_the_speed_of_a_model_that_reasons_is_taken_from_the_relay():
+    """12,090 tokens in 53.2 s, all but 2.8 s of them thoughts: to the tool that would be 4,300 tokens/s."""
+    def call(begun: float, **more) -> dict:
+        return {"key": ["deepseek", "t", 1, 2, "queue", 1], "attempt": 2, "kind": "room", "over": True, "begun": begun, "first_token_s": 1.0,
+                "seconds": 3.0, "output": 400, **more}  # fmt: skip
+
+    late = call(1010.0, seconds=54.2, output=12090)
+    others = [call(990.0, attempt=1), call(990.0, key=["deepseek", "t", 1, 2, "serial", 1]), call(990.0, kind="check"), {"kind": "block", "begun": 990.0}]
+    gone = [call(1001.0, over=False, seconds=None), call(1001.0, first_token_s=None), call(1001.0, output=None)]
+    found = collect.relayed([*others, call(1000.0), call(1004.0, output=500), late, *gone], call(0)["key"], 2)
+    assert [(c["begun"], c["ended"]) for c in found] == [(1000.0, 1003.0), (1004.0, 1007.0), (1010.0, 1064.2)]
+    assert collect.early_speed(found, 38) == 225.0 and collect.speed(found) == 227.256
 
 
 def test_the_share_of_the_call_time_that_overlaps():
@@ -1062,5 +1147,5 @@ def test_the_order_is_that_of_run():
     less = studies.MIXED.schedule(PAIRS, 2, False)
     assert len(less) == 7 * len(PAIRS) and "serial-load" not in {r[3] for r in less}
     assert len(studies.MIXED.schedule([("t", 1, n) for n in range(23)], 2, True)) == 184
-    for condition, parallel in (("serial", False), ("serial-late", False), ("serial-load", False), ("parallel", True), ("choice", True)):
+    for condition, parallel in (("serial", False), ("serial-late", False), ("serial-load", False), ("queue", False), ("parallel", True), ("choice", True)):
         assert mixed.make_job(Settings(model_profile=PROFILE), "m", [("B", "", 0)], [], condition)["parallel"] is parallel

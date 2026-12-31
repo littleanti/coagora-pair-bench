@@ -6,11 +6,11 @@ import math
 from collections.abc import Callable
 from statistics import fmean, mean, median
 
-from pairbench import hosted_report, plan, report, studies
+from pairbench import hosted_report, mixed, plan, report, studies
 from pairbench.audit import Answer
 from pairbench.settings import PARALLEL, SERIAL
 from pairbench.stats import RESAMPLES, Key, Values, hodges_lehmann, holm, interval_of, p_of, ratio_cell
-from pairbench.studies import BOTH, C_ANSWER, CHOICE, CONDITIONS, D_ANSWER, LATE, LOAD, Comparison, Study
+from pairbench.studies import BOTH, C_ANSWER, CHOICE, CONDITIONS, D_ANSWER, LATE, LOAD, QUEUE, Comparison, Study
 
 #: A run's early output speed may differ this much from the median of all runs that count (``study/analyse.py``).
 SPEED_TOLERANCE = 0.25
@@ -18,7 +18,6 @@ ALPHA = 0.05
 #: What counts against a way to work: the features take longer than without it by more than this, or without it the
 #: agent writes the right file, to whomever, less than so many seconds after the answer.
 CLEARLY_LONGER, ABOUT_AS_EARLY_S = 1.10, 10.0
-LONG_WAITS_S = (60, 120)
 
 Runs = dict[tuple[Key, str, int], dict]  # pair, condition, repetition -> row
 
@@ -27,7 +26,7 @@ Runs = dict[tuple[Key, str, int], dict]  # pair, condition, repetition -> row
 
 
 def asked(role: str, what: str) -> Callable[[dict, dict], float]:
-    """Seconds from sending. What never came counts as the longest: from sending until the time limit."""
+    """Seconds from asking. What never came counts as the longest: from asking until the time limit."""
 
     def seconds(row: dict, config: dict) -> float:
         value = row["asked"][role][what]
@@ -227,7 +226,9 @@ def described(runs: Runs, config: dict) -> list[str]:
         table.append([measure, *(f"{median(v):,.1f}" if v else "-" for v in middle),
                       *(ratio_cell(ratios(runs, config, measure, a, b), study) for a, b in compared)])  # fmt: skip
     head = ["median over runs", *study.conditions, *(f"{a} / {b}, over pairs [95 %]" for a, b in compared)]
-    return [*report._table(head, table), ""]
+    first = ["What sharing costs the one who was first is in the line \"A's answer\": from A's request to the answer that names it. In a "
+             "shared turn \"A finished\" is the end of that turn, which goes on for the others.", ""]  # fmt: skip
+    return [*report._table(head, table), "", *(first if study.hosted else [])]
 
 
 def long_waits(runs: Runs, config: dict) -> list[str]:
@@ -240,27 +241,33 @@ def long_waits(runs: Runs, config: dict) -> list[str]:
     study = studies.of(config)
     asked_ = [(c, q, row) for (_, c, _), row in runs.items() for q in "CD"]
     table = []
-    for condition in (c for c in (LATE, *CONDITIONS) if c in study.conditions):
+    for condition in (c for c in (LATE, *CONDITIONS, QUEUE) if c in study.conditions):
         waits = [asked(q, "answered_s")(row, config) for c, q, row in asked_ if c == condition]
-        over = (f"{sum(w > limit for w in waits) / len(waits):.0%}" if waits else "-" for limit in LONG_WAITS_S)
+        over = (f"{sum(w > limit for w in waits) / len(waits):.0%}" if waits else "-" for limit in study.long_waits)
         table.append([condition, len(waits), *far(waits), *over])
-    until_read, after = [], []
-    for c, q, row in asked_:
-        read, answered = row["asked"][q]["read_s"], row["asked"][q]["answered_s"]
-        if c == SERIAL and (read is not None or answered is None):
-            until_read.append(asked(q, "read_s")(row, config))
-            if read is not None:
-                after.append(asked(q, "answered_s")(row, config) - read)
-    parts = [[name, len(values), f"{median(values):,.1f}" if values else "-", *far(values)]
-             for name, values in (("sent until the model read it", until_read), ("read until answered", after))]  # fmt: skip
-    head = ["C and D together", "questions", "90th percentile, s", "longest, s", *(f"over {s:g} s" for s in LONG_WAITS_S)]
+
+    def parts(condition: str) -> list[str]:
+        """The two parts of a wait. In a queue the first one begins before the room has the message."""
+        until_read, after = [], []
+        for c, q, row in asked_:
+            read, answered = row["asked"][q]["read_s"], row["asked"][q]["answered_s"]
+            if c == condition and (read is not None or answered is None):
+                until_read.append(asked(q, "read_s")(row, config))
+                if read is not None:
+                    after.append(asked(q, "answered_s")(row, config) - read)
+        lines = [[name, len(values), f"{median(values):,.1f}" if values else "-", *far(values)]
+                 for name, values in ((f"{'asked' if condition == QUEUE else 'sent'} until the model read it", until_read), ("read until answered", after))]  # fmt: skip
+        return [*report._table([f"`{condition}`", "questions", "median, s", "90th percentile, s", "longest, s"], lines), ""]
+
+    head = ["C and D together", "questions", "90th percentile, s", "longest, s", *(f"over {s:g} s" for s in study.long_waits)]
     return [
         "### Long waits for an answer", "",
         "Looked at because the benefit of an own turn may lie in the rare long wait: a message that joins a turn waits for the "
-        "end of the running step. No verdict rests on this."
+        "end of the running step" + (", and one in a queue for the end of all work before it" if QUEUE in study.conditions else "")
+        + ". No verdict rests on this."
         + ("" if study.hosted else " The more questions, the longer the longest wait: "
            f"`{LATE}` is in the first repetition only."), "", *report._table(head, table), "",
-        *report._table([f"`{SERIAL}`", "questions", "median, s", "90th percentile, s", "longest, s"], parts), "",
+        *parts(SERIAL), *(parts(QUEUE) if QUEUE in study.conditions else []),
     ]  # fmt: skip
 
 
@@ -286,7 +293,9 @@ def counted(runs: Runs, read: bool, study: Study) -> list[str]:
         lines += [
             (f"{what} answer is also the answer to somebody else", lambda r, q=role: r["asked"][q]["shared_answer"]),
             (f"{what} question sent while A or B was not finished", lambda r, q=role: r["asked"][q]["during_work"]),
-            *([(f"{what} question met no running turn", lambda r, q=role: hosted_report.met_no_turn(r, q))] if study.hosted else []),
+            *([(f"{what} question met no running turn", lambda r, q=role: hosted_report.met_no_turn(r, q)),
+               (f"{what} answer had come before, word for word, but named nobody: timed at the repeat",
+                lambda r, q=role: r["asked"][q]["named_late_s"] is not None)] if study.hosted else []),
             (f"{what} question had a turn of its own", lambda r, q=role: r["asked"][q]["own_turn"]),
             ("... which edited a file", lambda r, q=role: r["asked"][q]["edits"]),
             ("... which ran shell commands (a person has to look)", lambda r, q=role: r["asked"][q]["shell_commands"]),
@@ -295,6 +304,8 @@ def counted(runs: Runs, read: bool, study: Study) -> list[str]:
         ("B sent before A was finished", lambda r: r["overlap"]),
         ("B's request was handled in A's turn", lambda r: r["b_joined_a_turn"]),
     ]  # fmt: skip
+    if QUEUE in study.conditions:
+        lines.append(("a message never left the queue", lambda r: any(mixed.asked_at(p) is not None and p["sent_s"] is None for p in r["people"].values())))
     if CHOICE in study.conditions:
         lines += [
             ("B's request into A's turn was accepted", lambda r: r["join"] and r["join"]["accepted"]),
@@ -405,12 +416,12 @@ def build(
     left, tested, end = sum(c != LOAD for c in missing), True, list[str]()
     if ended:
         kept = whole_blocks(study, done)
-        whole, blocks_ = len(kept) // len(COLUMNS), len(todo) // len(COLUMNS)
+        whole, blocks_, of = len(kept) // len(COLUMNS), len(todo) // len(COLUMNS), len({k[1:4] for k in kept})
         end = [f"**Ended{' early' if missing else ''},** on {ended['at']}: {ended['why']}. {whole} of {blocks_} blocks are complete.", ""]
         if missing:
-            tested = whole >= study.least_blocks
-            end[0] += (" By the rule of the plan "
-                       + ("the comparisons are tested on them; " if tested else f"they are only described, as a test takes at least {study.least_blocks}; ")
+            tested = of >= study.least_pairs
+            end[0] += (f" They are of {of} pairs, and each pair counts once, with the mean over its complete blocks. By the rule of the plan "
+                       + ("the comparisons are tested on them; " if tested else f"they are only described, as a test takes at least {study.least_pairs} pairs; ")
                        + f"{len(done) - len(kept)} runs of other blocks are left out.")  # fmt: skip
             done, left = kept, 0
         if len(before) < len(rows):
@@ -442,6 +453,8 @@ def build(
         "as it can.",
         f"- **serial-late**: the same without being asked to{'' if hosted else '; first repetition only'}.",
         "- **parallel**: everybody has a turn of their own.",
+        *(["- **queue**: as serial, but nobody sends into a running turn. A message waits outside the room, first in, first out, until every "
+           "earlier one is over. Its times count from the moment it was put into the queue."] if QUEUE in COLUMNS else []),
         *(["- **choice**: as parallel, but B sends the request into A's open turn."] if CHOICE in COLUMNS else []),
         *(["- **serial-load**: a diagnosis, no way to work: serial, while from B's request on the harness makes the model calls of a second turn. "
            "In the first repetition only, and in no comparison but its own."] if config["serial_load"] else []),

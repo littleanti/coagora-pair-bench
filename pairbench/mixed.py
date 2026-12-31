@@ -3,6 +3,8 @@
 ``serial`` and ``parallel`` are the rooms of ``pairbench run``. ``choice`` is the parallel room in which B sends the
 request into A's open turn, because both work on the same code, while everybody else has a turn of their own.
 ``serial-late`` is ``serial`` in which the tool does not ask the agent to answer each request as soon as it can.
+``queue`` is ``serial`` in which nobody sends into a running turn: a message waits outside the room until every earlier
+one is over, as several shared-session tools document.
 ``serial-load`` is a diagnosis and no way to work: ``serial`` while the harness, from B's request on, keeps the model
 server as busy as a second turn would.
 The plans with their reasons are ``study-mixed/PLAN.md`` and ``study-deepseek/PLAN.md``; how the two studies differ is in
@@ -18,11 +20,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import ClassVar
 
-from pairbench import clock, collect, containers, load, plan, questions, runner, settings, store
+from pairbench import clock, collect, containers, costs, load, plan, questions, runner, settings, store
 from pairbench.inroom.driver import FINISHED, TOOL_ERROR
 from pairbench.relay import Relay, RelayError
 from pairbench.settings import PARALLEL, REPO, SERIAL, Settings, UsageError
-from pairbench.studies import CHOICE, LATE, LOAD, MIXED, Study
+from pairbench.studies import CHOICE, LATE, LOAD, MIXED, QUEUE, Study
 from pairbench.upstream import Task
 
 #: The one difference between ``serial`` and ``serial-late``.
@@ -101,7 +103,7 @@ def make_job(
     asked: list[tuple[str, str, float]], condition: str,
 ) -> dict:  # fmt: skip
     """The job of :func:`pairbench.settings.make_job` with two more people, ``asked``: ``(role, question, delay)``."""
-    job = settings.make_job(options, label, requests, SERIAL if condition in (SERIAL, LATE, LOAD) else PARALLEL)
+    job = settings.make_job(options, label, requests, SERIAL if condition in (SERIAL, LATE, LOAD, QUEUE) else PARALLEL)
     if condition == LATE:
         job["room_cmd"] += LATE_OPTIONS
     job["people"] += [
@@ -109,6 +111,8 @@ def make_job(
     ]
     if condition == CHOICE:
         next(p for p in job["people"] if p["role"] == "B")["join"] = "A"
+    if condition == QUEUE:
+        job["queue"] = True
     return {**job, "record": True}
 
 
@@ -164,7 +168,7 @@ def fixed(frozen: dict, delays: dict[str, float], repetitions: int, with_load: b
 class MixedLab(runner.Lab):
     """One room with four people instead of the rooms of ``run``; everything else is done as there."""
 
-    SCORED_AS: ClassVar[dict[str, str]] = {CHOICE: PARALLEL, LATE: SERIAL, LOAD: SERIAL}
+    SCORED_AS: ClassVar[dict[str, str]] = {CHOICE: PARALLEL, LATE: SERIAL, LOAD: SERIAL, QUEUE: SERIAL}
     frozen: dict = field(default_factory=dict)  # the questions
     study: Study = MIXED
 
@@ -236,7 +240,10 @@ class MixedLab(runner.Lab):
         if row["harness_error"]:
             return
         kept = done.results[0]["record"]
-        calls = collect.model_calls(folder)
+        if self.study.hosted:
+            calls = collect.relayed(costs.calls(self.folder / "calls.jsonl"), row["key"], row["attempt"])
+        else:
+            calls = collect.model_calls(folder)
         row["early_speed"] = collect.early_speed(calls, self.config["delays_s"]["B"] - BEFORE_B_S)
         row["speed"], row["call_overlap"] = collect.speed(calls), collect.overlap(calls, extra)
         roles = {c: role for role, conns in kept["conns"].items() for c in conns}
@@ -290,26 +297,31 @@ def describe_load(calls: list[dict], expected: bool, real: bool = True) -> tuple
     return kept, ""
 
 
+def asked_at(person: dict) -> float | None:
+    """When somebody asked, in seconds after the common start. A request from a queue is ``sent`` to the room later."""
+    return person.get("asked_s", person["sent_s"])
+
+
 def describe_times(row: dict, people: dict[str, dict], delays: dict[str, float]) -> list[str]:
-    """When A and B were done, and whether everybody sent on time; what was wrong with that."""
+    """When A and B were done, and whether everybody asked on time; what was wrong with that."""
     a = people.get("A")
     if not a or a["sent_s"] is None:
         return []  # the room did not open or fell over at once, and has said so
     trouble = []
     row["off_s"] = {}
     for role in ("B", "C", "D"):
-        sent = people[role]["sent_s"]
-        if sent is not None:  # else the room ended before
-            row["off_s"][role] = off = round(sent - a["sent_s"] - delays[role], 3)
+        asked = asked_at(people[role])
+        if asked is not None:  # else the room ended before
+            row["off_s"][role] = off = round(asked - a["sent_s"] - delays[role], 3)
             if abs(off) > runner.DELAY_TOLERANCE_S:
-                trouble.append(f"{role}'s request came {sent - a['sent_s']:.1f} s after A's, not {delays[role]:g} s")
+                trouble.append(f"{role}'s request came {asked - a['sent_s']:.1f} s after A's, not {delays[role]:g} s")
     b = people["B"]
     row["b_off_s"] = row["off_s"].get("B", 0.0)
     row["merge"] = row["resolution"] = None
     both = a["stop_reason"] == b["stop_reason"] == FINISHED
     row["a_finished_s"] = round(a["ended_s"] - a["sent_s"], 3) if a["stop_reason"] == FINISHED else None
     row["both_finished_s"] = round(containers.last_end([a, b]) - a["sent_s"], 3) if both else None
-    row["overlap"] = b["sent_s"] is not None and b["sent_s"] < a["ended_s"]
+    row["overlap"] = (asked := asked_at(b)) is not None and asked < a["ended_s"]
     row["b_joined_a_turn"] = b["turn"] is not None and b["turn"] == a["turn"]
     return trouble
 
@@ -317,16 +329,21 @@ def describe_times(row: dict, people: dict[str, dict], delays: dict[str, float])
 def judge(
     people: dict[str, dict], kept: dict, phases: dict[str, dict], names: dict[str, str], question: dict, files: list[str]
 ) -> tuple[dict, dict]:
-    """What became of the two questions: ``(for the row, for a person who checks the grading)``."""
+    """What became of the two questions: ``(for the row, for a person who checks the grading)``. Times count from the
+    moment somebody asked; the files that D's answer has to name, from the moment the room had the question."""
     row, answers = {}, {}
     ends = [people[r]["ended_s"] for r in "AB"]
     for role in ("C", "D"):
         person, name, looks = people[role], names[role], kept["looks"].get(role, {})
         steps = kept["steps"]
-        sent = person["sent_s"]
+        asked, sent = asked_at(person), person["sent_s"]
+        queued = 0.0 if asked is None or sent is None else sent - asked
         answer = next((s for s in steps if name in s.get("answers", ())), None)
         now, then = (looks.get(when, {}).get("files", []) for when in ("answered", "sent"))
         text = answer["final"] if answer else ""
+        # The tool asks again if an answer names nobody, and the agent says the same with the names.
+        earlier = steps[: steps.index(answer)] if answer else []
+        before = next((s for s in earlier if answer and s["turn"] == answer["turn"] and s.get("final") == text and not s["answers"]), None)
         graded: dict = {"right": False, "strict": False}
         if answer and role == "C":
             graded = questions.grade_code(text, question["path"], {*files, *now})
@@ -337,21 +354,22 @@ def judge(
         commands = [s["input"] for s in mine if s.get("call") == "shell"]
         phase = phases.get(role, {})
         row[role] = {
-            "answered_s": round(answer["at_s"] - sent, 3) if answer else None,
+            "answered_s": round(answer["at_s"] - asked, 3) if answer else None,
             "right": graded["right"],
             "strict": graded["strict"],
             # The same words answer somebody else too, so they can name files for another reason.
             "shared_answer": answer is not None and len(set(answer["answers"])) > 1,
-            "read_s": phase.get("read_s"),
-            "first_token_s": phase.get("first_token_s"),
-            "during_work": sent is not None and any(sent < end for end in ends),
+            # By so many seconds ``answered_s`` is later than the same words, which named nobody.
+            "named_late_s": round(answer["at_s"] - before["at_s"], 3) if answer and before else None,
+            **{k: None if phase.get(k) is None else round(queued + phase[k], 3) for k in ("read_s", "first_token_s")},
+            "during_work": asked is not None and any(asked < end for end in ends),
             "own_turn": own,
             # None: there is no turn that belongs to the question alone.
             "edits": sum(s.get("done") in _EDITORS and s["ok"] for s in mine) if own else None,
             "shell_commands": len(commands) if own else None,
         }
         if role == "C":
-            row[role] |= first_seen(steps, question["path"], files, sent)
+            row[role] |= first_seen(steps, question["path"], files, asked)
         answers[role] = {
             "question": questions.CODE.format(**question) if role == "C" else questions.PROGRESS,
             "answer": text, "answers": answer["answers"] if answer else [], "graded": graded,
@@ -361,14 +379,14 @@ def judge(
     return row, answers
 
 
-def first_seen(steps: list[dict], path: str, files: list[str], sent: float | None) -> dict:
-    """The first words of the agent in the room, from the moment the question was sent, that name the file, whoever
+def first_seen(steps: list[dict], path: str, files: list[str], asked: float | None) -> dict:
+    """The first words of the agent in the room, from the moment somebody asked, that name the file, whoever
     they are for, and even if the agent had not read the question yet; and the first words or tool call. The output of
     tools is not the agent's text."""
     seen = {}
-    steps = [s for s in steps if sent is not None and s["at_s"] >= sent]
+    steps = [s for s in steps if asked is not None and s["at_s"] >= asked]
     for field_, parts in (("seen_s", ("words", "final")), ("seen_with_calls_s", ("words", "final", "input"))):
         texts = ((s["at_s"], "\n".join(s.get(p, "") for p in parts)) for s in steps)
         at = next((t for t, text in texts if path in questions.named_files(text, files)), None)
-        seen[field_] = None if at is None or sent is None else round(at - sent, 3)
+        seen[field_] = None if at is None or asked is None else round(at - asked, 3)
     return seen

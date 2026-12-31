@@ -79,6 +79,17 @@ def model_calls(folder: Path) -> list[dict]:
     return calls
 
 
+def relayed(calls: list[dict], key: list, attempt: int) -> list[dict]:
+    """The same as :func:`model_calls`, from what the relay wrote down (``calls.jsonl``). To the tool the first token of a
+    call is the first one after the thoughts, while the thoughts are among the output tokens; the relay's first token is
+    the first thought. So only the relay tells the speed of a model that reasons."""
+    return [
+        {"begun": c["begun"], "ended": c["begun"] + c["seconds"], "output": c["output"], "writing_s": c["seconds"] - c["first_token_s"]}
+        for c in calls
+        if (c.get("key"), c.get("attempt"), c["kind"]) == (key, attempt, "room") and c["over"] and c["output"] and c["first_token_s"] is not None
+    ]
+
+
 # The next three follow ``study/analyse.py``.
 
 

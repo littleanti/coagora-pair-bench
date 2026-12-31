@@ -170,6 +170,51 @@ def test_time_limit_ends_what_is_running_and_what_stops_later_changes_nothing():
     assert reasons(w) == {"alder": ("finished", 3.0), "birch": ("time_limit", 50.0)}
 
 
+def in_a_queue(tmp_path) -> Session:
+    """Three people whose requests are all due; the watcher is fed by hand."""
+    session = Session({**job_for(tmp_path, []), "queue": True}, 0)
+    session.people = [SimpleNamespace(name=n, asked=None, sent=None) for n in ("alder", "birch", "cedar")]  # type: ignore[misc]
+    session.watcher.expect([p.name for p in session.people])
+    return session
+
+
+@pytest.mark.parametrize(
+    "ends",
+    [(final("alder"),), (FAILED,), (STEPS,), (), (("jobs", {"count": 1}),)],
+    ids=["answered", "failed", "out of steps", "without an answer", "waiting for background work"],
+)
+def test_a_queue_hands_over_the_next_request_when_the_one_before_is_over_however_it_ended(tmp_path, ends):
+    session = in_a_queue(tmp_path)
+    (a, b, c), watcher = session.people, session.watcher
+    due: list = [(3.0, c, "c"), (1.0, a, "a"), (2.0, b, "b")]
+    assert session._next(due[1:], 2.5) == [due[1]] and (a.asked, b.asked, c.asked) == (2.5, 2.5, None)
+    a.sent = 2.6
+    due = [due[0], due[2]]
+    assert session._next(due, 3.0) == []  # the room has not begun yet, which is no rest
+    feed(watcher, BUSY, A_IN)
+    assert session._next(due, 4.0) == []
+    feed(watcher, *(("other", {}),) * 2, *ends)
+    assert session._next(due, 5.0) == [] and not watcher.over(5.0, HOLD)
+    watcher.feed("worker_state", json.dumps({"busy": False}), 6.0)
+    assert "alder" in watcher.verdicts
+    watcher.busy = True  # the tool works on after an answer, say with the result of background work
+    assert session._next(due, 6.0) == []
+    watcher.busy = False
+    assert session._next(due, 6.0) == [due[1]]  # who asked first, not who is first in the list
+    b.sent = 6.1
+    assert session._next(due[:1], 7.0) == [] and not watcher.over(1000.0, HOLD)
+    assert (a.asked, b.asked, c.asked) == (2.5, 2.5, 3.0)  # the moment does not change
+
+
+def test_a_request_in_the_queue_is_not_lost_with_the_call_that_fails_at_the_time_limit():
+    watcher = Watcher(["alder", "birch"], False, lambda since: "", dict)
+    feed(watcher, BUSY, A_IN)
+    watcher.cut("time_limit", 9.0, "", {"": "HTTP 503"}, ["birch"])
+    assert {n: (v["stop_reason"], v["detail"]) for n, v in watcher.verdicts.items()} == {
+        "alder": ("harness_error", "model server: HTTP 503, still at the time limit"), "birch": ("time_limit", "still in the queue"),
+    }  # fmt: skip
+
+
 def test_further_request_is_watched_on_its_own():
     w = Watcher(["birch"], parallel=False)
     feed(w, BUSY, B_IN, final("birch"), IDLE)
