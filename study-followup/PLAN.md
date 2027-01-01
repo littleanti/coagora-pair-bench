@@ -1,7 +1,7 @@
 # Plan: is it the instruction, and does it hold with another company's model?
 
-**State of 2027-01-01: a draft, not frozen.** No run of this study has been made, no trial and no solo run either. It is
-frozen in two steps:
+**State of 2027-01-02: step 1 is done.** The design of both parts and the questions and delays of part A are frozen by the commit that
+writes this line, before any counted run; part A's trial is [below](#record). The plan is frozen in two steps:
 
 1. **The design of both parts,** with the pairs, questions and delays of part A (`questions-deepseek.json`), by one commit before the
    first counted run of part A. After that only dated additions, marked as such, are made.
@@ -240,3 +240,11 @@ pairbench mixed report --work $W --study followup-luna --audit audit-luna.json -
 ```
 
 A part that is not made: `pairbench mixed report --work $W --study NAME --ended "the reason"`. No run is added to it after that.
+
+## Record
+
+- **2027-01-02, part A's trial, and step 1.** Six runs, two in each condition, and all six count. No call was refused, all 287 answers came from the pinned
+  provider, and every room worked with early answers as its condition says. Forecast: 33.6 hours for part A, as the trial's pairs are among the longest (by the main
+  study's times about 20), and $19.94 for everything, with part B's $16 counted in full. So all criteria that can be looked at now are met.
+  The sixth run was begun three times: twice the harness was ended from outside, once as the session that had started it was closed and once at an
+  author's request. Unfinished runs leave no result; the calls they made are in the costs.
