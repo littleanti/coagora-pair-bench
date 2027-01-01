@@ -225,7 +225,8 @@ The same people and questions in four conditions (`serial`, `serial-late`, `para
 a public service. In `queue`, which is `serial` otherwise, nobody sends into a running turn: the driver holds a message
 back, first in, first out, until every earlier one is over, however it ended, and the room is idle. Times count from the
 moment somebody asks; the files that D's answer has to name, from the moment the room has the question. The plan is
-[`study-deepseek/PLAN.md`](study-deepseek/PLAN.md); how the two studies differ is described in one place,
+[`study-deepseek/PLAN.md`](study-deepseek/PLAN.md), and the results with all data are in
+[`study-deepseek/README.md`](study-deepseek/README.md); how the two studies differ is described in one place,
 `pairbench/studies.py`. It needs a server file with `provider` and `spending_limit` (see
 [A hosted model](#a-hosted-model)).
 

@@ -1,0 +1,409 @@
+{
+ "block_calls": {
+  "at_once": [
+   1,
+   2,
+   3
+  ],
+  "input": 3138,
+  "output": 219
+ },
+ "conditions": [
+  "serial",
+  "serial-late",
+  "parallel",
+  "queue"
+ ],
+ "cooperbench": "5dc92519f5970f441063af6370fd46c52fc7cb6f",
+ "delays_s": {
+  "A": 0.0,
+  "B": 30.0,
+  "C": 60.0,
+  "D": 90.0
+ },
+ "mock": "",
+ "model": "deepseek-v4.1-flash-1214",
+ "names": {
+  "A": "alder",
+  "B": "birch",
+  "C": "cedar",
+  "D": "dogwood"
+ },
+ "options": {
+  "answer_delay_s": 2.0,
+  "confirm_answer": "approve",
+  "cpus": 4.0,
+  "eval_timeout_s": 1800,
+  "largest_ignored_mb": 1024,
+  "memory": "4g",
+  "model_profile": {
+   "context_window": 1048576,
+   "dialect": "json_fc",
+   "max_output_tokens": 262144,
+   "provider": "openai",
+   "request_fields": {
+    "provider": {
+     "allow_fallbacks": false,
+     "only": [
+      "baidu"
+     ]
+    },
+    "reasoning": {
+     "effort": "high"
+    }
+   },
+   "supports_grammar": false,
+   "supports_thinking": false,
+   "supports_vision": false
+  },
+  "names": {
+   "A": "alder",
+   "B": "birch"
+  },
+  "question_answer": "Please use your own judgement and go on. I have nothing to add to my request.",
+  "request": "Please implement the feature described below in this repository.\n\n{feature}",
+  "resolve": "Another change to this repository was just merged into this working copy with git, and the merge stopped with conflicts. Please resolve all conflicts so that both features are kept: the one you implemented and the one from the other change. Leave the result in the working copy.",
+  "step_limit": 0,
+  "time_limit_s": 3600.0,
+  "tool_args": []
+ },
+ "orders": [
+  [
+   "serial",
+   "serial-late",
+   "queue",
+   "parallel"
+  ],
+  [
+   "serial-late",
+   "parallel",
+   "serial",
+   "queue"
+  ],
+  [
+   "parallel",
+   "queue",
+   "serial-late",
+   "serial"
+  ],
+  [
+   "queue",
+   "serial",
+   "parallel",
+   "serial-late"
+  ]
+ ],
+ "pair_list": "528a11c17ff0e4022ef63fa07e5ac48a0c79cf966bd45bc2aa68ee8a901c420d",
+ "pair_order": [
+  [
+   "pallets_click_task/task2800",
+   2,
+   7
+  ],
+  [
+   "pallets_jinja_task/task1465",
+   2,
+   3
+  ],
+  [
+   "pallets_click_task/task2068",
+   6,
+   7
+  ],
+  [
+   "pillow_task/task68",
+   1,
+   5
+  ],
+  [
+   "pallets_jinja_task/task1559",
+   1,
+   8
+  ],
+  [
+   "pallets_jinja_task/task1621",
+   6,
+   7
+  ],
+  [
+   "huggingface_datasets_task/task6252",
+   4,
+   6
+  ],
+  [
+   "pillow_task/task290",
+   2,
+   3
+  ],
+  [
+   "dspy_task/task8394",
+   3,
+   5
+  ],
+  [
+   "pallets_click_task/task2068",
+   2,
+   10
+  ],
+  [
+   "pillow_task/task290",
+   4,
+   5
+  ],
+  [
+   "pillow_task/task25",
+   1,
+   5
+  ],
+  [
+   "pallets_jinja_task/task1559",
+   4,
+   10
+  ],
+  [
+   "pallets_click_task/task2956",
+   1,
+   8
+  ],
+  [
+   "pallets_click_task/task2068",
+   7,
+   10
+  ],
+  [
+   "pallets_click_task/task2068",
+   5,
+   7
+  ],
+  [
+   "pallets_jinja_task/task1621",
+   4,
+   5
+  ],
+  [
+   "pallets_click_task/task2800",
+   6,
+   7
+  ],
+  [
+   "pallets_click_task/task2068",
+   5,
+   11
+  ],
+  [
+   "pallets_jinja_task/task1621",
+   1,
+   6
+  ],
+  [
+   "pallets_jinja_task/task1559",
+   6,
+   9
+  ],
+  [
+   "pallets_jinja_task/task1621",
+   3,
+   5
+  ],
+  [
+   "pillow_task/task25",
+   2,
+   3
+  ],
+  [
+   "huggingface_datasets_task/task3997",
+   2,
+   4
+  ],
+  [
+   "samuelcolvin_dirty_equals_task/task43",
+   2,
+   3
+  ],
+  [
+   "pillow_task/task290",
+   3,
+   5
+  ],
+  [
+   "dottxt_ai_outlines_task/task1655",
+   6,
+   7
+  ],
+  [
+   "pallets_jinja_task/task1621",
+   2,
+   9
+  ],
+  [
+   "pallets_jinja_task/task1621",
+   4,
+   10
+  ],
+  [
+   "dspy_task/task8394",
+   3,
+   4
+  ],
+  [
+   "pallets_jinja_task/task1465",
+   2,
+   6
+  ],
+  [
+   "pallets_jinja_task/task1559",
+   4,
+   8
+  ],
+  [
+   "dottxt_ai_outlines_task/task1655",
+   7,
+   10
+  ],
+  [
+   "samuelcolvin_dirty_equals_task/task43",
+   3,
+   7
+  ],
+  [
+   "go_chi_task/task26",
+   1,
+   2
+  ]
+ ],
+ "questions": "997b70b6a22f94ca0f35d246ef4ec7e1f9364dfbceed7fdc0c469cfa6323d3a2",
+ "repetitions": 2,
+ "serial_load": null,
+ "server": {
+  "base_url": "https://openrouter.ai/api/v1",
+  "key_variable": "OPENROUTER_API_KEY",
+  "model": "deepseek/deepseek-v4.1-flash-1214",
+  "provider": "baidu"
+ },
+ "study": "deepseek",
+ "tool": {
+  "packages": {
+   "glibc": [
+    "agent_cli-10.189.0+pt.39",
+    "annotated_doc-0.0.7",
+    "annotated_types-0.8.0",
+    "anyio-4.16.0",
+    "attrs-26.1.0",
+    "certifi-2026.11.20",
+    "cffi-2.1.1",
+    "charset_normalizer-3.5.3",
+    "click-8.5.1",
+    "cryptography-51.0.1",
+    "fastapi-0.168.4",
+    "h11-0.16.0",
+    "httpcore2-2.18.1",
+    "httptools-0.9.0",
+    "httpx2-2.18.1",
+    "idna-3.22",
+    "jsonschema-4.26.0",
+    "jsonschema_specifications-2025.9.1",
+    "markdown_it_py-4.4.0",
+    "mcp-2.4.0",
+    "mcp_types-2.4.0",
+    "mdurl-0.1.2",
+    "opentelemetry_api-1.46.2",
+    "pycparser-3.12",
+    "pydantic-2.14.4",
+    "pydantic_core-2.50.5",
+    "pygments-2.21.0",
+    "pyjwt-2.15.1",
+    "pysqlite3_binary-0.5.4.post2",
+    "python_dotenv-1.2.4",
+    "python_multipart-0.0.37",
+    "pyyaml-6.0.5",
+    "referencing-0.37.0",
+    "requests-2.34.2",
+    "rich-15.0.0",
+    "rpds_py-2026.9.1",
+    "shellingham-1.5.4",
+    "sse_starlette-4.0.1",
+    "starlette-1.11.2",
+    "tree_sitter-0.27.0",
+    "tree_sitter_c-0.24.2",
+    "tree_sitter_cpp-0.23.4",
+    "tree_sitter_go-0.25.0",
+    "tree_sitter_java-0.23.5",
+    "tree_sitter_javascript-0.25.0",
+    "tree_sitter_markdown-0.5.4",
+    "tree_sitter_python-0.25.0",
+    "tree_sitter_rust-0.24.2",
+    "tree_sitter_typescript-0.23.2",
+    "truststore-0.10.5",
+    "typer-0.29.5",
+    "typing_extensions-4.16.0",
+    "typing_inspection-0.4.5",
+    "urllib3-2.8.1",
+    "uvicorn-0.58.0",
+    "uvloop-0.24.0",
+    "watchfiles-1.3.0",
+    "websockets-17.4"
+   ],
+   "musl": [
+    "agent_cli-10.189.0+pt.39",
+    "annotated_doc-0.0.7",
+    "annotated_types-0.8.0",
+    "anyio-4.16.0",
+    "attrs-26.1.0",
+    "certifi-2026.11.20",
+    "cffi-2.1.1",
+    "charset_normalizer-3.5.3",
+    "click-8.5.1",
+    "cryptography-51.0.1",
+    "fastapi-0.168.4",
+    "h11-0.16.0",
+    "httpcore2-2.18.1",
+    "httptools-0.9.0",
+    "httpx2-2.18.1",
+    "idna-3.22",
+    "jsonschema-4.26.0",
+    "jsonschema_specifications-2025.9.1",
+    "markdown_it_py-4.4.0",
+    "mcp-2.4.0",
+    "mcp_types-2.4.0",
+    "mdurl-0.1.2",
+    "opentelemetry_api-1.46.2",
+    "pycparser-3.12",
+    "pydantic-2.14.4",
+    "pydantic_core-2.50.5",
+    "pygments-2.21.0",
+    "pyjwt-2.15.1",
+    "python_dotenv-1.2.4",
+    "python_multipart-0.0.37",
+    "pyyaml-6.0.5",
+    "referencing-0.37.0",
+    "requests-2.34.2",
+    "rich-15.0.0",
+    "rpds_py-2026.9.1",
+    "shellingham-1.5.4",
+    "sse_starlette-4.0.1",
+    "starlette-1.11.2",
+    "tree_sitter-0.27.0",
+    "tree_sitter_c-0.24.2",
+    "tree_sitter_cpp-0.23.4",
+    "tree_sitter_go-0.25.0",
+    "tree_sitter_java-0.23.5",
+    "tree_sitter_javascript-0.25.0",
+    "tree_sitter_markdown-0.5.4",
+    "tree_sitter_python-0.25.0",
+    "tree_sitter_rust-0.24.2",
+    "tree_sitter_typescript-0.23.2",
+    "truststore-0.10.5",
+    "typer-0.29.5",
+    "typing_extensions-4.16.0",
+    "typing_inspection-0.4.5",
+    "urllib3-2.8.1",
+    "uvicorn-0.58.0",
+    "uvloop-0.24.0",
+    "watchfiles-1.3.0",
+    "websockets-17.4"
+   ]
+  },
+  "version": "10.189.0+pt.39",
+  "wheel_sha256": "54bcffe0a50c9c42c974921e0bea05f5219e48910cd7f29a7e3246906aa57dcd"
+ }
+}
