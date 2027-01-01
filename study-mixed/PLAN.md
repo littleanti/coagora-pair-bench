@@ -251,3 +251,7 @@ differs from run to run, so the right answer does too. `serial-load` leaves out 
   made. The runs had been stopped before the look described above. What is reported are the nine pairs that have all five
   conditions, one run each, with the tests and corrections of this plan. A later study would use another model and would
   start anew, not go on with these runs.
+- **2027-01-02, no report is published.** The entry above announced a report on nine pairs. The authors have decided against it, and they
+  had seen the results of these pairs by then. One run per condition on nine pairs, on a shared server whose load we could not control, and
+  after a look before the end, is too little to answer the questions of this plan. H1 is asked again, with all 35 pairs and another
+  model, in [`study-deepseek`](../study-deepseek/README.md). The paper says that this study was begun and ended, and draws nothing from it.
