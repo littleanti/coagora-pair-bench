@@ -12,7 +12,7 @@ from pairbench.settings import PARALLEL, SERIAL, UsageError
 
 CHOICE = "choice"
 CONDITIONS = (SERIAL, PARALLEL, CHOICE)
-LATE, LOAD, QUEUE = "serial-late", "serial-load", "queue"
+LATE, LOAD, QUEUE, PLAIN = "serial-late", "serial-load", "queue", "serial-plain"
 
 C_ANSWER, D_ANSWER, BOTH = "C's answer (code), s", "D's answer (progress), s", "A and B both finished, s"
 
@@ -61,6 +61,17 @@ class Study:
     long_waits: tuple[int, ...] = (60, 120)
     #: The tasks of the probes: their pairs are left out of a second look.
     probed: tuple[str, ...] = ()
+    #: Pairs, questions and delays are those of an earlier study, so there are no solo runs.
+    same_questions: bool = False
+    #: The other studies of the same plan: the primary comparisons of all are corrected together, and none is reported on
+    #: before all are over.
+    together: tuple[str, ...] = ()
+    #: If the forecast says more hours for everything (default: :data:`pairbench.hosted_report.MOST_HOURS`), or more dollars
+    #: for the whole of this study, its questions are not frozen, and the authors decide anew.
+    most_hours: int | None = None
+    most_dollars: int | None = None
+    #: A primary comparison shows no relevant difference only if all of its interval lies between 1 / this and this.
+    relevant: float | None = None
 
     def schedule(self, pairs: list[plan.Pair], repetitions: int, with_load: bool = False) -> list[tuple]:
         """``(task, a, b, condition, repetition)`` in the order of running: one repetition is one pass over all pairs."""
@@ -135,7 +146,69 @@ DEEPSEEK = Study(
     probed=PROBED,
 )
 
-STUDIES = {s.name: s for s in (MIXED, DEEPSEEK)}
+#: ``study-followup/PLAN.md``, part A: is it the instruction that brings the early answer?
+FOLLOWUP_A = Study(
+    name="followup-deepseek",
+    title="Early answers with and without the instruction (follow-up, part A)",
+    conditions=(SERIAL, LATE, PLAIN),
+    primary=(
+        ("A1. the instruction, code question", C_ANSWER, SERIAL, PLAIN, SOONER),
+        ("A2. the instruction, progress question", D_ANSWER, SERIAL, PLAIN, SOONER),
+    ),
+    described=((SERIAL, PLAIN), (SERIAL, LATE), (PLAIN, LATE)),
+    against=(("the instruction", SERIAL, PLAIN, (RIGHT, PASSED, LONGER)), ("answering early", SERIAL, LATE, (RIGHT, PASSED, LONGER))),
+    seed=20270101,
+    # All six. Three conditions need two squares until each one is as often right after every other one.
+    orders=(
+        (SERIAL, LATE, PLAIN),
+        (LATE, PLAIN, SERIAL),
+        (PLAIN, SERIAL, LATE),
+        (PLAIN, LATE, SERIAL),
+        (LATE, SERIAL, PLAIN),
+        (SERIAL, PLAIN, LATE),
+    ),
+    by_task=True,
+    hosted=True,
+    least_pairs=24,
+    long_waits=(30, 60, 120),
+    probed=PROBED,
+    same_questions=True,
+    together=("followup-luna",),
+    most_hours=60,
+    relevant=2,
+)
+
+#: The same plan, part B: does it go the same way with a model of another company?
+FOLLOWUP_B = Study(
+    name="followup-luna",
+    title="Two features and two questions in one room, with another company's model (follow-up, part B)",
+    conditions=(SERIAL, LATE, PLAIN, PARALLEL),
+    primary=(
+        ("B1. answering early, code question", C_ANSWER, SERIAL, LATE, SOONER),
+        ("B2. answering early, progress question", D_ANSWER, SERIAL, LATE, SOONER),
+    ),
+    described=((SERIAL, LATE), (SERIAL, PLAIN), (PLAIN, LATE), (PARALLEL, SERIAL), (PARALLEL, LATE)),
+    against=(("answering early", SERIAL, LATE, (RIGHT, PASSED, LONGER)),),
+    seed=20270102,
+    repetitions=1,
+    # As in the main study: each one is once in every place and once right after every other one.
+    orders=(
+        (SERIAL, LATE, PLAIN, PARALLEL),
+        (LATE, PARALLEL, SERIAL, PLAIN),
+        (PARALLEL, PLAIN, LATE, SERIAL),
+        (PLAIN, SERIAL, PARALLEL, LATE),
+    ),
+    by_task=True,
+    hosted=True,
+    least_pairs=24,
+    long_waits=(30, 60, 120),
+    probed=PROBED,
+    together=("followup-deepseek",),
+    most_hours=60,
+    most_dollars=16,
+)
+
+STUDIES = {s.name: s for s in (MIXED, DEEPSEEK, FOLLOWUP_A, FOLLOWUP_B)}
 
 
 def of(config: dict) -> Study:

@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from statistics import fmean, mean, median
+from typing import NamedTuple
 
 from pairbench import hosted_report, mixed, plan, report, studies
 from pairbench.audit import Answer
 from pairbench.settings import PARALLEL, SERIAL
 from pairbench.stats import RESAMPLES, Key, Values, hodges_lehmann, holm, interval_of, p_of, ratio_cell
-from pairbench.studies import BOTH, C_ANSWER, CHOICE, CONDITIONS, D_ANSWER, LATE, LOAD, QUEUE, Comparison, Study
+from pairbench.studies import BOTH, C_ANSWER, CHOICE, CONDITIONS, D_ANSWER, LATE, LOAD, PLAIN, QUEUE, Comparison, Study
 
 #: A run's early output speed may differ this much from the median of all runs that count (``study/analyse.py``).
 SPEED_TOLERANCE = 0.25
@@ -114,11 +115,33 @@ def _p(value: float) -> str:
     return "< 0.0001" if value < 0.0001 else f"{value:.4f}"
 
 
+class Other(NamedTuple):
+    """Another study of the same plan: whether it is over, and the p-values of its primary comparisons, uncorrected."""
+
+    name: str
+    over: bool
+    p: list[float]
+
+
+def other_part(config: dict, pairs: list[Key], rows: list[dict], ended: dict | None) -> Other:
+    """What the report of a study has to know about another one of its plan. One that ended too early for a test has no
+    p-values, and the correction goes without it."""
+    study = studies.of(config)
+    done = plan.usable(until_the_end(rows, ended))
+    if any((study.name, *p) not in done for p in study.schedule(pairs, config["repetitions"])):
+        done = whole_blocks(study, done)
+        if not ended or len({k[1:4] for k in done}) < study.least_pairs:
+            return Other(study.name, ended is not None, [])
+    runs = {((k[1], k[2], k[3]), k[4], k[5]): r for k, r in done.items()}
+    return Other(study.name, True, [p_of(ratios(runs, config, measure, a, b), study) for _, measure, a, b, _ in study.primary])
+
+
 def primary(
-    runs: Runs, config: dict, late: Runs | None = None, tested: bool = True, which: tuple[Comparison, ...] = ()
-) -> list[str]:
+    runs: Runs, config: dict, late: Runs | None = None, tested: bool = True, which: tuple[Comparison, ...] = (),
+    others: Sequence[Other] = (),
+) -> list[str]:  # fmt: skip
     """The comparisons that were named in advance, or ``which``, as a table and in words; those with ``serial-late`` can
-    rest on other runs, ``late``. Not ``tested``: only the numbers."""
+    rest on other runs, ``late``. Not ``tested``: only the numbers. Those of the ``others`` count in the correction."""
     study = studies.of(config)
     named = []
     for comparison in which or study.primary:
@@ -129,7 +152,7 @@ def primary(
         return ["No pair has runs to compare.", ""]
     raw = [p_of(logs, study) if tested else 1.0 for _, logs in named]
     table, words = [], []
-    for ((name, measure, a, b, expected), logs), p, corrected in zip(named, raw, holm(raw), strict=True):
+    for ((name, measure, a, b, expected), logs), p, corrected in zip(named, raw, holm([*raw, *(p for o in others for p in o.p)])[: len(raw)], strict=True):
         ratio = math.exp(median(logs.values()))
         estimated = math.exp(hodges_lehmann(list(logs.values()))) if study.by_task else ratio
         shorter, longer = sum(x < 0 for x in logs.values()), sum(x > 0 for x in logs.values())
@@ -140,12 +163,20 @@ def primary(
         found = points if corrected < ALPHA and points else "no difference shown"
         if corrected < ALPHA and not points and study.by_task:
             found = "the times differ, but the direction is not clear: the median and the Hodges-Lehmann estimate do not lie on the same side of 1"
+        inside, limits = False, ""
+        if study.relevant:
+            low, high = map(math.exp, interval_of(logs, study))
+            inside, limits = 1 / study.relevant < low and high < study.relevant, f"{1 / study.relevant:g} and {study.relevant:g}"
+        if study.relevant and found == "no difference shown":
+            found = f"**no relevant difference**: the whole interval lies between {limits}" if inside else f"not shown: the interval does not lie wholly between {limits}"
         if not expected:
             found += "; no direction was predicted"
         elif points and points != expected:
             found += ", **the other way**" if found == points else ", though the median points **the other way**"
         elif found == expected:
             found += ", as expected"
+        if inside and points and corrected < ALPHA:
+            found += f", but by less than a factor of {study.relevant:g}: the whole interval lies between {limits}"
         words.append(f"- {name}: `{a}` took {ratio:.2f} times as long as `{b}` (median over pairs): {found}.")
     head = ["comparison", "measure", "conditions", "median ratio [95 % interval]",
             *(["Hodges-Lehmann"] if study.by_task else []), "pairs shorter / longer / all",
@@ -153,7 +184,7 @@ def primary(
     return [*report._table(head, table), "", *([*words, ""] if tested else [])]
 
 
-def without_probes(runs: Runs, config: dict, tested: bool = True) -> list[str]:
+def without_probes(runs: Runs, config: dict, tested: bool = True, others: Sequence[Other] = ()) -> list[str]:
     """A second look without the pairs of the probes' tasks, if there are any."""
     study = studies.of(config)
     rest = {k: r for k, r in runs.items() if k[0][0] not in study.probed}
@@ -162,11 +193,12 @@ def without_probes(runs: Runs, config: dict, tested: bool = True) -> list[str]:
         return []
     why = f"This comparison was designed after probes on {', '.join(study.probed)}."
     if study.hosted:
-        why = f"Early answers, which `serial` has and `serial-late` has not, were developed after probes on {', '.join(study.probed)}, with another model."
+        early = "Early answers, which `serial` has and `serial-late` has not," if LATE in study.conditions else "Early answers"
+        why = f"{early} were developed after probes on {', '.join(study.probed)}, with another model."
     return [
         "## The same, without the pairs of the probes' tasks", "",
         f"{left} of {of} pairs. {why} A second look, with no say in the verdict.", "",
-        *([] if tested else ["Described, not tested.", ""]), *primary(rest, config, tested=tested),
+        *([] if tested else ["Described, not tested.", ""]), *primary(rest, config, tested=tested, others=others),
     ]  # fmt: skip
 
 
@@ -258,7 +290,7 @@ def long_waits(runs: Runs, config: dict) -> list[str]:
     study = studies.of(config)
     asked_ = [(c, q, row) for (_, c, _), row in runs.items() for q in "CD"]
     table = []
-    for condition in (c for c in (LATE, *CONDITIONS, QUEUE) if c in study.conditions):
+    for condition in (c for c in (LATE, PLAIN, *CONDITIONS, QUEUE) if c in study.conditions):
         waits = [asked(q, "answered_s")(row, config) for c, q, row in asked_ if c == condition]
         over = (f"{sum(w > limit for w in waits) / len(waits):.0%}" if waits else "-" for limit in study.long_waits)
         table.append([condition, len(waits), *far(waits), *over])
@@ -284,7 +316,7 @@ def long_waits(runs: Runs, config: dict) -> list[str]:
         + ". No verdict rests on this."
         + ("" if study.hosted else " The more questions, the longer the longest wait: "
            f"`{LATE}` is in the first repetition only."), "", *report._table(head, table), "",
-        *parts(SERIAL), *(parts(QUEUE) if QUEUE in study.conditions else []),
+        *parts(SERIAL), *(parts(QUEUE) if QUEUE in study.conditions else []), *(parts(PLAIN) if PLAIN in study.conditions else []),
     ]  # fmt: skip
 
 
@@ -329,7 +361,10 @@ def counted(runs: Runs, read: bool, study: Study) -> list[str]:
             ("... but A's turn ended before it read it", lambda r: r["join"] and r["join"]["accepted"] and not r["join"]["read_by_that_turn"]),
             ("... or was refused, and sent as an ordinary message", lambda r: r["join"] and not r["join"]["accepted"]),
         ]  # fmt: skip
-    return [*report._table(["runs in which", *by], [[name, *(share(rows, f) for rows in by.values())] for name, f in lines]), ""]
+    again = sum(bool(r.get("recounted")) for r in runs.values())
+    note = [f"Edits by a question's turn are counted again from the raw records (`driver.json`). In {again} of {len(runs)} runs this "
+            "number differs from the one in `results.jsonl`, which left out steps with several edits.", ""]  # fmt: skip
+    return [*report._table(["runs in which", *by], [[name, *(share(rows, f) for rows in by.values())] for name, f in lines]), "", *(note if again else [])]
 
 
 LOAD_HEAD = ["call time that overlaps another call", "output tokens/s of a call", "extra calls", "their input tokens",
@@ -417,11 +452,13 @@ def build(
     config: dict, pairs: list[Key], without: list[dict], rows: list[dict], begun: dict[str, int],
     read: dict[Answer, bool] | None = None, calls: list[dict] | None = None, blocks: list[dict] | None = None,
     earlier: list[Key] | None = None, ended: dict | None = None, as_text: Callable[[dict], int | None] = lambda row: None,
+    others: Sequence[Other] = (), told: Callable[[dict], int | None] = lambda row: None,
 ) -> str:  # fmt: skip
     """``read``: the verdicts of the second reading (:mod:`pairbench.audit`), if there was one. For a hosted model:
     ``calls`` and ``blocks``, the files of that name; the pairs of the ``earlier`` studies; ``ended``: when and why, if
     it was ended before all runs were done; ``as_text``: how many calls the model wrote as text in the run of a row, None if
-    nobody knows, asked for only when the report tells outcomes."""
+    nobody knows, asked for only when the report tells outcomes. ``others``: the other studies of the same plan.
+    ``told``: how often the tool told the agent in that run to answer now."""
     study = studies.of(config)
     COLUMNS, hosted = study.conditions, study.hosted
     option = f" --study {study.name}" if study != studies.MIXED else ""
@@ -469,8 +506,10 @@ def build(
         "",
         "- **serial**: messages join the running turn at its next step, and the agent is asked to answer each request as soon "
         "as it can.",
-        f"- **serial-late**: the same without being asked to{'' if hosted else '; first repetition only'}.",
-        "- **parallel**: everybody has a turn of their own.",
+        *([f"- **serial-late**: the same without being asked to{'' if hosted else '; first repetition only'}."] if LATE in COLUMNS else []),
+        *(["- **serial-plain**: as serial, and an answer can come before the end of the turn, too, but the agent is told nothing about when to "
+           "give it."] if PLAIN in COLUMNS else []),
+        *(["- **parallel**: everybody has a turn of their own."] if PARALLEL in COLUMNS else []),
         *(["- **queue**: as serial, but nobody sends into a running turn. A message waits outside the room, first in, first out, until every "
            "earlier one is over. Its times count from the moment it was put into the queue."] if QUEUE in COLUMNS else []),
         *(["- **choice**: as parallel, but B sends the request into A's open turn."] if CHOICE in COLUMNS else []),
@@ -493,25 +532,31 @@ def build(
     if len({r["harness"] for r in rows}) > 1:
         lines += ["Note: the harness code changed between runs (see `harness` in the results).", ""]
 
+    waiting = [o.name for o in others if not o.over]
+    why = f"{left} runs are missing" if left else f"{' and '.join(waiting)}, of the same plan, is not over"
+    left = left or len(waiting)
     if not left:
         lines += ["## The blind second reading of the answers", "", *reading]
     lines += ["## The comparisons named in advance, all blocks", ""]
     (even, speed), (late, _) = even_blocks(runs), even_blocks(runs, (SERIAL, LATE))
     if hosted:
         (even, speed), late = even_blocks(runs, COLUMNS, COLUMNS), {}
-    if not tested:
-        lines += ["**Described, not tested.**", "", *primary(runs, config, tested=False), *without_probes(runs, config, tested=False)]
-    elif left:
-        lines += [f"**No comparison yet:** {left} runs are missing. Until then this report gives no time and no outcome "
+    if left:
+        lines += [f"**No comparison yet:** {why}. Until then this report gives no time and no outcome "
                   "by condition.", ""]  # fmt: skip
+    elif not tested:
+        lines += ["**Described, not tested.**", "", *primary(runs, config, tested=False), *without_probes(runs, config, tested=False)]
     elif len(pairs) < plan.MIN_PAIRS and not config["mock"]:
         lines += [f"**No comparison.** There are only {len(pairs)} pairs, and {plan.MIN_PAIRS} are needed.", ""]
     else:
-        lines += primary(runs, config)
+        for other in others:
+            lines += [f"The correction counts the {len(other.p)} comparisons of {other.name}, too: both belong to one plan. The second looks below count them as they are over all of its pairs." if other.p else
+                      f"{other.name}, of the same plan, was ended too early for a test, so the correction goes without it.", ""]  # fmt: skip
+        lines += primary(runs, config, others=others)
         lines += ["### What else would count against each idea", "", "The limits were set in advance. For right answers and "
                   "passing runs: the counts, and the mean difference of the shares over pairs in percentage points with its 95 % "
                   "interval; it counts only if all of the interval is below 0.", "", *against(runs, config, read is not None)]  # fmt: skip
-        lines += without_probes(runs, config)
+        lines += without_probes(runs, config, others=others)
         near, of_all = (sum(k[1] == SERIAL for k in r) for r in (even, runs))
         beside, firsts = sum(k[1] == LATE for k in late), sum(k[1] == LATE for k in runs)
         if hosted:
@@ -519,11 +564,11 @@ def build(
             lines += [
                 "## The same, without the blocks in which a call was refused (HTTP 429 or 529)", "",
                 f"A second look, with no say in the verdict, because refusals can depend on the condition: {some} of {all_} blocks.",
-                "", *primary(fine, config),
+                "", *primary(fine, config, others=others),
                 "## The same, only blocks with an even speed of the model server", "",
                 f"A second look, with no say in the verdict: the runs whose output speed before B's request is within "
                 f"{SPEED_TOLERANCE:.0%} of the median of all {len(COLUMNS)} conditions, {speed:.1f} tokens/s, in each of them: {near} of "
-                f"{of_all} blocks, from {len({k[0] for k in even})} pairs.", "", *primary(even, config),
+                f"{of_all} blocks, from {len({k[0] for k in even})} pairs.", "", *primary(even, config, others=others),
             ]  # fmt: skip
         lines += [] if hosted else [
             "## The same, only blocks with an even speed of the model server", "",
@@ -538,7 +583,9 @@ def build(
         lines += [
             "## The condition of H4: do calls that overlap slow each other down?", "",
             *hosted_report.overlapping(blocks or [], {(*pair, n) for pair, _, n in runs}, study),
-            "## An own turn for a quick question", "", "Described, not tested.", "", *sides(runs, config),
+            *(["## An own turn for a quick question", "", "Described, not tested.", "", *sides(runs, config)] if study.worded else []),
+        ]  # fmt: skip
+        lines += [] if not earlier else [
             f"## The comparisons named in advance, only the {len({k[0] for k in the_earlier})} pairs of the earlier studies", "",
             "Described, not tested.", "", *primary(the_earlier, config, tested=False),
         ]  # fmt: skip
@@ -576,6 +623,7 @@ def build(
         lines += ["### The hosted model", "", *about[:-1], *hosted_report.so_far(calls or [])]
         if not left:
             lines += [*hosted_report.by_condition(runs, study), *hosted_report.by_place(runs, todo), *hosted_report.calls_as_text(runs, as_text, study)]
+            lines += hosted_report.told_to_answer(runs, told, study) if PLAIN in COLUMNS else []
     lines += ["### Attempts that do not count", ""]
     lines += report._table(["condition", "attempts", "harness errors", *([interrupted] if hosted else []), "reasons"],
                            [[c, begun.get(c, 0), len(lost[c]), *([cut[c]] if hosted else []), report._count(lost[c])] for c in shown])  # fmt: skip

@@ -645,7 +645,7 @@ def test_a_tiny_study_from_the_trial_to_the_report(tiny, capsys, tmp_path, monke
     assert f"each one of: {TASK}:1+3, {TASK}:2+3" in capsys.readouterr().err
     for more in (["--repetitions", "1"], ["--after-trial", "first"]):
         assert call(tiny, *questions, "--pair", f"{TASK}:1+3", *more) == 2
-        assert "are for the questions of --study deepseek itself" in capsys.readouterr().err
+        assert "are for the questions of a study with a hosted model itself" in capsys.readouterr().err
     assert call(tiny, *questions, "--pair", f"{TASK}:1+3") == 0  # before any solo run
     assert "next: pairbench mixed run --study deepseek --trial first" in capsys.readouterr().out
     trial = ["mixed", "run", "--study", "deepseek", "--trial", "first", *server(tiny), "--b-delay", "1"]

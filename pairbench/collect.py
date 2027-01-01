@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from pathlib import Path
 from statistics import median
@@ -29,8 +30,9 @@ def concurrency(folder: Path) -> dict:
     }
 
 
-def early_answers(folder: Path) -> bool | None:
+def early_answers(folder: Path) -> bool | str | None:
     """Whether the tool asks the agent to answer each request as soon as it can, as the room itself has written down.
+    "plain": an answer can come before the end of a turn, but the agent is told nothing about when to give it.
     None if it does not say."""
     lines = [row for path in folder.glob("**/sessions/**/concurrency.jsonl") for row in store.read(path)[0]]
     return next((row.get("early_answers") for row in lines if row.get("event") == "room"), None)
@@ -66,6 +68,7 @@ def requests(folder: Path, roles: dict[str, str]) -> dict[str, dict]:
 
 #: How a call of a tool begins that DeepSeek's model writes as text.
 AS_TEXT = "<｜DSML｜"
+_ANSWER_NOW = re.compile(r"Answer (the user )?now with `complete`")
 
 
 def calls_as_text(folder: Path) -> int | None:
@@ -75,6 +78,14 @@ def calls_as_text(folder: Path) -> int | None:
         return None
     paths = folder.glob("**/sessions/**/failures.jsonl")  # only if there was one
     return sum(AS_TEXT in (row.get("text") or "") for path in paths for row in store.read(path)[0])
+
+
+def told_to_answer(folder: Path) -> int | None:
+    """How often the tool refused to ``wait`` because somebody had written, and told the agent to answer "now": it says so
+    with and without early answers. None if the raw data are missing."""
+    paths = list(folder.glob("**/sessions/**/history.jsonl"))
+    rows = [row for path in paths for row in store.read(path)[0] if row.get("tool") == "wait"]
+    return sum(bool(_ANSWER_NOW.search(row.get("content") or "")) for row in rows) if paths else None
 
 
 def model_calls(folder: Path) -> list[dict]:

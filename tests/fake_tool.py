@@ -24,7 +24,7 @@ from pathlib import Path
 
 PORT = int(sys.argv[sys.argv.index("--port") + 1])
 PARALLEL = "--concurrency-contract" in sys.argv
-EARLY = "--early-answers off" not in " ".join(sys.argv)
+EARLY = {"off": False, "plain": "plain"}.get(" ".join(sys.argv).partition("--early-answers ")[2].split(" ")[0], True)
 RECORDS = Path(os.environ["AGENT_CLI_SESSIONS_DIR"]) / "1"
 SERVER = json.loads((Path(os.environ["HOME"]) / ".agent-cli" / "config.json").read_text())["endpoints"]["bench"]
 MODELS = json.loads((Path(os.environ["HOME"]) / ".agent-cli" / "models.json").read_text())["endpoints"]["bench"]["models"]
@@ -63,7 +63,7 @@ def phase(what: str, request: dict, turn: str = "", **more) -> None:
 def ask_model(turn: dict, items: list[dict]) -> tuple[str, dict]:
     lines = [f'[{r["id"]}] ({r["name"]}) "{r["text"][:60]}"' for r in items]
     block = f"## Your turn\nThis turn answers:\n[{items[0]['name']}]: \"...\"\n" if PARALLEL else ""
-    title = "## Open Items" + (" — close each one when it is ready" if EARLY and len(items) > 1 else "")
+    title = "## Open Items" + (" — close each one when it is ready" if EARLY is True and len(items) > 1 else "")
     with changed:
         messages = [*said, {"role": "user", "content": block + title + "\n" + "\n".join(lines)}]
     body = json.dumps({"model": SERVER["default_model"], "messages": messages, **FIELDS}).encode()

@@ -7,8 +7,8 @@ request into A's open turn, because both work on the same code, while everybody 
 one is over, as several shared-session tools document.
 ``serial-load`` is a diagnosis and no way to work: ``serial`` while the harness, from B's request on, keeps the model
 server as busy as a second turn would.
-The plans with their reasons are ``study-mixed/PLAN.md`` and ``study-deepseek/PLAN.md``; how the two studies differ is in
-:mod:`pairbench.studies`.
+The plans with their reasons are ``study-mixed/PLAN.md``, ``study-deepseek/PLAN.md`` and
+``study-followup/PLAN.md``; how the studies differ is in :mod:`pairbench.studies`.
 """
 
 from __future__ import annotations
@@ -24,11 +24,14 @@ from pairbench import clock, collect, containers, costs, load, plan, questions, 
 from pairbench.inroom.driver import FINISHED, TOOL_ERROR
 from pairbench.relay import Relay, RelayError
 from pairbench.settings import PARALLEL, REPO, SERIAL, Settings, UsageError
-from pairbench.studies import CHOICE, LATE, LOAD, MIXED, QUEUE, Study
+from pairbench.studies import CHOICE, LATE, LOAD, MIXED, PLAIN, QUEUE, Study
 from pairbench.upstream import Task
 
-#: The one difference between ``serial`` and ``serial-late``.
-LATE_OPTIONS = ("--early-answers", "off")
+#: The one difference between ``serial`` and ``serial-late``, or ``serial-plain``.
+EARLY_ANSWERS = "--early-answers"
+WITHOUT = {LATE: (EARLY_ANSWERS, "off"), PLAIN: (EARLY_ANSWERS, "plain")}
+#: What the room writes down about it; elsewhere ``True``.
+_SAID = {LATE: False, PLAIN: "plain"}
 #: Names like the two in :mod:`pairbench.settings`, for the two who ask.
 NAMES = {"C": "cedar", "D": "dogwood"}
 #: Seconds from the common start to each person's request, unless told otherwise.
@@ -95,6 +98,16 @@ def read_state(client, options: Settings) -> Callable[[str], tuple[list[str], di
     return state
 
 
+def wrong_early_answers(condition: str, said: bool | str | None) -> str:
+    """What is wrong if a room of this condition says this of itself; empty: nothing."""
+    if said is None:
+        return "the room does not say whether early answers are on"
+    meant = _SAID.get(condition, True)
+    if type(said) is type(meant) and said == meant:
+        return ""
+    return f"the room works with early answers {said if isinstance(said, str) else 'on' if said else 'off'}"
+
+
 # ------------------------------------------------------------------------------- the runs
 
 
@@ -103,9 +116,8 @@ def make_job(
     asked: list[tuple[str, str, float]], condition: str,
 ) -> dict:  # fmt: skip
     """The job of :func:`pairbench.settings.make_job` with two more people, ``asked``: ``(role, question, delay)``."""
-    job = settings.make_job(options, label, requests, SERIAL if condition in (SERIAL, LATE, LOAD, QUEUE) else PARALLEL)
-    if condition == LATE:
-        job["room_cmd"] += LATE_OPTIONS
+    job = settings.make_job(options, label, requests, SERIAL if condition in (SERIAL, LATE, PLAIN, LOAD, QUEUE) else PARALLEL)
+    job["room_cmd"] += WITHOUT.get(condition, ())
     job["people"] += [
         {"role": r, "name": NAMES[r], "delay_s": d, "text": text, "watch_files": True} for r, text, d in asked
     ]
@@ -168,7 +180,7 @@ def fixed(frozen: dict, delays: dict[str, float], repetitions: int, with_load: b
 class MixedLab(runner.Lab):
     """One room with four people instead of the rooms of ``run``; everything else is done as there."""
 
-    SCORED_AS: ClassVar[dict[str, str]] = {CHOICE: PARALLEL, LATE: SERIAL, LOAD: SERIAL, QUEUE: SERIAL}
+    SCORED_AS: ClassVar[dict[str, str]] = {CHOICE: PARALLEL, **dict.fromkeys((LATE, PLAIN, LOAD, QUEUE), SERIAL)}
     frozen: dict = field(default_factory=dict)  # the questions
     study: Study = MIXED
 
@@ -231,10 +243,8 @@ class MixedLab(runner.Lab):
             trouble.append(wrong)
             (folder / "load.json").write_text(json.dumps(extra, indent=1) + "\n", encoding="utf-8")
         row["early_answers"] = collect.early_answers(folder)
-        if row["early_answers"] is None and not any(trouble):
-            trouble.append("the room does not say whether early answers are on")
-        elif row["early_answers"] is (row["condition"] == LATE):
-            trouble.append(f"the room works with early answers {'on' if row['early_answers'] else 'off'}")
+        if row["early_answers"] is not None or not any(trouble):
+            trouble.append(wrong_early_answers(row["condition"], row["early_answers"]))
         trouble.append("" if row["mock"] else self._clock_trouble(row, watch))
         row["harness_error"] = "; ".join(dict.fromkeys(t for t in trouble if t))
         if row["harness_error"]:
@@ -365,7 +375,7 @@ def judge(
             "during_work": asked is not None and any(asked < end for end in ends),
             "own_turn": own,
             # None: there is no turn that belongs to the question alone.
-            "edits": sum(s.get("done") in _EDITORS and s["ok"] for s in mine) if own else None,
+            "edits": edits(mine) if own else None,
             "shell_commands": len(commands) if own else None,
         }
         if role == "C":
@@ -377,6 +387,27 @@ def judge(
             "changed_when_answered": now, "shell_commands_of_its_turn": commands,
         }  # fmt: skip
     return row, answers
+
+
+def edits(steps: list[dict]) -> int:
+    """The steps that changed a file. A step with several calls names them all (``edit_file×3+shell``) and is ``ok`` if all
+    of them went well."""
+    return sum(s["ok"] and any(call.split("×")[0] in _EDITORS for call in s["done"].split("+")) for s in steps if "done" in s)
+
+
+def recount_edits(rows: list[dict], folder: Path) -> list[dict]:
+    """The same rows with :func:`edits` counted again from the raw data, for the report. Runs until 2027-01-01 wrote 0 for
+    a step of several edits. Such a row says which questions' counts are ``recounted``."""
+    for row in rows:
+        raw = runner.raw_folder(folder, row["key"]) / f"attempt-{row['attempt']}" / "room-1" / "driver.json"
+        own = [role for role, a in (row.get("asked") or {}).items() if a["edits"] is not None]
+        if not own or not raw.is_file():
+            continue
+        steps = json.loads(raw.read_bytes())["record"]["steps"]
+        now = {role: edits([s for s in steps if s["turn"] == row["people"][role]["turn"]]) for role in own}
+        row["recounted"] = [role for role in own if now[role] != row["asked"][role]["edits"]]
+        row["asked"] = {role: {**a, "edits": now.get(role)} for role, a in row["asked"].items()}
+    return rows
 
 
 def first_seen(steps: list[dict], path: str, files: list[str], asked: float | None) -> dict:

@@ -1,0 +1,21 @@
+{
+ "provider": "openai",
+ "dialect": "json_fc",
+ "context_window": 1050000,
+ "max_output_tokens": 128000,
+ "supports_thinking": false,
+ "supports_grammar": false,
+ "supports_vision": false,
+ "request_fields": {
+  "provider": {
+   "only": [
+    "openai"
+   ],
+   "allow_fallbacks": false
+  },
+  "reasoning": {
+   "effort": "medium"
+  },
+  "service_tier": "default"
+ }
+}

@@ -588,6 +588,32 @@ def test_what_became_of_a_question():
     assert asked["D"]["answered_s"] is None and not asked["D"]["right"] and asked["D"]["edits"] == 1
 
 
+@pytest.mark.parametrize("done, ok, count", [
+    ("edit_file×3", True, 1), ("write_file", True, 1), ("shell+edit_file×2", True, 1), ("read_file×2+shell", True, 0), ("edit_file×2", False, 0),
+])  # fmt: skip
+def test_a_step_with_several_edits_is_counted_too(tmp_path, done, ok, count):
+    steps = [{**s, "done": done, "ok": ok} if s.get("done") == "edit_file" else s for s in STEPS]
+    assert judged(steps)["D"]["edits"] == count
+    # The report counts the runs of the study again that were made before this was so.
+    key = ["deepseek", "a_task/task1", 1, 2, "parallel", 1]
+    raw = mixed.runner.raw_folder(tmp_path, key) / "attempt-2" / "room-1"
+    raw.mkdir(parents=True)
+    (raw / "driver.json").write_text(json.dumps({"record": {"steps": steps}}))
+    row = {"key": key, "attempt": 2, "people": people(), "asked": {"C": {"edits": None, "right": True}, "D": {"edits": 0}}}
+    (again,) = mixed.recount_edits([row], tmp_path)
+    assert again["asked"] == {"C": {"edits": None, "right": True}, "D": {"edits": count}} and again["recounted"] == ["D"] * count
+    lost = {**row, "attempt": 3}
+    assert mixed.recount_edits([dict(lost)], tmp_path) == [lost]  # nothing to count from
+
+
+def test_the_report_says_that_it_counted_edits_again():
+    rows = many()
+    text = mixed_report.build(CONFIG, PAIRS, [], rows, {})
+    assert "counted again" not in text
+    rows[0]["recounted"] = ["C"]
+    assert f"In 1 of {len(rows)} runs this number differs" in mixed_report.build(CONFIG, PAIRS, [], rows, {})
+
+
 @pytest.mark.parametrize("at, seen", [(80.0, 5.9), (80.4, 0.3)])
 def test_the_file_counts_as_seen_from_the_moment_the_question_was_sent(at, seen):
     """It was sent at 80.1 s and read at 81 s. That is in favour of ``serial``, where reading can take a minute."""

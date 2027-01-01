@@ -281,6 +281,23 @@ All of it belongs into one work folder, or the spending limit cannot add it up; 
   or two. It refuses while another `pairbench` command uses the work folder, so stop that one first. After that
   no run is added, a run that began later never counts, and every report says when and why the study was ended.
 
+### The follow-up: `--study followup-deepseek` and `--study followup-luna`
+
+Two studies of one plan, [`study-followup/PLAN.md`](study-followup/PLAN.md), which has all commands. They work like the
+study above, except for:
+
+- **`serial-plain`** is `serial` with `--early-answers plain`: an answer can come before the end of the turn, but the agent is
+  told nothing about when to give it. It needs a tool that knows this value; a room that reports another one does not count.
+- **Part A** (`followup-deepseek`) has no solo runs. `mixed questions --same-as study-deepseek/questions.json` takes the
+  pairs, questions and delays of that study, and `run` refuses settings other than its own, apart from the tool's version.
+- **Part B** (`followup-luna`) makes its questions and delays anew, from its own solo runs, and needs `--same-as`, too: it refuses if a pair, a
+  question or an image is not that of the named study.
+- **Both belong together.** The forecast covers both. Part A can be frozen and run before part B has a trial; then the most that part B
+  may cost is counted in its place. Above 60 hours for both, or $16 for part B, `mixed questions` freezes nothing. Holm's correction goes over the primary comparisons
+  of both, and neither report compares anything until the other part is over. Keep them in one `--work` folder; then the spending limit
+  holds for both, too.
+- **A part that is not made** is ended with `pairbench mixed report --study NAME --ended "why"`, which works before its first run.
+
 ## What is fixed, and why
 
 **The same in every condition:** tool, model, options, limits per room, the text people send, their
@@ -306,7 +323,7 @@ one limit, while in the other conditions each request has its own. The report sa
 minutes if need be. If it gets an answer in the end, the run counts, with the time it took. If the tool
 gives up, or the time limit comes while the latest call of an unfinished request has failed, the run says
 nothing about the condition: it is a harness error and is run again. This is the same in every condition
-and while conflicts are resolved. The report shows how many runs had such failures. Only `--study deepseek` has another
+and while conflicts are resolved. The report shows how many runs had such failures. Only a study with a hosted model has another
 rule for refused calls (HTTP 429 or 529), see there.
 
 **No answers in the room.** CooperBench's images hold the project's whole git history, later commits
@@ -524,7 +541,7 @@ before the answer was whole.
 | `time_limit` | not finished in time. `detail` names confirmations nobody answered |
 | `step_limit` | the turn used up its model calls |
 | `tool_error` | the tool crashed, gave up, or ended without an answer |
-| `rate_limit` | `--study deepseek` only: the tool gave up because calls were refused as too many (HTTP 429 or 529) |
+| `rate_limit` | a study with a hosted model only: the tool gave up because calls were refused as too many (HTTP 429 or 529) |
 | `harness_error` | Docker, memory limit, model server or connection trouble; a wrong mode of the room; B's request more than 0.5 s off its time; a wrong clock (see above); the latest call failed at the server when the time limit came |
 
 ## The address and the key

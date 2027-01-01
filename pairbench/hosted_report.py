@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from statistics import fmean, median
 from typing import NamedTuple
@@ -149,6 +149,20 @@ def calls_as_text(runs: Runs, count: Callable[[dict], int | None], study: Study)
     ]  # fmt: skip
 
 
+def told_to_answer(runs: Runs, count: Callable[[dict], int | None], study: Study) -> list[str]:
+    """In how many runs the tool itself told the agent to answer now. ``count``: for a row (:func:`pairbench.collect.told_to_answer`)."""
+    table = []
+    for condition in study.conditions:
+        found = [n for n in (count(r) for (_, c, _), r in runs.items() if c == condition) if n is not None]
+        table.append([condition, len(found), sum(n > 0 for n in found), sum(found)])
+    return [
+        "### Runs in which the tool told the agent to answer now", "",
+        *_table(["condition", "runs with raw data", "runs in which it did", "times"], table), "",
+        "If the agent wants to `wait` and somebody has just written, the tool refuses in every condition, with the words \"Answer the user now with "
+        "`complete`\". So in these runs the agent was told when to answer without the instruction, too.", "",
+    ]  # fmt: skip
+
+
 def by_place(runs: Runs, order: list[tuple]) -> list[str]:
     """How much of A's first call the service had in its cache, by the place of the run in its block. ``order``: the
     schedule."""
@@ -188,6 +202,11 @@ class Before(NamedTuple):
     solo: tuple[dict, Part] | None  #: the solo runs with their configuration
     everything: list[Part]  #: these included
     pairs: int  #: how many the study will have
+    #: For each other study of the same plan: its trial, and how many times its size is still to be made. None: no trial yet.
+    rest: Sequence[tuple[Part, float] | None] = ()
+    #: Dollars for another study of the plan that has no trial yet: as many as it may cost (``Study.most_dollars``).
+    reserved: float = 0
+    of_study: list[Part] = []  #: what of ``everything`` was made for this study
 
 
 def _ended_by_refusals(part: Part) -> int:
@@ -213,31 +232,52 @@ def _hours(part: Part) -> float:
     return (sum(r["wall_s"] for r in part.rows) + calls) / 3600
 
 
-def complete(study: Study, before: Before) -> bool:
+def complete(study: Study, config: dict, trial: Part) -> bool:
     """Whether the trial has all of its runs, in every condition of the study."""
-    config = before.config
-    return len(plan.usable(before.trial.rows)) == len(config["trial"]["pairs"]) * len(study.conditions) * config["repetitions"]
+    return len(plan.usable(trial.rows)) == len(config["trial"]["pairs"]) * len(study.conditions) * config["repetitions"]
 
 
 def forecast(before: Before, repetitions: int) -> tuple[float, float]:
-    """Hours and dollars for what was made so far and the study, each block of which takes what one of the trial took."""
+    """Hours and dollars for what was made so far and the study, each block of which takes what one of the trial took; and
+    the same for what is left of the other studies of its plan."""
     config, spent = before.config, costs.add_up([c for part in before.everything for c in part.calls])
     of_this = replace(costs.add_up(before.trial.calls), highest=spent.highest)
     share = before.pairs * repetitions / (len(config["trial"]["pairs"]) * config["repetitions"])
-    return sum(map(_hours, before.everything)) + share * _hours(before.trial), spent.at_most + share * of_this.at_most
+    hours, dollars = sum(map(_hours, before.everything)) + share * _hours(before.trial), spent.at_most + share * of_this.at_most
+    for trial, times in filter(None, before.rest):
+        hours += times * _hours(trial)
+        dollars += times * replace(costs.add_up(trial.calls), highest=spent.highest).at_most
+    return hours, dollars + before.reserved
+
+
+def whole_cost(before: Before, repetitions: int) -> float:
+    """Dollars for the study alone, with its trials and solo runs."""
+    nothing_else = before._replace(everything=before.of_study, rest=(), reserved=0)
+    return forecast(nothing_else, repetitions)[1]
+
+
+def too_much(study: Study, before: Before) -> list[str]:
+    """Why the plan stops the study before its first run, by the forecast: in hours for everything, in dollars for itself."""
+    hours, cost = forecast(before, study.repetitions)[0], whole_cost(before, study.repetitions)
+    found = [f"{hours:.1f} hours for everything, and at most {study.most_hours} are planned"] if study.most_hours and hours > study.most_hours else []
+    if study.most_dollars and cost > study.most_dollars:
+        found.append(f"${costs.dollars(cost, 2)} for the whole of {study.name}, and at most ${study.most_dollars} are planned")
+    return found
 
 
 def repetitions_by_rule(study: Study, before: Before) -> int:
-    """The forecast alone decides."""
+    """The forecast alone decides, unless the plan fixes the number and stops the study instead (:func:`too_much`)."""
+    if study.most_hours:
+        return study.repetitions
     return study.repetitions if forecast(before, study.repetitions)[0] <= MOST_HOURS else 1
 
 
 def go(study: Study, before: Before, limit: float) -> str:
     """The list of the plan by which the authors decide: each criterion with its value, and nothing by condition.
     ``limit``: the ``spending_limit`` of the server file."""
-    config, trial, solo, _, pairs = before
-    of_solo, whole = solo[1] if solo else Part([], [], []), complete(study, before)
-    runs, to_do = mixed.solo_runs(solo[0], of_solo.rows) if solo else ([], 1)
+    config, trial, solo, pairs = before.config, before.trial, before.solo, before.pairs
+    of_solo, whole = solo[1] if solo else Part([], [], []), complete(study, config, trial)
+    runs, to_do = mixed.solo_runs(solo[0], of_solo.rows) if solo else ([], 0 if study.same_questions else 1)
     times, ready = mixed.solo_times(runs), whole and not to_do
     table: list[tuple[str, str, str, bool | None]] = []
 
@@ -246,7 +286,8 @@ def go(study: Study, before: Before, limit: float) -> str:
         table.append((what, value, threshold, met if known else None))
 
     passed = sum(r["passed"] for r in runs)
-    add("solo runs that pass", f"{passed} of {len(runs)}", f"at least {PASSING:.0%}", bool(runs) and passed >= PASSING * len(runs), not to_do)
+    if not study.same_questions:
+        add("solo runs that pass", f"{passed} of {len(runs)}", f"at least {PASSING:.0%}", bool(runs) and passed >= PASSING * len(runs), not to_do)
     ended = _ended_by_refusals(trial) + _ended_by_refusals(of_solo)
     add("requests of the trial and the solo runs that ended because calls were refused (HTTP 429 or 529)", str(ended), "none", not ended, ready or ended > 0)
     made = trial.calls + of_solo.calls
@@ -257,25 +298,39 @@ def go(study: Study, before: Before, limit: float) -> str:
     add("the pin in the trial", f"{strays} of {sum(c['status'] == 200 for c in trial.calls)} answers from elsewhere, {unpinned} attempts with an unpinned request",
         "held in every call", not strays and not unpinned, whole or strays + unpinned > 0)  # fmt: skip
     delay = plan.b_delay(times) if times else 0
-    add("B's delay by the solo runs", f"{delay} s" if times else "none, as no run passed", f"at least {SHORTEST_DELAY_S} s", delay >= SHORTEST_DELAY_S, not to_do)
+    if not study.same_questions:
+        add("B's delay by the solo runs", f"{delay} s" if times else "none, as no run passed", f"at least {SHORTEST_DELAY_S} s", delay >= SHORTEST_DELAY_S, not to_do)
     repetitions = repetitions_by_rule(study, before)
     hours, cost = forecast(before, repetitions)
-    add("forecast for everything, hours", f"{hours:.1f}" if ready else "-", f"at most {MOST_HOURS}", hours <= MOST_HOURS, ready)
-    add("forecast for everything, $", costs.dollars(cost, 2) if ready else "-", f"below {limit:g}", cost < limit, ready)
+    known = ready and None not in before.rest
+    most_hours = study.most_hours or MOST_HOURS
+    add("forecast for everything, hours", f"{hours:.1f}" if known else "-", f"at most {most_hours}", hours <= most_hours, known)
+    if study.most_dollars:
+        whole_ = whole_cost(before, repetitions)
+        add("forecast for the whole of this study, $", costs.dollars(whole_, 2) if ready else "-", f"at most {study.most_dollars}", whole_ <= study.most_dollars, ready)
+    add("forecast for everything, $", costs.dollars(cost, 2) if known else "-", f"below {limit:g}", cost < limit, known)
 
     said = {True: "yes", False: "**no**", None: "not known yet"}
     lines = ["Can the study be made? The list of its plan, which looks at no time by condition:", ""]
     lines += [*_table(["criterion", "value", "threshold", "met"], [[*row[:3], said[row[3]]] for row in table]), ""]
-    if ready:
-        both = " and ".join(f"with {n} {h:.1f} hours and ${costs.dollars(d, 2)}" for n in (study.repetitions, 1) for h, d in [forecast(before, n)])
+    others = " and ".join(study.together)
+    if before.reserved:
+        lines += [f"{others} has no complete trial with its solo runs yet. What is left of it: its hours are not in the forecast, and of its dollars the ${before.reserved:g} that it may cost at most.", ""]
+    if known:
+        rule = f"{study.repetitions} if that takes at most {MOST_HOURS} hours, else one, so here it has {repetitions}"
+        if study.most_hours:
+            rule = f"{study.repetitions}; if a forecast is too high, the authors decide anew"
+        both = " and ".join(f"with {n} {h:.1f} hours and ${costs.dollars(d, 2)}" for n in dict.fromkeys((study.repetitions, 1)) for h, d in [forecast(before, n)])
         lines += [f"The forecast: what was made so far, and {pairs * repetitions} blocks that take what a block of the trial took, with its discarded attempts "
-                  f"and the calls before it. A call whose cost is not known counts as the dearest one. Repetitions: {both}. The plan has "
-                  f"{study.repetitions} if that takes at most {MOST_HOURS} hours, else one, so here it has {repetitions}: pairbench mixed questions "
+                  f"and the calls before it{f', and what is left of {others} by its own trial' if before.rest else ''}. A call whose cost is not known counts as the dearest one. Repetitions: {both}. The plan has "
+                  f"{rule}: pairbench mixed questions "
                   f"--study {study.name} --after-trial {config['trial']['name']} --repetitions {repetitions}", ""]  # fmt: skip
     if failed := [row[0] for row in table if row[3] is False]:
         lines.append(f"**{len(failed)} of {len(table)} do not hold, so the study is not made as it is:** {'; '.join(failed)}.")
-    elif ready:
+    elif known:
         lines.append("All hold.")
+    if None in before.rest:
+        lines.append(f"The forecast is for the whole plan, so it needs a complete trial of {others}, too.")
     if not whole:
         lines.append(f"The trial is not complete: {len(plan.usable(trial.rows))} runs count, and it needs all {len(study.conditions)} conditions for each of its pairs.")
     if to_do:

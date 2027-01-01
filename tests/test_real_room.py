@@ -44,6 +44,25 @@ def test_two_people_each_get_their_own_steps(tmp_path, condition):
         assert (tmp_path / "repo" / f"{name}.txt").read_text().split() == [f"{name}-{i}" for i in range(3)]
 
 
+@pytest.mark.parametrize("option, said", [("on", True), ("plain", "plain")])
+def test_an_answer_in_the_middle_of_a_turn_is_shown_at_once(tmp_path, option, said):
+    """``serial-plain`` differs from ``serial`` in its words only. The room has to say which one it is."""
+    job = job_for(tmp_path, None, SERIAL, tool=TOOL)
+    job["room_cmd"] = [*job["room_cmd"], "--early-answers", option]
+    job["record"] = True  # of a repository only
+    for command in (["init", "-q"], ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "start"]):
+        subprocess.run(["git", "-C", job["cwd"], *command], check=True)
+    result = drive(tmp_path, job, model_server({"alder": steps("alder"), "birch": steps("birch")}))
+    found = collect.early_answers(tmp_path / "out")
+    assert found == said and type(found) is type(said)
+    made = result["record"]["steps"]
+    (answer,) = (s for s in made if s.get("answers") == ["alder"])
+    after = [s for s in made if "done" in s and s["at_s"] > answer["at_s"]]
+    assert answer["final"] and len(after) >= 3 and {s["turn"] for s in after} == {answer["turn"]}  # birch's work, in the same turn
+    a, b = result["people"]["A"], result["people"]["B"]
+    assert a["turn"] == b["turn"] and a["stop_reason"] == b["stop_reason"] == "finished"
+
+
 @pytest.mark.parametrize("condition", [SERIAL, PARALLEL])
 def test_answers_are_streamed_to_two_turns_at_once_only_in_parallel(tmp_path, condition, monkeypatch):
     """What the experiment is about: neither the tool nor the way out makes one person's call wait."""
