@@ -72,6 +72,10 @@ class Study:
     most_dollars: int | None = None
     #: A primary comparison shows no relevant difference only if all of its interval lies between 1 / this and this.
     relevant: float | None = None
+    #: The report has a second look in which a wrong answer counts as the longest time.
+    wrong_as_longest: bool = False
+    #: The model is DeepSeek's: a call that it writes as text has a mark by which it can be counted.
+    marks_calls_as_text: bool = True
 
     def schedule(self, pairs: list[plan.Pair], repetitions: int, with_load: bool = False) -> list[tuple]:
         """``(task, a, b, condition, repetition)`` in the order of running: one repetition is one pass over all pairs."""
@@ -175,6 +179,7 @@ FOLLOWUP_A = Study(
     same_questions=True,
     together=("followup-luna",),
     most_hours=60,
+    wrong_as_longest=True,
     relevant=2,
 )
 
@@ -206,6 +211,8 @@ FOLLOWUP_B = Study(
     together=("followup-deepseek",),
     most_hours=60,
     most_dollars=16,
+    wrong_as_longest=True,
+    marks_calls_as_text=False,
 )
 
 STUDIES = {s.name: s for s in (MIXED, DEEPSEEK, FOLLOWUP_A, FOLLOWUP_B)}

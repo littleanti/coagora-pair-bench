@@ -254,3 +254,42 @@ A part that is not made: `pairbench mixed report --work $W --study NAME --ended 
   at a time, and each time only after ten small calls, 5 s apart, have all been accepted. This looks at refusals alone and treats all
   conditions alike. What the plan says of 429s within a run stays as it is: they are results and are reported. Meanwhile part B's trial and
   solo runs are made, as its provider is another one. The calls before the first block stay in the records as refused.
+- **2027-01-02, part B: the first trial was ended, and its requests get another form.** All of this was decided before any solo or counted run of part B.
+  - **The ended trial.** Trial `b` was ended by hand after two complete runs (`serial` and `serial-late`, `outlines`); a third was broken off after one call. The
+    profile asked for calls as JSON text (`json_fc`, as with DeepSeek), and 34 of Luna's 46 replies held no call that the tool could use.
+    One of the two runs failed for that reason. Its folder stays in the records and its $0.10 count. The new trial has the name `b2`.
+  - **The try-out.** Ten runs on the trial's two pairs, which are in no study, with both forms; an eleventh was stopped before its room began (one small call, $0). Together with the two runs above, `json_fc` had 67 of 106 replies that could not be used in
+    4 runs, of which 3 passed; `native_fc`, in which the service gets the tools as function schemas and returns calls of its own form, had 0 of 250 in 8 runs, and all passed.
+  - **So part B uses `native_fc`.** This was chosen by the form of the replies alone. The times of these runs were on the screen, too, some of them by condition (a few
+    runs each), but they had no part in the choice. Part B's claim is now: with another company's model, called in the form that its service has for this. Part A keeps `json_fc`.
+  - **Changed words.** The words on when to answer are the same in both forms. The general rule is not: what this plan quotes as "When the task is done, end with a `complete` call carrying your
+    final answer" is in `native_fc` "When the task is done, call `complete` with your final answer as `result`." It is the same in all conditions of part B.
+  - **A promise instead of an answer.** In two of the eight `native_fc` runs `complete` was called with a mere announcement: once to C ("I'll locate `wrap_program` and report its file path.",
+    after 3.5 s), and twice to A, whose task it closed while the work went on (the time until A and B are finished is
+    not touched by this: it ends with their turn). The rule stays: the time ends with the first answer that names the request, right or wrong, and the reader marks a
+    promise as a wrong answer. New, for both parts: **a second look in which a wrong answer counts as the longest time.** It is described, not tested, and has no say in any verdict. The same
+    table can be made for the main study, there after the fact.
+  - **If the second look disagrees.** This rule is set before any counted run of either part. It holds for each of A1, A2, B1 and B2: if the median of the second look does not lie on the same side of 1 as that of the
+    result, or if its 95 % interval includes 1 and that of the result does not, or if the result is "no relevant difference" (by the rule above) and the 95 % interval of the second look does not lie wholly between
+    0.5 and 2, the paper says so in the same sentence as the result, and also in the abstract if the result stands there. The report prints this sentence by itself. If only the second look shows a difference,
+    nothing is concluded from it.
+  - **The harness marks the cache, the tool does not.** OpenAI keeps a prompt only up to its newest message, and the tool's newest message (open requests, state) is another one in every call.
+    So only about 4,000 tokens of each call were read from the cache. In part B the relay now sets a mark (`prompt_cache_breakpoint`) at the end of the last message that stays, in
+    all conditions alike (`cache_mark` in `server-luna.json`). The text that the model gets is the same. In one room with it 96 % of the input came from the cache and the run cost $0.11; the same
+    tokens would have cost $0.75 without it (calculated with the list prices, which gave the billed sum of each of the ten runs). **So part B's dollars are not what the tool costs by itself with this
+    service;** the report says so and gives the sum without the mark beside them. The times may differ from those without the mark, too; this was not measured. Part A's server file has no mark, and a test shows that its requests stay byte for byte the same.
+  - **Forecast for the whole of part B:** $8 with the mark ($4 to $12), $43 without it ($18 to $65), rough, from two pairs. The bound of $16 stays.
+  - **A new criterion: no limit of our account below what `parallel` needs.** OpenRouter allows a new account 20 calls a minute for this model (on 2027-01-02 at 01:45 KST 20 of 30 calls were accepted,
+    the others refused as `openrouter_new_account`). `parallel` made up to 36 calls within 60 s in the main study (more than 20 in 39 of its 70
+    runs, more than 30 in 7) and up to 28 in the try-out, so the limit would slow down this condition more than the others. Therefore 60 small calls within 55 s must all be accepted right before part B's trial,
+    its solo runs and each start of its counted runs. The solo runs wait, too: in the try-out a run with one agent at a time made up to 19 calls within 60 s, one below the limit, and in the main study up to 30.
+    Part A's refusals are something else: at 01:46 all 30 calls were refused as `upstream_provider_shared_pool`, the provider's pool, and none because of our account.
+  - **Calls written as text** are not counted for part B, as they are recognised by a mark of DeepSeek's only; the report says so instead of giving 0.
+  - **The commands above, for part B:** the trial is `b2` instead of `b` in all of them (`--trial b2`, `--after-trial b2`, `$W/trial-b2/calls.jsonl`), and before the trial, the solo runs and the counted runs
+    comes the check of the limit. Everything else in them stays. The trial that decides about streamed reasoning ("part B's trial alone") is `b2`, too. The check of 60 calls is made by the
+    authors' scripts, not by the harness; who uses the commands has to make it first.
+  - **Seen in the try-out, before `b2`:** with `native_fc` Luna needed 0.34 (`outlines`) and 0.39 (`dspy`) of DeepSeek's time, so a solo median of about 40 to 46 s is expected (117 s in the main study). That gives B the minimum delay of 10 s; below a median
+    of 30 s the criterion is not met. The first token came after 53 to 76 % of a call's time (as the plan counts it, the eight runs one by one), so the time to the first token and the tokens per second will probably not be reported. The
+    rules for both stay.
+  - **Money.** The try-out cost $1.00, so `spending_limit` is now $25 in both server files. Part A goes on from the copy of the harness that was made before its first run, and part B
+    gets a copy of its own with these changes.

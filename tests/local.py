@@ -53,7 +53,7 @@ def model_server(people: dict, access: dict = ACCESS, further: dict | None = Non
 
 
 def job_for(tmp: Path, room_cmd: list[str] | None, condition=SERIAL, people=2, delay=0.3, **over) -> dict:
-    settings = Settings(time_limit_s=over.pop("time_limit_s", 30), model_profile=PROFILE)
+    settings = Settings(time_limit_s=over.pop("time_limit_s", 30), model_profile={**PROFILE, **over.pop("profile", {})})
     requests = [("A", "**Title**: feature one", 0.0), ("B", "**Title**: feature two", delay)][:people]
     job = make_job(settings, "test-model", requests, condition)
     (tmp / "repo").mkdir(exist_ok=True)

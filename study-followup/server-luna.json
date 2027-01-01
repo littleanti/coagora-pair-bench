@@ -3,5 +3,6 @@
  "model": "openai/gpt-6-luna",
  "key_variable": "OPENROUTER_API_KEY",
  "provider": "openai",
- "spending_limit": 26
+ "cache_mark": "last message that stays",
+ "spending_limit": 25
 }

@@ -1,6 +1,6 @@
 {
  "provider": "openai",
- "dialect": "json_fc",
+ "dialect": "native_fc",
  "context_window": 1050000,
  "max_output_tokens": 128000,
  "supports_thinking": false,

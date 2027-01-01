@@ -99,6 +99,12 @@ def thinks(body: dict) -> bool:
     return isinstance(asked, dict) and asked.get("enabled") is not False and asked.get("effort") != "none"
 
 
+def as_function(op: dict) -> dict:
+    """A step in the form of the service's own function calls."""
+    arguments = {k: v for k, v in op.items() if k != "action"}
+    return {"id": "call_mock", "type": "function", "function": {"name": op["action"], "arguments": json.dumps(arguments, ensure_ascii=False)}}
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"
     script: dict = {}
@@ -133,6 +139,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         messages = body.get("messages") or [{}]
+        call = None
         if is_summary(messages):
             text = "Summary of the work so far."
         else:
@@ -143,10 +150,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.close_connection = True
                 return
             op = step.get("op") or {"action": "shell", "command": "true"}
-            text = f"{thought}\n{json.dumps([op], ensure_ascii=False)}"
+            if body.get("tools"):  # the tool asks for the service's own function calls
+                text, call = thought, op
+            else:
+                text = f"{thought}\n{json.dumps([op], ensure_ascii=False)}"
         thoughts = min(THOUGHTS, body.get("max_tokens") or THOUGHTS) if self.script.get("provider") and thinks(body) else 0
-        end = "length" if thoughts and thoughts == body.get("max_tokens") else "stop"
-        text = "" if end == "length" else text
+        end = "length" if thoughts and thoughts == body.get("max_tokens") else "tool_calls" if call else "stop"
+        text, call = ("", None) if end == "length" else (text, call)
         usage: dict = {
             "prompt_tokens": sum(len(text_of(m)) for m in messages) // 4,
             "completion_tokens": max(1, thoughts + len(text) // 4),
@@ -165,15 +175,16 @@ class Handler(BaseHTTPRequestHandler):
             }  # fmt: skip
         try:
             if body.get("stream"):
-                self._stream(text, usage, who, "Hm." if thoughts else "", end)
+                self._stream(text, usage, who, "Hm." if thoughts else "", end, call)
             else:
-                message = {"role": "assistant", "content": text, **({"reasoning": "Hm."} if thoughts else {})}
+                message: dict = {"role": "assistant", "content": text, **({"reasoning": "Hm."} if thoughts else {})}
+                message |= {"tool_calls": [as_function(call)]} if call else {}
                 choice = {"index": 0, "message": message, "finish_reason": end}
                 self._json({**who, "choices": [choice], "usage": usage})
         except (BrokenPipeError, ConnectionResetError):
             pass
 
-    def _stream(self, text: str, usage: dict, who: dict, thought: str = "", end: str = "stop") -> None:
+    def _stream(self, text: str, usage: dict, who: dict, thought: str = "", end: str = "stop", call: dict | None = None) -> None:
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -181,6 +192,7 @@ class Handler(BaseHTTPRequestHandler):
         deltas: list[tuple[dict, str | None, dict]] = [
             ({"role": "assistant", "content": text[:half]}, None, {}),
             ({"content": text[half:]}, None, {}),
+            *([({"tool_calls": [{"index": 0, **as_function(call)}]}, None, {})] if call else []),
             ({}, end, {"usage": usage}),
         ]
         if thought:

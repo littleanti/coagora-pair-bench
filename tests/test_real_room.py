@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import subprocess
 import time
@@ -61,6 +62,50 @@ def test_an_answer_in_the_middle_of_a_turn_is_shown_at_once(tmp_path, option, sa
     assert answer["final"] and len(after) >= 3 and {s["turn"] for s in after} == {answer["turn"]}  # birch's work, in the same turn
     a, b = result["people"]["A"], result["people"]["B"]
     assert a["turn"] == b["turn"] and a["stop_reason"] == b["stop_reason"] == "finished"
+
+
+@pytest.mark.parametrize("option, said, words", [
+    ("on", True, "Send it now, before any other call: `complete` with only its id"),
+    ("plain", "plain", "to answer one of these: `complete` with only its id"),
+    ("off", False, "`complete`, listing in `answers` the ids it covers"),
+])  # fmt: skip
+def test_early_answers_and_the_open_list_with_the_services_own_function_calls(tmp_path, option, said, words, monkeypatch):
+    """Part B of the follow-up study uses ``native_fc``: function schemas in the request, and answers as ``tool_calls``."""
+    asked: list[dict] = []
+    answer = mock_model.Handler.do_POST
+
+    def do_post(self) -> None:
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        asked.append(json.loads(body))
+        whole, self.rfile = self.rfile, io.BytesIO(body)
+        answer(self)
+        self.rfile = whole
+
+    monkeypatch.setattr(mock_model.Handler, "do_POST", do_post)
+    job = job_for(tmp_path, None, SERIAL, tool=TOOL, profile={"dialect": "native_fc"})
+    job["room_cmd"] = [*job["room_cmd"], "--early-answers", option]
+    job["record"] = True
+    subprocess.run(["git", "init", "-q", job["cwd"]], check=True)
+    who = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    subprocess.run(["git", "-C", job["cwd"], *who, "commit", "-q", "--allow-empty", "-m", "start"], check=True)
+    result = drive(tmp_path, job, model_server({"alder": steps("alder"), "birch": steps("birch")}))
+    a, b = result["people"]["A"], result["people"]["B"]
+    assert a["turn"] == b["turn"] and a["stop_reason"] == b["stop_reason"] == "finished"
+    for name in ("alder", "birch"):  # every step ran exactly once, in order
+        assert (tmp_path / "repo" / f"{name}.txt").read_text().split() == [f"{name}-{i}" for i in range(3)]
+    assert collect.early_answers(tmp_path / "out") == said
+    assert not list((tmp_path / "out").glob("**/failures.jsonl"))  # the tool could use every answer
+
+    assert all({t["function"]["name"] for t in body["tools"]} >= {"shell", "complete"} for body in asked)
+    lists = [mock_model.open_items(body["messages"][-1:]) for body in asked]  # in the newest message of each request
+    both = [x for x in lists if "(alder)" in x and "(birch)" in x]
+    assert all("(alder)" in x or "(birch)" in x for x in lists) and both and all(words in x for x in both)
+    made = result["record"]["steps"]
+    (early,) = (s for s in made if s.get("answers") == ["alder"])
+    assert early["final"] and any("done" in t and t["at_s"] > early["at_s"] for t in made)  # the run goes on with birch's work
+    # with ``off`` it goes on, too, but the answer counts as an attempt to finish the run
+    told = "\n".join(mock_model.text_of(m) for m in asked[-1]["messages"])
+    assert ("is delivered and closed" in told) == bool(said)
 
 
 @pytest.mark.parametrize("condition", [SERIAL, PARALLEL])

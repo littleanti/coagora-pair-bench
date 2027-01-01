@@ -136,6 +136,49 @@ def other_part(config: dict, pairs: list[Key], rows: list[dict], ended: dict | N
     return Other(study.name, True, [p_of(ratios(runs, config, measure, a, b), study) for _, measure, a, b, _ in study.primary])
 
 
+def corrected_ps(raw: list[float], others: Sequence[Other]) -> list[float]:
+    """Holm's correction; the comparisons of the ``others`` of the same plan count, too."""
+    return holm([*raw, *(p for o in others for p in o.p)])[: len(raw)]
+
+
+class Verdict(NamedTuple):
+    """What the plan's rules make of a comparison."""
+
+    ratio: float
+    estimated: float  #: Hodges-Lehmann, or the median ratio again
+    points: str  #: where both lie: "sooner", "later" or ""
+    found: str
+    inside: bool  #: the whole interval lies within the limits of ``study.relevant``
+
+
+#: The words for it, with the limits after them.
+NOT_RELEVANT = "**no relevant difference**"
+
+
+def limits_of(study: Study) -> str:
+    return f"{1 / study.relevant:g} and {study.relevant:g}" if study.relevant else ""
+
+
+def is_inside(logs: Values, study: Study) -> bool:
+    if not study.relevant:
+        return False
+    low, high = map(math.exp, interval_of(logs, study))
+    return 1 / study.relevant < low and high < study.relevant
+
+
+def verdict(logs: Values, corrected: float, study: Study) -> Verdict:
+    ratio = math.exp(median(logs.values()))
+    estimated = math.exp(hodges_lehmann(list(logs.values()))) if study.by_task else ratio
+    points = "sooner" if max(ratio, estimated) < 1 else "later" if min(ratio, estimated) > 1 else ""
+    found = points if corrected < ALPHA and points else "no difference shown"
+    if corrected < ALPHA and not points and study.by_task:
+        found = "the times differ, but the direction is not clear: the median and the Hodges-Lehmann estimate do not lie on the same side of 1"
+    inside, limits = is_inside(logs, study), limits_of(study)
+    if study.relevant and found == "no difference shown":
+        found = f"{NOT_RELEVANT}: the whole interval lies between {limits}" if inside else f"not shown: the interval does not lie wholly between {limits}"
+    return Verdict(ratio, estimated, points, found, inside)
+
+
 def primary(
     runs: Runs, config: dict, late: Runs | None = None, tested: bool = True, which: tuple[Comparison, ...] = (),
     others: Sequence[Other] = (),
@@ -152,23 +195,12 @@ def primary(
         return ["No pair has runs to compare.", ""]
     raw = [p_of(logs, study) if tested else 1.0 for _, logs in named]
     table, words = [], []
-    for ((name, measure, a, b, expected), logs), p, corrected in zip(named, raw, holm([*raw, *(p for o in others for p in o.p)])[: len(raw)], strict=True):
-        ratio = math.exp(median(logs.values()))
-        estimated = math.exp(hodges_lehmann(list(logs.values()))) if study.by_task else ratio
+    for ((name, measure, a, b, expected), logs), p, corrected in zip(named, raw, corrected_ps(raw, others), strict=True):
+        ratio, estimated, points, found, inside = verdict(logs, corrected, study)
         shorter, longer = sum(x < 0 for x in logs.values()), sum(x > 0 for x in logs.values())
         estimate = [f"{estimated:.2f}"] if study.by_task else []
         table.append([name, measure, f"{a} / {b}", ratio_cell(logs, study), *estimate, f"{shorter} / {longer} / {len(logs)}",
                       *([_p(p), _p(corrected)] if tested else [])])  # fmt: skip
-        points = "sooner" if max(ratio, estimated) < 1 else "later" if min(ratio, estimated) > 1 else ""
-        found = points if corrected < ALPHA and points else "no difference shown"
-        if corrected < ALPHA and not points and study.by_task:
-            found = "the times differ, but the direction is not clear: the median and the Hodges-Lehmann estimate do not lie on the same side of 1"
-        inside, limits = False, ""
-        if study.relevant:
-            low, high = map(math.exp, interval_of(logs, study))
-            inside, limits = 1 / study.relevant < low and high < study.relevant, f"{1 / study.relevant:g} and {study.relevant:g}"
-        if study.relevant and found == "no difference shown":
-            found = f"**no relevant difference**: the whole interval lies between {limits}" if inside else f"not shown: the interval does not lie wholly between {limits}"
         if not expected:
             found += "; no direction was predicted"
         elif points and points != expected:
@@ -176,7 +208,7 @@ def primary(
         elif found == expected:
             found += ", as expected"
         if inside and points and corrected < ALPHA:
-            found += f", but by less than a factor of {study.relevant:g}: the whole interval lies between {limits}"
+            found += f", but by less than a factor of {study.relevant:g}: the whole interval lies between {limits_of(study)}"
         words.append(f"- {name}: `{a}` took {ratio:.2f} times as long as `{b}` (median over pairs): {found}.")
     head = ["comparison", "measure", "conditions", "median ratio [95 % interval]",
             *(["Hodges-Lehmann"] if study.by_task else []), "pairs shorter / longer / all",
@@ -200,6 +232,63 @@ def without_probes(runs: Runs, config: dict, tested: bool = True, others: Sequen
         f"{left} of {of} pairs. {why} A second look, with no say in the verdict.", "",
         *([] if tested else ["Described, not tested.", ""]), *primary(rest, config, tested=tested, others=others),
     ]  # fmt: skip
+
+
+def wrong_as_longest(runs: Runs, config: dict, read: bool, tested: bool, others: Sequence[Other]) -> list[str]:
+    """A second look at the times to an answer, in which a wrong answer counts like none: as the longest time. An answer can
+    be early and only announce what the agent is going to do."""
+    study = studies.of(config)
+    head = ["## The same times, if a wrong answer counts as the longest time", ""]
+    planned = "set down in the plan before the first counted run" if study.wrong_as_longest else "described after the fact"
+    if not read:
+        return [*head, "**The audit is missing,** and only its verdicts say which answers are wrong.", ""]
+    strict: Runs = {}
+    for key, row in runs.items():
+        answers = {q: {**a, "answered_s": a["answered_s"] if a["right"] else None} for q, a in row["asked"].items()}
+        strict[key] = {**row, "asked": answers}
+    answers_ = {C_ANSWER: "code question", D_ANSWER: "progress question"}
+    which = [c for c in study.primary if c[1] in answers_]
+    known = {frozenset((a, b)) for _, _, a, b, _ in which}
+    which += [(f"described, {text}", m, a, b, "") for a, b in study.described if frozenset((a, b)) not in known for m, text in answers_.items()]
+    table = []
+    for condition in study.conditions:
+        mine = [r for (_, c, _), r in runs.items() if c == condition]
+        given = [[r["asked"][q] for r in mine if r["asked"][q]["answered_s"] is not None] for q in "CD"]
+        wrong = [[a["answered_s"] for a in some if not a["right"]] for some in given]
+        table.append([condition, len(mine), *(f"{len(w)} of {len(some)}" for w, some in zip(wrong, given, strict=True)),
+                      *(f"{median(w):.1f}" if w else "-" for w in wrong)])  # fmt: skip
+    return [
+        *head, "The time to an answer ends with the first answer that names the request, right or wrong. An answer that only announces "
+        f"what the agent is going to do ends it, too, and is a wrong one. **A second look, {planned}, with no say in "
+        "the verdict:** here a wrong answer counts as one that never came. Described, not tested.", "",
+        *report._table(["condition", "runs", "wrong answers to C", "wrong answers to D", "their time, median, C", "their time, median, D"], table), "",
+        *primary(strict, config, tested=False, which=tuple(which)),
+        *(disagreements(runs, strict, config, tested, others) if study.wrong_as_longest else []),
+    ]  # fmt: skip
+
+
+def disagreements(runs: Runs, strict: Runs, config: dict, tested: bool, others: Sequence[Other]) -> list[str]:
+    """What the plan of the follow-up study says beforehand of a second look (``strict``) that differs from the result: the
+    sentence of the paper that gives the result has to say so. Not ``tested``: then no result is "no relevant difference"."""
+    study, words = studies.of(config), []
+    named = [(c, logs) for c in study.primary if (logs := ratios(runs, config, c[1], c[2], c[3]))]
+    results = corrected_ps([p_of(logs, study) for _, logs in named], others)
+    for ((name, measure, a, b, _), first), corrected in zip(named, results, strict=True):
+        second = ratios(strict, config, measure, a, b)
+        if measure not in (C_ANSWER, D_ANSWER) or not second:
+            continue
+        (at, (low, high)), (at_2, (low_2, high_2)) = ((median(x.values()), interval_of(x, study)) for x in (first, second))
+        why = ["its median does not lie on the same side of 1"] if at * at_2 <= 0 and at != at_2 else []
+        why += ["its interval includes 1, and that of the result does not"] if low_2 <= 0 <= high_2 and not low <= 0 <= high else []
+        if tested and verdict(first, corrected, study).found.startswith(NOT_RELEVANT) and not is_inside(second, study):
+            why.append(f"its interval does not lie wholly between {limits_of(study)}, and the result is \"no relevant difference\"")
+        if why:
+            words.append(f"- {name}: **the second look does not agree with the result:** {'; '.join(why)}. The paper has to say this in the sentence that "
+                         f"gives the result, and in the abstract, too, if the result stands there: \"If a wrong answer counts as the longest time, `{a}` took "
+                         f"{math.exp(at_2):.2f} times as long as `{b}` [{math.exp(low_2):.2f}, {math.exp(high_2):.2f}].\"")  # fmt: skip
+        else:
+            words.append(f"- {name}: by the rule of the plan, the second look does not contradict the result.")
+    return [*words, ""]
 
 
 def sides(runs: Runs, config: dict) -> list[str]:
@@ -452,13 +541,14 @@ def build(
     config: dict, pairs: list[Key], without: list[dict], rows: list[dict], begun: dict[str, int],
     read: dict[Answer, bool] | None = None, calls: list[dict] | None = None, blocks: list[dict] | None = None,
     earlier: list[Key] | None = None, ended: dict | None = None, as_text: Callable[[dict], int | None] = lambda row: None,
-    others: Sequence[Other] = (), told: Callable[[dict], int | None] = lambda row: None,
+    others: Sequence[Other] = (), told: Callable[[dict], int | None] = lambda row: None, strict: bool = False,
 ) -> str:  # fmt: skip
     """``read``: the verdicts of the second reading (:mod:`pairbench.audit`), if there was one. For a hosted model:
     ``calls`` and ``blocks``, the files of that name; the pairs of the ``earlier`` studies; ``ended``: when and why, if
     it was ended before all runs were done; ``as_text``: how many calls the model wrote as text in the run of a row, None if
     nobody knows, asked for only when the report tells outcomes. ``others``: the other studies of the same plan.
-    ``told``: how often the tool told the agent in that run to answer now."""
+    ``told``: how often the tool told the agent in that run to answer now. ``strict``: add the second look of
+    :func:`wrong_as_longest` to the report of a study whose plan does not have it."""
     study = studies.of(config)
     COLUMNS, hosted = study.conditions, study.hosted
     option = f" --study {study.name}" if study != studies.MIXED else ""
@@ -578,6 +668,8 @@ def build(
             f"comparisons 1 and 2 in `serial` and `serial-late`: {beside} of {firsts} blocks of the first repetition.", "",
             *primary(even, config, late),
         ]  # fmt: skip
+    if runs and not left and (study.wrong_as_longest or strict):
+        lines += wrong_as_longest(runs, config, read is not None, tested, others)
     if hosted and not left:
         the_earlier = {k: r for k, r in runs.items() if k[0] in set(earlier or ())}
         lines += [
@@ -621,7 +713,9 @@ def build(
         lines.append("")
     if about := report.service(config, rows):
         lines += ["### The hosted model", "", *about[:-1], *hosted_report.so_far(calls or [])]
+        lines += hosted_report.cache_mark(config)
         if not left:
+            lines += hosted_report.without_the_mark(runs, config, study)
             lines += [*hosted_report.by_condition(runs, study), *hosted_report.by_place(runs, todo), *hosted_report.calls_as_text(runs, as_text, study)]
             lines += hosted_report.told_to_answer(runs, told, study) if PLAIN in COLUMNS else []
     lines += ["### Attempts that do not count", ""]

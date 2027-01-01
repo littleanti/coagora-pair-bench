@@ -747,7 +747,7 @@ def mixed_make_report(args) -> None:
     text = mixed_report.build(
         config, pairs, frozen["without"], rows, begun, read, costs.calls(folder / "calls.jsonl"),
         store.read(folder / "blocks.jsonl")[0], [(t, a, b) for t, a, b in frozen.get("earlier_pairs", [])], runner.ended(folder), as_text,
-        [_other(root / name) for name in study.together], told,
+        [_other(root / name) for name in study.together], told, args.wrong_as_longest,
     )  # fmt: skip
     _put(text, args.output)
 
@@ -927,6 +927,8 @@ def parser() -> argparse.ArgumentParser:
     text = "a hosted model: end the study for this reason and report on the blocks that are complete; no run is added after that"
     p.add_argument("--ended", metavar="WHY", help=text)
     p.add_argument("--audit", type=Path, metavar="FILE", help="the file of 'mixed audit' with the reader's verdicts, which decide")
+    text = "add the second look in which a wrong answer counts as the longest time (the follow-up studies always have it)"
+    p.add_argument("--wrong-as-longest", action="store_true", help=text)
     p.add_argument("--output", type=Path, help="write to this file instead of the screen")
     return top
 

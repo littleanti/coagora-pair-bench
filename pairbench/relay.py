@@ -237,6 +237,23 @@ def _plain(name: str) -> str:
     return re.sub(r"[^a-z0-9]", "", name.partition("/")[0].lower())
 
 
+def with_cache_mark(body: dict) -> dict:
+    """The request with a mark up to which the service keeps the prompt (``cache_mark`` in the server file). The text is the
+    same.
+
+    The tool's last message (open requests, state) is another one in every call; all before it stays. Services that write
+    their cache only up to the end of the newest message (OpenAI since GPT-5.6) then never find it again. So the mark is set
+    at the newest message before the last one that holds text and is not the model's own."""
+    messages = list(body.get("messages") or [])
+    for i in range(len(messages) - 2, -1, -1):
+        message, text = messages[i], messages[i].get("content")
+        if message.get("role") in ("system", "developer", "user", "tool") and isinstance(text, str) and text:
+            part = {"type": "text", "text": text, "prompt_cache_breakpoint": {"mode": "explicit"}}
+            messages[i] = {**message, "content": [part]}
+            return {**body, "messages": messages}
+    return body
+
+
 def is_expected(name: str, server: dict) -> bool:
     """Whether an answer that names this provider came from the one that the server file expects."""
     return _plain(name) == _plain(server.get("provider_name") or server["provider"])
@@ -484,6 +501,8 @@ class Relay:
         try:
             body = json.loads(raw)
             body["model"] = self.access["model"]
+            if self.server.get("cache_mark"):
+                body = with_cache_mark(body)
             raw = json.dumps(body).encode()
         except (ValueError, TypeError):
             pass

@@ -16,6 +16,7 @@ import threading
 import time
 from contextlib import contextmanager
 from email.utils import formatdate
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -23,7 +24,7 @@ from local import ended
 
 from pairbench import relay as relay_module
 from pairbench.inroom import tunnel
-from pairbench.relay import Refused, Relay
+from pairbench.relay import Refused, Relay, with_cache_mark
 
 ACCESS = {"api_key": "sk-fake-3f9a1c77d2", "model": "vendor/secret-model-id"}
 HEAD = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
@@ -35,6 +36,7 @@ class Server:
     def __init__(self, answer, tls: ssl.SSLContext | None = None) -> None:
         self.answer, self.tls = answer, tls
         self.hung_up: list[float] = []
+        self.raw: list[bytes] = []  # the bodies as they came
         self._listener = socket.create_server(("127.0.0.1", 0))
         self.port = self._listener.getsockname()[1]
         threading.Thread(target=self._listen, daemon=True).start()
@@ -54,6 +56,7 @@ class Server:
             length = int(head.lower().partition(b"content-length:")[2].split(b"\r\n")[0])
             while len(body) < length:
                 body += sock.recv(65536)
+            self.raw.append(body)
             self.answer(sock, json.loads(body))
 
     def wait_for_hang_up(self, sock: socket.socket) -> None:
@@ -568,3 +571,57 @@ def test_a_server_that_is_not_there():
         with pytest.raises(http.client.RemoteDisconnected):
             call(port, {})
     assert relay.outage(10) == "connection failed (ConnectionRefusedError)"
+
+
+#: Consecutive calls of the tool, in its two forms: the last message is another one in each call, the rest stays.
+TOOL_CALL = {"id": "c1", "type": "function", "function": {"name": "shell", "arguments": "{}"}}
+AS_FUNCTIONS = [
+    {"role": "system", "content": "rules"}, {"role": "user", "content": "do it – now"},
+    {"role": "assistant", "content": None, "tool_calls": [TOOL_CALL]}, {"role": "tool", "tool_call_id": "c1", "content": "output"},
+    {"role": "user", "content": "## Open Items 1"},
+]  # fmt: skip
+AS_TEXT = [
+    {"role": "system", "content": "rules"}, {"role": "user", "content": "do it – now"},
+    {"role": "assistant", "content": "[]"}, {"role": "user", "content": "output and ## Open Items 1"},
+]  # fmt: skip
+
+
+def pinned(messages: list[dict], named: dict | None) -> dict:
+    return {"model": "label", "messages": messages, "provider": {"only": [named["provider"] if named else "baidu"], "allow_fallbacks": False}}
+
+
+def sent(messages: list[dict], named: dict | None) -> bytes:
+    """What arrives at the service when the tool sends these messages."""
+    server = Server(lambda sock, body: sock.sendall(HEAD + b"Content-Length: 2\r\n\r\n{}"))
+    with way(server, named=named) as (port, _):
+        call(port, pinned(messages, named))[1].read()
+    (raw,) = server.raw
+    return raw
+
+
+def server_file(name: str) -> dict:
+    return json.loads((Path(__file__).parents[1] / "study-followup" / name).read_text())
+
+
+@pytest.mark.parametrize("messages", [AS_FUNCTIONS, AS_TEXT])
+@pytest.mark.parametrize("named", [None, server_file("server-deepseek.json")])
+def test_without_cache_mark_a_request_changes_in_its_model_only(messages, named):
+    """Part A of the follow-up study: byte for byte what the relay sent before there was a mark."""
+    assert sent(messages, named) == json.dumps({**pinned(messages, named), "model": ACCESS["model"]}).encode()
+
+
+@pytest.mark.parametrize("messages, at", [(AS_FUNCTIONS, 3), (AS_TEXT, 1), (AS_TEXT[:2], 0)])
+def test_the_cache_mark_is_at_the_last_message_that_stays(messages, at):
+    got = json.loads(sent(messages, server_file("server-luna.json")))["messages"]
+    (part,) = got[at]["content"]
+    assert part.pop("prompt_cache_breakpoint") == {"mode": "explicit"}
+    assert part == {"type": "text", "text": messages[at]["content"]}  # the model reads the same
+    assert {**got[at], "content": part["text"]} == messages[at]
+    assert [m for i, m in enumerate(got) if i != at] == [m for i, m in enumerate(messages) if i != at]
+
+
+@pytest.mark.parametrize("body", [{}, {"messages": []}, {"messages": [{"role": "user", "content": "one"}]},
+                                  {"messages": [{"role": "assistant", "content": "a"}, {"role": "user", "content": "b"}]},
+                                  {"messages": [{"role": "user", "content": [{"type": "image_url"}]}, {"role": "user", "content": "b"}]}])  # fmt: skip
+def test_no_cache_mark_where_nothing_stays_or_it_is_no_text(body):
+    assert with_cache_mark(body) == body

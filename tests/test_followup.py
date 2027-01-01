@@ -8,14 +8,14 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from test_hosted import call, go_list, row, server, tiny  # noqa: F401  (a fixture)
+from test_hosted import call, go_list, row, section, server, tiny  # noqa: F401  (a fixture)
 from test_hosted import CONFIG as HOSTED
 from test_mixed import work  # noqa: F401  (a fixture)
 from test_runner import PREPARED, TASK
 
 from pairbench import cli, collect, costs, hosted_report, mixed, mixed_report, plan, runner, stats, store, studies
-from pairbench.settings import PARALLEL, SERIAL, Settings, check_pin, check_server
-from pairbench.studies import FOLLOWUP_A, FOLLOWUP_B, LATE, PLAIN
+from pairbench.settings import CACHE_MARK, PARALLEL, SERIAL, Settings, UsageError, check_pin, check_server
+from pairbench.studies import DEEPSEEK, FOLLOWUP_A, FOLLOWUP_B, LATE, PLAIN
 
 MANY = [(f"t{n % 12}/t1", 1, n) for n in range(2, 32)]
 
@@ -58,7 +58,7 @@ def waits(c: float, d: float):
 
 def corrected(text: str) -> dict[str, tuple[str, str]]:
     """``{comparison: (p, p by Holm)}`` of the first table of comparisons."""
-    lines = text.partition("## The comparisons named in advance, all blocks")[2].splitlines()
+    lines = text.partition("## The comparisons named in advance, all blocks")[2].partition("\n#")[0].splitlines()
     return {c[0]: (c[-2], c[-1]) for c in (x.strip("| ").split(" | ") for x in lines if x.startswith(("| A", "| B"))) if c[0][:2] in ("A1", "A2", "B1", "B2")}
 
 
@@ -273,10 +273,129 @@ def test_the_files_of_the_plan_fit_the_harness_and_part_a_fits_the_main_study():
     files = {m: [json.loads((here / f"study-followup/{kind}-{m}.json").read_text()) for kind in ("server", "profile")] for m in ("deepseek", "luna")}
     for server_, profile in files.values():
         check_pin(check_server(server_), profile)
-    assert {s["spending_limit"] for s, _ in files.values()} == {26}  # one work folder, one limit
+    assert {s["spending_limit"] for s, _ in files.values()} == {25}  # one work folder, one limit
     server_, profile = files["deepseek"]
     old = json.loads((here / "study-deepseek/questions.json").read_text(encoding="utf-8"))["solo"]["config"]
     named = {k: v for k, v in server_.items() if k != "spending_limit"}
     mine = runner.make_config(PREPARED, Settings(model_profile=profile), "deepseek-v4.1-flash-1214", "", server=named)
     other = runner.differences(old, {k: mine.get(k) for k in old})
     assert {name.partition(".")[0] for name in other} <= {"tool", "cooperbench"}, other  # those of this test
+
+
+SECOND = "## The same times, if a wrong answer counts as the longest time"
+
+
+def without(text: str, head: str) -> str:
+    """The report without this section."""
+    before, _, rest = text.partition(head)
+    return before + rest[rest.index("\n#") + 1 :]
+
+
+def audited(study, rows, config=None, read: dict | None = {}, **more) -> str:  # noqa: B006
+    others = [mixed_report.Other(name, True, [0.5, 0.5]) for name in study.together]
+    return mixed_report.build({**config_of(study), **(config or {})}, MANY, [], rows, {}, read, [], [], None, None, others=others, **more)
+
+
+def test_a_wrong_answer_counts_as_the_longest_time_in_a_second_look_only():
+    """The agent announces an answer after 3 s and never gives it: that is no early answer."""
+    rows = rows_of(FOLLOWUP_B, serial=waits(3, 20), serial_late=waits(60, 70), serial_plain=waits(30, 30), parallel=waits(5, 5))
+    for r in rows:
+        r["asked"]["C"]["right"] = r["asked"]["D"]["right"] = True
+    fine = audited(FOLLOWUP_B, rows)
+    for r in rows:
+        r["asked"]["C"]["right"] = r["condition"] != "serial" or MANY.index(tuple(r["key"][1:4])) >= 20
+    text = audited(FOLLOWUP_B, rows)
+    first = "## The comparisons named in advance, all blocks"
+    table = section(text, first).partition("###")[0]
+    assert table == section(fine, first).partition("###")[0] and "B1. answering early" in table  # no say in the verdict
+    look = section(text, SECOND)
+    assert "| serial | 30 | 20 of 30 | 0 of 30 | 3.1 | - |" in look and "| serial-late | 30 | 0 of 30 | 0 of 30 | - | - |" in look
+    (b1,) = (x.split(" | ") for x in look.splitlines() if x.startswith("| B1"))
+    (b2,) = (x.split(" | ") for x in look.splitlines() if x.startswith("| B2"))
+    assert float(b1[3].split()[0]) > 1 > float(b2[3].split()[0]) and "p, Holm" not in look  # 20 of 30 are the longest time now
+    assert look.count("| described, code question") == look.count("| described, progress question") == 4
+    (said,) = (x for x in look.splitlines() if x.startswith("- B1"))
+    assert "**the second look does not agree with the result:** its median does not lie on the same side of 1" in said
+    assert f"`serial` took {b1[3].split()[0]} times as long as `serial-late` {b1[3].partition(' ')[2]}." in said and "in the abstract, too" in said
+    assert "- B2. answering early, progress question: by the rule of the plan, the second look does not contradict the result." in look
+    assert "set down in the plan before the first counted run" in look and "after the fact" not in look
+
+
+def test_the_report_says_so_if_only_the_interval_of_the_second_look_includes_1():
+    rows = rows_of(FOLLOWUP_A, serial=waits(3, 20), serial_plain=waits(60, 70))
+    for r in rows:
+        r["asked"]["D"]["right"] = True
+        r["asked"]["C"]["right"] = r["condition"] != "serial" or int(r["key"][1][1:].partition("/")[0]) >= 5  # wrong in 5 of 12 tasks
+    look = section(audited(FOLLOWUP_A, rows), SECOND)
+    (said,) = (x for x in look.splitlines() if x.startswith("- A1"))
+    (cell,) = (x.split(" | ")[3] for x in look.splitlines() if x.startswith("| A1"))
+    low, high = map(float, cell.partition("[")[2].strip("]").split(", "))
+    assert float(cell.split()[0]) < 1 and low < 1 < high
+    assert "the result:** its interval includes 1, and that of the result does not. The paper" in said and "same side" not in said
+
+
+@pytest.mark.parametrize("wrong_in, tested, contradicts", [(4, True, True), (0, True, False), (4, False, False)])
+def test_the_report_says_so_if_no_relevant_difference_does_not_hold_in_the_second_look(wrong_in, tested, contradicts):
+    """The medians are on one side of 1 and both intervals include 1, but only the first lies wholly between 0.5 and 2."""
+    rows = rows_of(FOLLOWUP_A, serial=lambda i: {"C": 23 if (i + 2) % 12 < 5 else 19, "D": 20}, serial_plain=lambda i: {"C": 20.5, "D": 21})
+    for r in rows:
+        r["asked"]["D"]["right"] = True
+        r["asked"]["C"]["right"] = r["condition"] != "serial" or int(r["key"][1][1:].partition("/")[0]) >= wrong_in
+    ended = None
+    if not tested:  # too few pairs are left for a test
+        rows, ended = [r for r in rows if MANY.index(tuple(r["key"][1:4])) < 20], {"at": "2099-01-01T00:00:00+00:00", "why": "x"}
+    others = [mixed_report.Other("followup-luna", True, [0.5, 0.5])]
+    text = mixed_report.build(config_of(FOLLOWUP_A), MANY, [], rows, {}, {}, [], [], None, ended, others=others)
+    assert ("- A1. " in text.partition(SECOND)[0] and "**no relevant difference**" in text.partition(SECOND)[0]) == tested
+    (said,) = (x for x in section(text, SECOND).splitlines() if x.startswith("- A1"))
+    (cell,) = (x.split(" | ")[3] for x in section(text, SECOND).splitlines() if x.startswith("| A1"))
+    low, high = map(float, cell.partition("[")[2].strip("]").split(", "))
+    assert float(cell.split()[0]) < 1 and low < 1 < high and (high > 2) == bool(wrong_in)
+    only = 'the result:** its interval does not lie wholly between 0.5 and 2, and the result is "no relevant difference". The paper'
+    assert (only in said) == contradicts and ("does not contradict the result" in said) != contradicts
+
+
+def test_the_second_look_needs_the_verdicts_of_the_audit():
+    rows = rows_of(FOLLOWUP_A, serial=waits(3, 20))
+    text = audited(FOLLOWUP_A, rows, read=None)
+    assert "**The audit is missing,**" in section(text, SECOND) and "| serial |" not in section(text, SECOND)
+
+
+def test_an_earlier_study_has_the_second_look_only_when_asked():
+    rows = rows_of(DEEPSEEK, serial=waits(3, 20))
+    plain, asked = audited(DEEPSEEK, rows), audited(DEEPSEEK, rows, strict=True)
+    assert SECOND not in plain and "| serial | 60 |" in section(asked, SECOND)
+    assert "described after the fact" in asked and "does not contradict" not in asked and "does not agree" not in asked  # no rule for it
+    assert without(asked, SECOND) == plain
+
+
+def test_the_report_says_that_the_mark_is_the_harness_s_and_what_it_saved():
+    rows = rows_of(FOLLOWUP_B)
+    for r in rows:
+        r["tokens"] |= {"calls": 10, "input": 1_000_000, "cached": 900_000, "output": 10_000, "cost": 0.03}
+    marked = {"server": {"model": "openai/gpt-6-luna", "provider": "openai", "cache_mark": CACHE_MARK}}
+    text, plain = audited(FOLLOWUP_B, rows, marked), audited(FOLLOWUP_B, rows)
+    assert "The times may differ from those without the mark, too; this was not measured." in text
+    assert "The tool sets no mark." in text and "not what the tool costs by itself" in text and "its relay marked" not in plain
+    # 30 runs: 40,000 tokens at 0.01, 960,000 at 0.125, 10,000 at 0.5 dollars per million
+    assert "| serial | 30 | 0.90 | 3.76 | 4.2 |" in section(text, "### What the runs would have cost without the mark")
+    assert "without the mark" not in plain
+    for r in rows:  # two of ten calls were refused, so they read nothing
+        r["tokens"]["http_429"] = 2
+    assert "| serial | 30 | 0.90 | 3.79 | 4.2 |" in section(audited(FOLLOWUP_B, rows, marked), "### What the runs would have cost without the mark")
+
+
+def test_calls_as_text_are_not_counted_with_a_model_that_does_not_mark_them():
+    head = "### Calls of tools that the model wrote as text"
+    luna, deepseek = (section(audited(s, rows_of(s)), head) for s in (FOLLOWUP_B, FOLLOWUP_A))
+    assert "Not counted" in luna and "| serial |" not in luna and "| serial |" in deepseek
+
+
+def test_only_part_b_has_a_mark_and_the_server_s_own_form_of_calls():
+    here = Path(__file__).parents[1] / "study-followup"
+    read = {n: json.loads((here / f"{n}.json").read_text()) for n in ("server-deepseek", "server-luna", "profile-deepseek", "profile-luna")}
+    assert "cache_mark" not in check_server(read["server-deepseek"]) and check_server(read["server-luna"])["cache_mark"] == CACHE_MARK
+    assert (read["profile-deepseek"]["dialect"], read["profile-luna"]["dialect"]) == ("json_fc", "native_fc")
+    assert read["server-deepseek"]["spending_limit"] == read["server-luna"]["spending_limit"]  # one work folder, one limit
+    with pytest.raises(UsageError, match="cache_mark"):
+        check_server({**read["server-luna"], "cache_mark": "yes"})

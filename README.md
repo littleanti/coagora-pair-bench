@@ -152,6 +152,12 @@ that the tool puts into every request (the tool must know `request_fields`):
   attempt does not count. A provider that calls itself otherwise in its answers than in requests (capitals and signs do
   not matter) is given as `provider_name`. An answer does not say which variant answered (`baidu/fp8`), so that is not
   checked.
+- **`cache_mark`,** if given, has to be `"last message that stays"`. The relay then marks, in every request of a room, the
+  end of the last message that stays the same from call to call (`prompt_cache_breakpoint`; only GPT-5.6 and newer models
+  of OpenAI know it). Without it the service keeps the prompt only up to its newest message, and as the tool's newest
+  message is another one in every call, nearly all input is paid in full each time. The text that the model gets is the same. The tool itself
+  sets no mark, so the costs are then not what the tool costs by itself; the report says so and calculates what the runs
+  would have cost without it. Without this entry the relay changes nothing but the name of the model.
 - **`spending_limit`,** in dollars, is for the whole work folder: pilot, trials and discarded attempts count, results of
   `--mock` do not. Once it is reached, no new run starts; one that is going ends as usual, so the sum can be higher by one
   run. It can be raised at any time; every other entry is part of the configuration. The server states no cost for a call
@@ -241,7 +247,7 @@ pairbench summary --trial first --server server.json       # what it did and cos
 pairbench mixed questions --study deepseek --earlier study/pairs.json --after-trial first --repetitions 2
 pairbench mixed run --study deepseek $M
 pairbench mixed audit --study deepseek
-pairbench mixed report --study deepseek --audit work/deepseek/audit.json
+pairbench mixed report --study deepseek --audit work/deepseek/audit.json  # --wrong-as-longest: see below
 ```
 
 All of it belongs into one work folder, or the spending limit cannot add it up; each part has a folder of its own there.
@@ -250,6 +256,9 @@ All of it belongs into one work folder, or the spending limit cannot add it up; 
   and whether it is met. The forecast covers what was made so far and two blocks for every usable pair, or one if two
   would take more than 72 hours in all. It gives both. The dollars must stay below the `spending_limit` of the server file;
   the other limits are in `pairbench/hosted_report.py`.
+- **`--wrong-as-longest`** adds a second look to the report in which a wrong answer counts as the longest time, as the time to an
+  answer ends with the first answer, right or wrong, and so also with one that only announces what the agent is going to do.
+  It needs the audit, tests nothing and changes no verdict. The reports of the follow-up study always have it.
 - **The number of repetitions,** 2 or 1, is what that forecast gives. `mixed questions` wants it named, with the trial, and
   refuses the other one. It is frozen there and cannot be changed after that: the file with the questions is never
   overwritten, and `mixed run` takes no other number.

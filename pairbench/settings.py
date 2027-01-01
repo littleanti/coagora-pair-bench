@@ -53,7 +53,10 @@ ACCESS_VARIABLES = {
 #: What the file of ``--server`` can hold. All of it is public; the key is only in the variable that it names.
 SERVER_ENTRIES: dict[str, Any] = {
     "base_url": str, "model": str, "key_variable": str, "provider": str, "provider_name": str, "spending_limit": (int, float),
+    "cache_mark": str,
 }  # fmt: skip
+#: The only value of ``cache_mark``: see :func:`pairbench.relay.with_cache_mark`.
+CACHE_MARK = "last message that stays"
 #: Options the harness sets itself, that would carry an address, a key or a model name, or that
 #: change only one of the conditions.
 _RESERVED = {
@@ -123,6 +126,8 @@ def check_server(server: dict) -> dict:
     wrong += [n for n in ("base_url", "model", "key_variable") if n not in server]
     if wrong or not 0 < server.get("spending_limit", 1) < math.inf:  # JSON can hold NaN and Infinity here
         raise UsageError(f"the server file needs a proper value for {', '.join(wrong) or 'spending_limit'}")
+    if server.get("cache_mark", CACHE_MARK) != CACHE_MARK:
+        raise UsageError(f"cache_mark in the server file can only be {CACHE_MARK!r}; leave it out for requests without a mark")
     variable = server["key_variable"]
     if not re.fullmatch(r"[A-Z][A-Z0-9_]*", variable) or variable.startswith("AGENT_CLI_"):
         raise UsageError(

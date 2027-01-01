@@ -24,6 +24,11 @@ SLOWED = 1.10
 #: there is one. It has to cost less than the ``spending_limit`` of the server file.
 PASSING, REFUSALS, SHORTEST_DELAY_S, MOST_HOURS = 0.5, 0.05, 10, 72
 
+#: The service's list prices in dollars per million tokens: read from the cache, other input (it is all written to the
+#: cache), output. And how many tokens of a call it reads back without the mark of :func:`pairbench.relay.with_cache_mark`.
+LIST_PRICES = {"openai/gpt-6-luna": (0.01, 0.125, 0.50)}
+READ_WITHOUT_MARK = 4000
+
 Runs = dict[tuple[Key, str, int], dict]  # pair, condition, repetition -> row
 
 
@@ -125,8 +130,49 @@ def by_condition(runs: Runs, study: Study) -> list[str]:
     ]  # fmt: skip
 
 
+def cache_mark(config: dict) -> list[str]:
+    """What a reader has to know about the dollars of a study in which the relay marks the requests."""
+    if not config.get("server", {}).get("cache_mark"):
+        return []
+    return [
+        "**The harness changed the requests, in every condition in the same way:** its relay marked in each one up to where the "
+        "prompt stays the same from call to call (`cache_mark` in the server file), because this service keeps a prompt only up to the "
+        "end of the newest message or such a mark, and the tool's newest message is another one in every call. The tool sets no mark. The text that "
+        "the model gets is the same with and without it. **So the dollars here are not what the tool costs by itself with this service.** "
+        "The times may differ from those without the mark, too; this was not measured.", "",
+    ]  # fmt: skip
+
+
+def without_the_mark(runs: Runs, config: dict, study: Study) -> list[str]:
+    """What the runs would have cost without the relay's mark, from their tokens."""
+    server = config.get("server", {})
+    if not server.get("cache_mark") or server.get("model") not in LIST_PRICES:
+        return []
+    read, other, output = LIST_PRICES[server["model"]]
+    table = []
+    for condition in study.conditions:
+        mine = [r["tokens"] for (_, c, _), r in runs.items() if c == condition]
+        kept = [min(READ_WITHOUT_MARK * (t["calls"] - t.get("http_429", 0)), t["input"]) for t in mine]
+        without = [(k * read + (t["input"] - k) * other + t["output"] * output) / 1e6 for t, k in zip(mine, kept, strict=True)]
+        if mine:
+            paid = sum(t["cost"] for t in mine)
+            table.append([condition, len(mine), f"{paid:.2f}", f"{sum(without):.2f}", f"{sum(without) / paid:.1f}" if paid else "-"])
+    return [
+        "### What the runs would have cost without the mark", "",
+        *_table(["condition", "runs", "cost, $", "without the mark, $", "times as much"], table), "",
+        f"Calculated, not measured: the same tokens at the list prices, ${read:g} per million for the first {READ_WITHOUT_MARK:,} of each call, ${other:g} "
+        f"for the rest of the input (the price for writing it to the cache), ${output:g} for the output. In calls without the mark the service read only "
+        "about so many back. A prompt above 272,000 tokens costs more; this is left out.", "",
+    ]  # fmt: skip
+
+
 def calls_as_text(runs: Runs, count: Callable[[dict], int | None], study: Study) -> list[str]:
     """How often the model wrote a call of a tool as text. ``count``: for a row (:func:`pairbench.collect.calls_as_text`)."""
+    if not study.marks_calls_as_text:
+        return [
+            "### Calls of tools that the model wrote as text", "",
+            f"Not counted: they are recognised by a mark of DeepSeek's models (`{collect.AS_TEXT}`), and this study has another model.", "",
+        ]  # fmt: skip
     table, missing = [], []
     for condition in study.conditions:
         mine = [(r, count(r)) for (_, c, _), r in runs.items() if c == condition]
