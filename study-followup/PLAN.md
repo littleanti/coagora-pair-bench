@@ -248,3 +248,9 @@ A part that is not made: `pairbench mixed report --work $W --study NAME --ended 
   study's times about 20), and $19.94 for everything, with part B's $16 counted in full. So all criteria that can be looked at now are met.
   The sixth run was begun three times: twice the harness was ended from outside, once as the session that had started it was closed and once at an
   author's request. Unfinished runs leave no result; the calls they made are in the costs.
+- **2027-01-02, before the first counted run: when part A goes on.** Part A was started at 00:37. 45 of its first 46 small calls, all made before a run, met a 429
+  ("rate-limited upstream"; the limit is that of the provider's pool, which many customers share, not ours). In the main study and the trial no call had. It was
+  ended at 00:42 while the room for the first run was being set up; no run counts. From now on part A is made three blocks (nine runs)
+  at a time, and each time only after ten small calls, 5 s apart, have all been accepted. This looks at refusals alone and treats all
+  conditions alike. What the plan says of 429s within a run stays as it is: they are results and are reported. Meanwhile part B's trial and
+  solo runs are made, as its provider is another one. The calls before the first block stay in the records as refused.
